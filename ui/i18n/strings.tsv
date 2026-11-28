@@ -533,3 +533,140 @@ Couldn't shut down - card busy, try again	无法关机，microSD 卡正忙，请
 Not available on this firmware	此固件不可用	此韌體不可用	このファームウェアでは使用できません	이 펌웨어에서는 사용할 수 없습니다	No disponible en este firmware	Não disponível neste firmware	Non disponibile su questo firmware	Mit dieser Firmware nicht verfügbar	Non disponible avec ce firmware	Недоступно в этой прошивке
 Temperature too high	温度过高	溫度過高	温度が高すぎます	온도가 너무 높습니다	Temperatura demasiado alta	Temperatura demasiado alta	Temperatura troppo alta	Temperatur zu hoch	Température trop élevée	Слишком высокая температура
 Temperature too low	温度过低	溫度過低	温度が低すぎます	온도가 너무 낮습니다	Temperatura demasiado baja	Temperatura demasiado baixa	Temperatura troppo bassa	Temperatur zu niedrig	Température trop basse	Слишком низкая температура
+Advanced preset - edit it on the stock player	高级预设 — 请在原厂播放器上编辑									
+Album Art	专辑封面									
+Already checking	正在检查中									
+Already updating	正在更新中									
+AP proof	AP 验证									
+App force-closed	应用被强制关闭									
+Bad device address	设备地址无效									
+Bluetooth setup failed	蓝牙初始化失败									
+Boots your default UI. Hold Vol-Up at power-on for the other one.	开机进入你设定的默认界面。开机时按住音量加可进入另一个界面。									
+Can't launch app	无法启动应用									
+Can't open folder	无法打开文件夹									
+Cancelling scan...	正在取消扫描…									
+Checking for updates...	正在检查更新…									
+Connect a speaker to play audio (beta)	请连接音箱以播放音频（测试版）									
+Connect a USB DAC first	请先连接 USB DAC									
+Could not hash password - NOT enabled.	无法计算密码哈希 — 未启用。									
+Could not start SSH - check WiFi and try again.	无法启动 SSH — 请检查无线网络后重试。									
+Couldn't add - try again	无法添加，请重试									
+Couldn't apply the theme now - it applies next start	无法立即应用主题 — 下次启动时生效									
+Couldn't create playlist - try again	无法创建播放列表，请重试									
+Couldn't export playlist	无法导出播放列表									
+Couldn't find that song	找不到该歌曲									
+Couldn't forget device	无法忘记该设备									
+Couldn't identify this track - try again while it plays	无法识别此曲目 — 请在播放时重试									
+Couldn't leave USB storage	无法退出 USB 存储									
+Couldn't play that song	无法播放该歌曲									
+Couldn't prepare playlist - try again	无法准备播放列表，请重试									
+Couldn't prepare USB storage	无法准备 USB 存储									
+Couldn't read progress	无法读取进度									
+Couldn't remove favourite - try again	无法取消收藏，请重试									
+Couldn't remove song - try again	无法移除歌曲，请重试									
+Couldn't restart - try again	无法重启，请重试									
+Couldn't resume - press play	无法恢复播放 — 请按播放									
+Couldn't save book position	无法保存有声书进度									
+Couldn't save book position - try again	无法保存有声书进度，请重试									
+Couldn't save settings	无法保存设置									
+Couldn't set the time	无法设置时间									
+Couldn't start book	无法开始播放有声书									
+Couldn't start library scan	无法开始扫描音乐库									
+Couldn't start playback	无法开始播放									
+Couldn't start the check	无法开始检查									
+Couldn't start the update	无法开始更新									
+Couldn't switch mode	无法切换模式									
+Couldn't switch output	无法切换输出									
+Couldn't update the weather	无法更新天气									
+Created (song not added)	已创建（歌曲未添加）									
+Created + added	已创建并添加									
+Custom EQ: not on this firmware yet	自定义均衡器：此固件尚不支持									
+Debug access is OFF	调试访问已关闭									
+Delete failed	删除失败									
+Delete playlist?	删除播放列表？									
+Device forgotten	已忘记该设备									
+Device Info	设备信息									
+Disable Debug	关闭调试									
+diskOS update	diskOS 更新									
+DRE off	DRE 关									
+DRE on	DRE 开									
+Enable Debug	开启调试									
+Enables SSH over Wi-Fi with a fresh random password.	通过无线网络启用 SSH，并使用新的随机密码。									
+fig.1  TIME	fig.1  时间									
+Internal DAC restored	已恢复内置 DAC									
+Launch failed	启动失败									
+Let the library scan finish first	请先等音乐库扫描完成									
+Library busy - reopen to refresh	音乐库正忙 — 请重新打开以刷新									
+Library busy - try again	音乐库正忙，请重试									
+Library is finishing setup - try again	音乐库正在完成初始化，请重试									
+Library scan running - try again when it finishes	正在扫描音乐库 — 请等扫描结束后重试									
+Mode didn't switch	模式未切换									
+Name too long	名称过长									
+No results	无结果									
+No SD card	未插入 SD 卡									
+No secure random available - NOT enabled.	无法获取安全随机数 — 未启用。									
+No update file found on the SD card	未在 SD 卡上找到更新文件									
+No Wi-Fi	无无线网络									
+Not in library	不在音乐库中									
+Note: hold-to-close is unavailable	注意：长按关闭不可用									
+Outdoor Mode keeps Light on	户外模式会让屏幕保持常亮									
+Output state uncertain - recovering	输出状态不确定 — 正在恢复									
+Output switch failed - internal DAC restored	输出切换失败 — 已恢复内置 DAC									
+Output switched - press play	已切换输出 — 请按播放									
+Password must be 8 to 63 characters	密码长度必须为 8 到 63 个字符									
+Path too long	路径过长									
+Place too long	位置名称过长									
+Player didn't respond	播放器无响应									
+Player is busy - try again	播放器正忙，请重试									
+Player state uncertain - Return to Local	播放器状态不确定 — 请返回本地播放									
+Playlist deleted	播放列表已删除									
+Playlist is empty	播放列表为空									
+Proof can't start now	验证现在无法启动									
+Proof is running - cancel it first	验证正在运行 — 请先取消									
+Proof is stopping - try again	验证正在停止，请重试									
+Queue is busy - try again	队列正忙，请重试									
+Remove from Favourites?	从收藏中移除？									
+Removed from playlist	已从播放列表移除									
+Rename failed	重命名失败									
+Reset diskOS settings?	重置 diskOS 设置？									
+Restart now?	现在重启？									
+Return to local playback to scan	请返回本地播放以扫描									
+Scanning library...	正在扫描音乐库…									
+SD access is held this boot	本次启动已锁定 SD 卡访问									
+SD access is not ready yet	SD 卡访问尚未就绪									
+SD card is busy - try again	SD 卡正忙，请重试									
+SD card is not ready	SD 卡未就绪									
+SD protection unavailable - library and artwork are off	SD 保护不可用 — 音乐库与封面已关闭									
+Search library	搜索音乐库									
+Serial: not available (SSH only)	串口：不可用（仅 SSH）									
+Showing first 80 - refine to narrow	仅显示前 80 项 — 请细化条件									
+Songs, artists, albums	歌曲、艺术家、专辑									
+Source switching unavailable on this firmware	此固件不支持切换音源									
+SSH did not fully stop - still ON. Try Disable again.	SSH 未能完全停止 — 仍处于开启状态。请再次点击关闭。									
+SSH did not start cleanly - press Disable to reset, then try again.	SSH 未能正常启动 — 请点击关闭重置后重试。									
+Storage is switching	存储正在切换									
+Storage protection is unavailable	存储保护不可用									
+Storage state uncertain - reboot device	存储状态不确定 — 请重启设备									
+Switching to Bluetooth receiving	正在切换到蓝牙接收									
+Switching to local playback	正在切换到本地播放									
+Switching to USB audio output	正在切换到 USB 音频输出									
+Switching to USB DAC	正在切换到 USB DAC									
+Switching to USB storage	正在切换到 USB 存储									
+Tap the bar to search	点击搜索栏以搜索									
+Text too long	文本过长									
+The songs are kept.	歌曲会保留。									
+This gives ROOT access to the device. Turn it OFF when finished.	这会授予设备 ROOT 权限。用完后请关闭。									
+Time set	时间已设置									
+Time set - Wi-Fi may correct it	时间已设置 — 无线网络可能会校正									
+Time zone saved - restart to update clock	时区已保存 — 重启后更新时钟									
+Try saving again	请重新保存									
+Unknown artist	未知艺术家									
+Update cancelled	更新已取消									
+Update file	更新文件									
+Updating diskOS	正在更新 diskOS									
+Weather is off in Settings	天气已在设置中关闭									
+Weather unavailable	天气不可用									
+Empty folder	空文件夹									
+Waiting for approval...	等待授权…									
+Same Wi-Fi as this player	与本机连接同一无线网络									
+Serial: USB-C (/dev/ttyACM0)	串口：USB-C（/dev/ttyACM0）									

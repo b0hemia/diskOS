@@ -854,7 +854,7 @@ static void bt_prepare_tick(void){
         i.report.state, i.report_serial, i.playing_frames);
     if(g_bt_prepare.phase == BP_DONE){
         route_loss_reset(); route_state_save(g_bt_prepare.mac); g_startup_route_checked = 1;
-    } else if(g_bt_prepare.phase == BP_FAILED) ui_toast("Bluetooth setup failed");
+    } else if(g_bt_prepare.phase == BP_FAILED) ui_toast(tr("Bluetooth setup failed"));
 }
 static int bt_prepare_route(const char *mac, int automatic){
     if(bp_active(&g_bt_prepare)){
@@ -1100,11 +1100,11 @@ int ui_receiver_in_use(void){ return receiver_theme_blocked(); }
 static void receiver_recover(void){
     receiver_uncertain(); g_rxsw.active = 0; g_rxsw.failed = 1;
     /* Ownership stays held until an explicit Local reconciliation succeeds. */
-    ui_toast("Player state uncertain - Return to Local");
+    ui_toast(tr("Player state uncertain - Return to Local"));
 }
 static int receiver_switch(receiver_source target){
     if(g_rxsw.active){ ui_toast("Switching..."); return -1; }
-    if(g_rxsw.owned && target != RECEIVER_SOURCE_LOCAL){ ui_toast("Return to Local first"); return -1; }
+    if(g_rxsw.owned && target != RECEIVER_SOURCE_LOCAL){ ui_toast(tr("Return to Local first")); return -1; }
     const char *why = receiver_blocked(target);
     if(why){ ui_toast(why); return -1; }
     if(!receiver_expect(target)) return -1;
@@ -1113,7 +1113,7 @@ static int receiver_switch(receiver_source target){
     g_rxsw.target = target; g_rxsw.gen = r.generation;
     g_rxsw.started = lv_tick_get(); memset(&g_rxsw.drain, 0, sizeof g_rxsw.drain); g_rxsw.paused = 0;
     g_source_mode = -1; /* no Local selection while the output may be torn down */
-    ui_toast(target == RECEIVER_SOURCE_AIRPLAY ? "Starting AirPlay..." : "Returning to Local...");
+    ui_toast(target == RECEIVER_SOURCE_AIRPLAY ? tr("Starting AirPlay...") : tr("Returning to Local..."));
     return 0;
 }
 static int receiver_local_teardown(void *ctx){ (void)ctx; return modes_local_teardown(g_rxsw.gen); }
@@ -1289,36 +1289,36 @@ static int source_send(int mode){
 static void storage_unknown(const char *why){
     sd_io_hold(); atomic_store(&g_sd_writable, 0); g_sd_phase = SD_UNKNOWN;
     fprintf(stderr, "storage: %s; SD access remains held\n", why); fflush(stderr);
-    ui_toast("Storage state uncertain - reboot device");
+    ui_toast(tr("Storage state uncertain - reboot device"));
 }
 int ui_set_source_mode(int mode){
     route_loss_invalidate_seek();
-    if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
+    if(modes_output_busy()){ ui_toast(tr("Switching output - try again")); return -1; }
     if(mode == SOURCE_AIRPLAY) return receiver_switch(RECEIVER_SOURCE_AIRPLAY);
     ipc_source_evidence e; ipc_source_snapshot(&e);
     if(g_rxsw.owned || (receiver_available() && e.valid && e.mode == 10)){
         if(mode == 0) return receiver_switch(RECEIVER_SOURCE_LOCAL);
-        ui_toast("Return to Local first"); return -1;
+        ui_toast(tr("Return to Local first")); return -1;
     }
     if(mode < 0 || mode > 3) return -1;
     int v = fw_os_ver();
     if(v != 209 && v != 228 && v != 240 && v != 257){
-        ui_toast("Source switching unavailable on this firmware"); return -1;
+        ui_toast(tr("Source switching unavailable on this firmware")); return -1;
     }
-    if(ui_source_switch_pending()){ ui_toast("Storage is switching"); return -1; }
-    if(g_sd_phase == SD_UNKNOWN || g_sd_hold || !sd_io_healthy()){ ui_toast("SD access is held this boot"); return -1; }
+    if(ui_source_switch_pending()){ ui_toast(tr("Storage is switching")); return -1; }
+    if(g_sd_phase == SD_UNKNOWN || g_sd_hold || !sd_io_healthy()){ ui_toast(tr("SD access is held this boot")); return -1; }
     /* Every source change drives the player (and USB/card ownership with it), so none may happen before this
      * boot's launch verdict has qualified the player - a PENDING or negative verdict refuses it too. */
-    if(atomic_load(&g_launch_verdict) != 1){ ui_toast("SD access is not ready yet"); return -1; }
+    if(atomic_load(&g_launch_verdict) != 1){ ui_toast(tr("SD access is not ready yet")); return -1; }
     if(mode == 3){
         if(g_sd_phase == SD_HOST) return 0;
-        if(scanner_active()){ ui_toast("Let the library scan finish first"); return -1; }
-        if(!storage_player_guarded()){ ui_toast("Storage protection is unavailable"); return -1; }
-        if(!storage_media_local()){ ui_toast("SD card is not ready"); return -1; }
+        if(scanner_active()){ ui_toast(tr("Let the library scan finish first")); return -1; }
+        if(!storage_player_guarded()){ ui_toast(tr("Storage protection is unavailable")); return -1; }
+        if(!storage_media_local()){ ui_toast(tr("SD card is not ready")); return -1; }
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 200000000L; if(ts.tv_nsec >= 1000000000L){ ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        if(pthread_mutex_timedlock(&g_sd_mode_mu, &ts) != 0){ ui_toast("SD card is busy - try again"); return -1; }
-        if(!storage_mark('D', 3)){ pthread_mutex_unlock(&g_sd_mode_mu); ui_toast("Couldn't prepare USB storage"); return -1; }
+        if(pthread_mutex_timedlock(&g_sd_mode_mu, &ts) != 0){ ui_toast(tr("SD card is busy - try again")); return -1; }
+        if(!storage_mark('D', 3)){ pthread_mutex_unlock(&g_sd_mode_mu); ui_toast(tr("Couldn't prepare USB storage")); return -1; }
         sd_io_hold(); atomic_store(&g_sd_writable, 0); g_source_mode = 3;
         g_sd_phase = SD_DRAIN; g_sd_deadline = lv_tick_get() + 20000;
         art_cancel();
@@ -1326,15 +1326,15 @@ int ui_set_source_mode(int mode){
         return 0;
     }
     if(g_sd_phase == SD_HOST){
-        if(!storage_mark('R', mode)){ ui_toast("Couldn't leave USB storage"); return -1; }
+        if(!storage_mark('R', mode)){ ui_toast(tr("Couldn't leave USB storage")); return -1; }
         g_sd_return_mode = mode; g_sd_phase = SD_WAIT_LOCAL;
         g_sd_deadline = lv_tick_get() + 20000;
         if(source_send(mode) < 0){ storage_unknown("return request failed"); return -1; }
         return 0;
     }
     int was_playing = g_playing;
-    if(was_playing && ipc_send_cmd("0201000C0000") < 0){ ui_toast("Player is busy - try again"); return -1; }
-    if(source_send(mode) < 0){ ui_toast("Couldn't switch mode"); return -1; }
+    if(was_playing && ipc_send_cmd("0201000C0000") < 0){ ui_toast(tr("Player is busy - try again")); return -1; }
+    if(source_send(mode) < 0){ ui_toast(tr("Couldn't switch mode")); return -1; }
     g_source_mode = mode;
     if(mode == 0 && was_playing) ipc_send_cmd("0201000C0000");
     return 0;
@@ -1448,7 +1448,7 @@ static int cast_select_playlist(long pid, int pos1);
 static void cast_set_mode(int mode);
 static int local_start_refuse(void){
     if(!local_start_blocked()) return 0;
-    ui_toast("Stop beaming to play this on the Disc");
+    ui_toast(tr("Stop beaming to play this on the Disc"));
     return 1;
 }
 static int send_play_mode(int mode){
@@ -1963,11 +1963,11 @@ static void localplayer_workmode_cb(lv_timer_t *t){
     fprintf(stderr,"v2.40 workmode: local-init sent once (gen %u)\n", gen); fflush(stderr);
 }
 void ui_rescan_library(void){
-    if(scanner_active()){ if(scanner_cancel()) ui_toast("Cancelling scan..."); return; }   /* refused once it is committing: completion reports */   /* the row reads "Stop" while a scan runs */
-    if(!ui_local_playback_allowed()){ ui_toast("Return to local playback to scan"); return; }
-    if(!sd_io_allowed()){ ui_toast("SD card is not ready"); return; }
-    if(scanner_start() != 0){ ui_toast("Couldn't start library scan"); return; }
-    ui_toast("Scanning library...");
+    if(scanner_active()){ if(scanner_cancel()) ui_toast(tr("Cancelling scan...")); return; }   /* refused once it is committing: completion reports */   /* the row reads "Stop" while a scan runs */
+    if(!ui_local_playback_allowed()){ ui_toast(tr("Return to local playback to scan")); return; }
+    if(!sd_io_allowed()){ ui_toast(tr("SD card is not ready")); return; }
+    if(scanner_start() != 0){ ui_toast(tr("Couldn't start library scan")); return; }
+    ui_toast(tr("Scanning library..."));
 }
 /* Poll for scan completion: reload the library from the rebuilt DB, refresh the view, toast. */
 /* 1 once every .m4b has been moved out of SONG into BOOKS. Until then a music play (which the stock player
@@ -2108,12 +2108,12 @@ static uint32_t g_book_noadopt_until = 0;  /* after an explicit play, don't let 
 static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_idx){
     if(cast_on() && build_idx < 0 && cast_list_type(list_type)) return cast_select_list(list_type, name, pos1, 0);   /* Cast 14e2 */
     if(local_start_refuse()) return 0;   /* Cast 14a: first, before any other check, write or frame */
-    if(modes_output_busy()){ ui_toast("Switching output - try again"); return 0; }   /* an output switch (0666 re-init) is in flight or recovering */
-    if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
+    if(modes_output_busy()){ ui_toast(tr("Switching output - try again")); return 0; }   /* an output switch (0666 re-init) is in flight or recovering */
+    if(!ui_local_playback_allowed()){ ui_toast(tr("Return to local playback first")); return 0; }
     /* A music list play (not a custom playlist, type 5) makes the stock player build its queue from the
      * UNFILTERED SONG table. If a .m4b hasn't migrated out yet, it would leak into that queue - so ensure
      * migration first, and refuse the play (rather than queue a book) if it still can't complete. */
-    if(list_type != 5 && !books_ensure_migrated()){ ui_toast("Library is finishing setup - try again"); return 0; }
+    if(list_type != 5 && !books_ensure_migrated()){ ui_toast(tr("Library is finishing setup - try again")); return 0; }
     ui_cancel_book_resume();   /* a new list play supersedes any pending audiobook resume seek */
     ui_disarm_book_eoc();      /* explicit navigation disarms any end-of-chapter sleep (so a later path change can only be an auto-rollover) */
     g_book_noadopt_until = lv_tick_get() + 4000;   /* the player may still report the OLD book while this play loads -> don't adopt it */
@@ -2123,7 +2123,7 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
     }
     if(pos1 < 1) pos1 = 1;
     if(!name) name = "";
-    if(strlen(name) >= 380){ ui_toast("Couldn't play that list"); return 0; }   /* the frame must hold the WHOLE name (a type-7 artist+album name is up to ~2x160 chars) */
+    if(strlen(name) >= 380){ ui_toast(tr("Couldn't play that list")); return 0; }   /* the frame must hold the WHOLE name (a type-7 artist+album name is up to ~2x160 chars) */
     char f[420];
     int sent = 0;
     ui_note_transport_sent();
@@ -2158,7 +2158,7 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
             play_request_arm(&cur, g_playing);   /* cur and g_playing are the pre-send state */
             ui_toast("Starting...");
         } else {
-            ui_toast("Couldn't start playback");
+            ui_toast(tr("Couldn't start playback"));
         }
     }
     fflush(stderr);
@@ -2171,10 +2171,10 @@ int ui_play_list(int list_type, const char *name, int pos1){ return ui_play_list
 int ui_play_favorite(int love_id, int pos1){
     if(cast_on()) return cast_select_favorite(love_id);   /* Cast 14e2 */
     if(local_start_refuse()) return 0;   /* Cast 14a */
-    if(love_id <= 0 || pos1 < 1){ ui_toast("Couldn't find that song"); return 0; }
+    if(love_id <= 0 || pos1 < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
     /* prove this exact track starts before caching scope; a row gone since the list filled would only be refused */
     char lpath[TRACK_PATH_MAX];
-    if(!mdb_love_path(love_id, lpath, sizeof lpath)){ ui_toast("Couldn't find that song"); return 0; }
+    if(!mdb_love_path(love_id, lpath, sizeof lpath)){ ui_toast(tr("Couldn't find that song")); return 0; }
     return ui_play_list_ex(6, "", pos1, love_id);
 }
 /* Play a custom playlist (list_type 5) by its id, from 1-based track pos. */
@@ -2187,13 +2187,13 @@ int ui_play_playlist(long pid, int pos){
      * The caller (playlistview) has already set the music play-mode via ui_set_workmode, so this is
      * NOT Single. */
     int n = mdb_reserved_slot_set_playlist(pid);
-    if(n <= 0){ ui_toast("Couldn't prepare playlist - try again"); return 0; }
+    if(n <= 0){ ui_toast(tr("Couldn't prepare playlist - try again")); return 0; }
     g_book_single_mode = 0;                                 /* not a book */
     send_play_mode(cfg_get_int("work_mode", 0));  /* set the music play-mode explicitly - a song-row tap in a playlist does not, and a prior book left Single */
     if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");  /* local work-mode: a type-5 play from an idle player needs it (same as a book) */
     if(pos < 1) pos = 1;
     int ppos = mdb_reserved_slot_player_pos(pid, pos);      /* the tapped row in the player's read of the slot */
-    if(ppos < 1){ ui_toast("Couldn't find that song"); return 0; }   /* never start a guessed, possibly different song */
+    if(ppos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }   /* never start a guessed, possibly different song */
     pos = ppos;
     return ui_play_list(5, "", pos);                        /* seq 0 = reserved slot, now the playlist */
 }
@@ -2202,9 +2202,9 @@ int ui_play_playlist(long pid, int pos){
  * pending (the list being jumped in may not be the one on screen). Same local-play preamble rule as ui_play_list. */
 int ui_queue_jump(int ord1){
     if(local_start_refuse()) return -1;   /* Cast 14a: before modes_local_init and the 0100 jump. Up Next while casting never gets here (14f: upnext.c posts a JUMP with cw_jump); this stays the guard against local audio on top of the receiver */
-    if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
-    if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return -1; }
-    if(g_play_pending){ ui_toast("Queue is updating - try again"); return -1; }
+    if(modes_output_busy()){ ui_toast(tr("Switching output - try again")); return -1; }
+    if(!ui_local_playback_allowed()){ ui_toast(tr("Return to local playback first")); return -1; }
+    if(g_play_pending){ ui_toast(tr("Queue is updating - try again")); return -1; }
     if(ord1 < 1 || ord1 > 0xFFFF) return -1;
     ui_cancel_book_resume();
     ui_disarm_book_eoc();
@@ -2223,21 +2223,21 @@ int ui_queue_jump(int ord1){
  * the position is taken. Returns 1 if a play was sent (0 when ui_play_list_ex refused it or the send failed). Never sends a position computed against a different list. */
 int ui_play_plan(mdb_plan_t *plan, int song_id){
     /* every failure path toasts once (here or in ui_play_list_ex), so callers only return */
-    if(!plan || !plan->ids || plan->count <= 0){ ui_toast("Couldn't play that list"); return 0; }
+    if(!plan || !plan->ids || plan->count <= 0){ ui_toast(tr("Couldn't play that list")); return 0; }
     if(cast_on()) return cast_select_plan(plan, song_id);   /* Cast 14e2: the plan's own ids, no reserved slot */
     if(plan->list_type == 5){
         if(local_start_refuse()) return 0;   /* Cast 14a: before the plan DB write, 0102 and 0657 (types 2/3/7 are refused in ui_play_list_ex) */
-        if(!mdb_plan_materialize(plan)){ ui_toast("Couldn't play that list"); return 0; }
+        if(!mdb_plan_materialize(plan)){ ui_toast(tr("Couldn't play that list")); return 0; }
         int pos = mdb_plan_pos(plan, song_id);
-        if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
+        if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
         g_book_single_mode = 0;
         send_play_mode(cfg_get_int("work_mode", 0));
         if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");
         return ui_play_list_ex(5, "", pos, -1);
     }
-    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
+    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7){ ui_toast(tr("Couldn't play that list")); return 0; }
     int pos = mdb_plan_pos(plan, song_id);
-    if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
+    if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
     return ui_play_list_ex(plan->list_type, plan->name, pos, -1);
 }
 /* Favourite/unfavourite the CURRENT song (0104: 1=love -> MY_LOVE, 0=unlove). */
@@ -2245,8 +2245,8 @@ int ui_play_plan(mdb_plan_t *plan, int song_id){
  * mdb_unfavorite (remove by MY_LOVE.ID); there is no add (stock adds through 0104 only, nothing here inserts MY_LOVE rows), so a toggle cannot be done
  * by id. While Cast is the source it is refused and nothing is sent. A receiver source refuses too (0104 names the retained LOCAL song). */
 int ui_set_favorite(int on){
-    if(ui_receiver_in_use()){ ui_toast("Return to Local first"); return 0; }
-    if(playback_source() != PB_SRC_LOCAL){ ui_toast("Return to local playback first"); return 0; }
+    if(ui_receiver_in_use()){ ui_toast(tr("Return to Local first")); return 0; }
+    if(playback_source() != PB_SRC_LOCAL){ ui_toast(tr("Return to local playback first")); return 0; }
     return ipc_send_cmd(on ? "0104000C0001" : "0104000C0000") == 0;
 }
 /* Song tap -> play the exact track.  Inside an album/artist/genre drill we use
@@ -2271,7 +2271,7 @@ static int on_song_play(int id){
     if(lt == 2 && mdb_artist_mode()){              /* Artists by album artist: the player's queue only if it matches */
         mdb_plan_t plan; int ok = 0;
         if(mdb_artist_plan(name, &plan)){ ok = ui_play_plan(&plan, id); mdb_plan_free(&plan); }   /* ui_play_plan toasts its own failures */
-        else ui_toast("Couldn't play that song");   /* never another scope: next/prev must stay in the group */
+        else ui_toast(tr("Couldn't play that song"));   /* never another scope: next/prev must stay in the group */
         return ok;
     }
     int pos = mdb_play_pos(id, lt, name);
@@ -2282,7 +2282,7 @@ static int on_song_play(int id){
         lt = 1; name[0] = 0;
         pos = mdb_play_pos(id, 1, "");
     }
-    if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }  /* don't fall back to track 1 */
+    if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }  /* don't fall back to track 1 */
     return ui_play_list_tap(lt, name, pos, id);
 }
 /* Folder browser -> play a track by absolute path (L24). Resolves the path to its library row and
@@ -2290,10 +2290,10 @@ static int on_song_play(int id){
 int ui_play_song_by_path(const char *path){
     if(!path || !*path) return 0;
     int id = mdb_song_id_by_path(path);
-    if(id < 0){ ui_toast("Library busy - try again"); return 0; }
-    if(id == 0){ ui_toast("Not in library"); return 0; }
+    if(id < 0){ ui_toast(tr("Library busy - try again")); return 0; }
+    if(id == 0){ ui_toast(tr("Not in library")); return 0; }
     int pos = mdb_play_pos(id, 1, "");
-    if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
+    if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
     return ui_play_list_tap(1, "", pos, id);
 }
 
@@ -2331,7 +2331,7 @@ void ui_cancel_book_resume(void){
         if(s.have_track && strcmp(s.path, g_book_sess) == 0 && s.position_ms > 0
            && (int32_t)(s.pos_seq - s.path_seq) > 0 &&
            !mdb_book_save(g_book_sess, g_book_sess, s.position_ms, 0))
-            ui_toast("Couldn't save book position");
+            ui_toast(tr("Couldn't save book position"));
     }
     g_book_sess[0] = 0;
     g_book_resume_ms = -1;
@@ -2368,7 +2368,7 @@ void ui_book_user_seeked(long target_ms){
                s.playback_token == g_user_seek_state.playback_token &&
                !strcmp(s.path, g_user_seek_state.path) && mdb_is_book_path(s.path) &&
                !mdb_book_save(s.path, s.path, target_ms, 0))
-                ui_toast("Couldn't save book position - try again");
+                ui_toast(tr("Couldn't save book position - try again"));
         }
         return;
     }
@@ -2384,7 +2384,7 @@ void ui_book_user_seeked(long target_ms){
             g_book_resume_target = target_ms;                   /* re-arm the confirmation gate: keep checkpoint/cancel-flush DISABLED until a real post-seek position reaches this target, so a stale pre-seek frame can't overwrite this seek's bookmark (the immediate save below already makes the target durable) */
             g_book_ckpt_ok = 0;
             if(!mdb_book_save(g_book_sess, g_book_sess, target_ms, 0))
-                ui_toast("Couldn't save book position - try again");
+                ui_toast(tr("Couldn't save book position - try again"));
         } else {
             g_book_ckpt_ok = 1;                                 /* no concrete target to confirm -> allow checkpointing */
         }
@@ -2394,19 +2394,19 @@ void ui_book_user_seeked(long target_ms){
 /* Play an audiobook (v1: single-file .m4b) and resume at resume_ms (0 = start). */
 int ui_play_book(const char *path, long resume_ms){
     if(local_start_refuse()) return 0;   /* Cast 14a (owner decision 77): audiobooks are refused while casting; before the slot write, 0657 and 0102 */
-    if(modes_output_busy()){ ui_toast("Switching output - try again"); return 0; }
-    if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
+    if(modes_output_busy()){ ui_toast(tr("Switching output - try again")); return 0; }
+    if(!ui_local_playback_allowed()){ ui_toast(tr("Return to local playback first")); return 0; }
     if(!path || !*path) return 0;
     /* The path must fit the 1023-byte decoded report limit so resume and checkpoint identities round-trip.
      * Reject early with feedback rather than start a book we can't track. */
-    if(strlen(path) >= sizeof g_book_sess){ ui_toast("Path too long"); return 0; }
+    if(strlen(path) >= sizeof g_book_sess){ ui_toast(tr("Path too long")); return 0; }
     /* ISOLATED playback: a book plays from a RESERVED custom-playlist slot (list_type 5, seq 0), never
      * the all-songs scope, so it can never share the music queue. Device-verified 2026-09-18: the player
      * reads the reserved slot's membership AND registry fresh on each play (no mq_player restart), a
      * member with no SONG row still decodes, and Single play-mode stops cleanly at the book's end without
      * rolling into the stale alternate buffer. Set the slot to this book, force Single mode (transient -
      * the next music play restores the user's mode via play_list_mode), then play seq 0. */
-    if(!mdb_reserved_slot_set(path)){ ui_toast("Couldn't start book"); return 0; }
+    if(!mdb_reserved_slot_set(path)){ ui_toast(tr("Couldn't start book")); return 0; }
     /* A type-5 play from an idle player can leave the work-mode NULL (player logs NO_WORK_MODE and never
      * starts). Re-assert the local-play route + work-mode first - device-verified this is what a book
      * play needs; ui_play_list's own preamble is gated to V2.40, but a book must start on V2.09/V2.28 too.
@@ -2416,7 +2416,7 @@ int ui_play_book(const char *path, long resume_ms){
                                                             * we're already on the local route (gated above), and a
                                                             * redundant out_dev re-init pauses the stream ~1.5s in. */
     }
-    if(send_play_mode(4) != 0){ ui_toast("Couldn't start book"); return 0; }   /* Single play-mode is REQUIRED for clean EOF isolation; if it can't be set, don't start the book unguarded */
+    if(send_play_mode(4) != 0){ ui_toast(tr("Couldn't start book")); return 0; }   /* Single play-mode is REQUIRED for clean EOF isolation; if it can't be set, don't start the book unguarded */
     g_book_single_mode = 1;                                 /* remember to restore the music mode on the next music play */
     if(!ui_play_list(5, "", 1)) return 0;                   /* frame 0100001000000005 -> reserved slot (seq 0): an isolated 1-item queue; not sent -> no session */
     g_play_pending = 0;                                     /* a book owns its own load-confirmation via the book session (book_tick's deadline), not the music-scope playback-start monitor - which false-fires when re-tapping the already-current book (path unchanged) */
@@ -2580,11 +2580,11 @@ static void book_tick(lv_timer_t *t){
  * library and must not inherit a stale Library album/artist/genre drill context. */
 static int on_search_play(int id){
     int pos = mdb_play_pos(id, 1, "");          /* lt=1 = full library */
-    if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
+    if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
     return ui_play_list_tap(1, "", pos, id);
 }
 void ui_set_workmode(int mode){
-    if(ui_receiver_in_use()){ ui_toast("Return to Local first"); return; }
+    if(ui_receiver_in_use()){ ui_toast(tr("Return to Local first")); return; }
     if(cast_on()){ cast_set_mode(mode); return; }   /* Cast 14e2: the Cast cursor only, never a 0102 */
     /* LOCAL play-mode setter = command 0102 (class 1): 0102 000C <mode 4hex>.
      * GROUND TRUTH captured 2026-06-25 by strace'ing the stock UI's mq_timedsend
@@ -2682,10 +2682,10 @@ static void app_run(const char *exec){
     /* preflight: a missing/non-executable app shouldn't blank the screen for nothing */
     if(access(exec, X_OK) != 0){
         lv_obj_invalidate(lv_screen_active()); lv_refr_now(NULL);
-        ui_toast("Can't launch app");
+        ui_toast(tr("Can't launch app"));
         return;
     }
-    if(!gpio_gpb_pin()) ui_toast("Note: hold-to-close is unavailable");   /* no silent loss of the escape */
+    if(!gpio_gpb_pin()) ui_toast(tr("Note: hold-to-close is unavailable"));   /* no silent loss of the escape */
     int failed = 0, killed = 0;
     pid_t pid = fork();
     if(pid == 0){
@@ -2729,8 +2729,8 @@ static void app_run(const char *exec){
     /* reclaim the screen: invalidate everything and force an immediate redraw */
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(NULL);
-    if(killed)      ui_toast("App force-closed");
-    else if(failed) ui_toast("Launch failed");
+    if(killed)      ui_toast(tr("App force-closed"));
+    else if(failed) ui_toast(tr("Launch failed"));
 }
 
 /* one-shot: re-request the player's current-track metadata shortly after launch,
@@ -3786,7 +3786,7 @@ static void sd_degraded_notice_cb(lv_timer_t *t){
     int fd = open("/tmp/.diskos-sd-protection-notice", O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
     if(fd >= 0) close(fd);
     else if(errno == EEXIST) return;
-    ui_toast("SD protection unavailable - library and artwork are off");
+    ui_toast(tr("SD protection unavailable - library and artwork are off"));
 }
 static void sd_features_gate_cb(lv_timer_t *t){
     static int waited = 0, started = 0;
@@ -3883,12 +3883,12 @@ int ui_theme_reload(const char *screen){
                  "Shutdown didn't complete - restart the Disc to use the card" : "Shutting down");
         return -1;
     }
-    if(receiver_theme_blocked()){ ui_toast("Return to Local first"); return -1; }
-    if(scanner_active()){ ui_toast("Library scan running - try again when it finishes"); return -1; }
+    if(receiver_theme_blocked()){ ui_toast(tr("Return to Local first")); return -1; }
+    if(scanner_active()){ ui_toast(tr("Library scan running - try again when it finishes")); return -1; }
 #ifdef DISKOS_AIRPLAY_PROOF
-    if(!ap_proof_reload_ready()){ ui_toast("Proof is stopping - try again"); return -1; }
+    if(!ap_proof_reload_ready()){ ui_toast(tr("Proof is stopping - try again")); return -1; }
 #endif
-    if(!sender_reload_ready()){ ui_toast("Beam is stopping - try again"); return -1; }
+    if(!sender_reload_ready()){ ui_toast(tr("Beam is stopping - try again")); return -1; }
     if(!wifi_prepare_reload() || !radio_monitor_prepare_reload())return theme_reload_defer(screen);
     cast_ui_stop();   /* 17a: no discovery child or worker across the exec */
     cast_end_for_reload();   /* 16b: the receiver is told to STOP (bounded) before the exec drops the session */
@@ -3909,7 +3909,7 @@ int ui_theme_reload(const char *screen){
     wifi_reload_cancel(); /* failed exec must release the parked workers */
     radio_monitor_reload_cancel();
     alarm(0);
-    ui_toast("Couldn't apply the theme now - it applies next start");
+    ui_toast(tr("Couldn't apply the theme now - it applies next start"));
     return -1;
 }
 /* Settings changes retain their original values until the asynchronous barrier
@@ -4098,7 +4098,7 @@ static int cast_post_select_k(const int *ids, int n, int start, int kind){
     cc_ev e; memset(&e, 0, sizeof e); e.type = CC_EV_SELECT; e.ids = ids; e.n = n; e.start_index = start; e.kind = kind;
     e.mode = cfg_get_int("work_mode", -1);                        /* the mode the user last chose, also while casting (cast_set_mode keeps it) */
     if(e.mode < 0 || e.mode > 4) e.mode = ui_play_mode_now();
-    if(start < 0 || start >= n || e.mode < 0 || (playback_source() == PB_SRC_AIRPLAY ? aps_queue_select(g_sender.queue, ids, n, start, e.mode, kind) : cw_post(g_cw, &e)) < 0){ ui_toast("Couldn't play that list"); return 0; }   /* never a silent start at 0 */
+    if(start < 0 || start >= n || e.mode < 0 || (playback_source() == PB_SRC_AIRPLAY ? aps_queue_select(g_sender.queue, ids, n, start, e.mode, kind) : cw_post(g_cw, &e)) < 0){ ui_toast(tr("Couldn't play that list")); return 0; }   /* never a silent start at 0 */
     return 1;
 }
 static int cast_post_select(const int *ids, int n, int start){ return cast_post_select_k(ids, n, start, 0); }
@@ -4108,24 +4108,24 @@ static int cast_select_list(int list_type, const char *name, int pos1, int tap_i
     int *ids = n > 0 && n <= CQ_MAX_OCCURRENCES ? malloc((size_t)n * sizeof *ids) : NULL;
     if(ids && mdb_list_song_ids(list_type, name, ids, n) == n){
         r = cast_post_select(ids, n, cw_start_index(ids, n, pos1, tap_id));   /* -1 (the tapped song is not in the list) is refused with a toast */
-    } else ui_toast("Couldn't play that list");
+    } else ui_toast(tr("Couldn't play that list"));
     free(ids);
     return r;
 }
 static int cast_select_favorite(int love_id){
     int n = mdb_favorite_count(), m, start = -1, r = 0;
     int *ids = n > 0 && n <= CQ_MAX_OCCURRENCES ? malloc((size_t)n * 2 * sizeof *ids) : NULL;   /* song ids, then the MY_LOVE ids */
-    if(!ids){ ui_toast("Couldn't play that list"); return 0; }
+    if(!ids){ ui_toast(tr("Couldn't play that list")); return 0; }
     m = mdb_favorite_ids(ids, ids + n, n);
     for(int i = 0; i < m && love_id > 0; i++) if(ids[n + i] == love_id){ start = i; break; }
-    if(start < 0) ui_toast("Couldn't find that song"); else r = cast_post_select(ids, m, start);
+    if(start < 0) ui_toast(tr("Couldn't find that song")); else r = cast_post_select(ids, m, start);
     free(ids);
     return r;
 }
 static int cast_select_plan(const mdb_plan_t *plan, int song_id){
     int pos = mdb_plan_pos(plan, song_id);
-    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 5 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
-    if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
+    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 5 && plan->list_type != 7){ ui_toast(tr("Couldn't play that list")); return 0; }
+    if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
     return cast_post_select(plan->ids, plan->count, pos - 1);
 }
 /* Slice 14g: a playlist is its CUSTOM_PLAYLIST row ids (kind 1, owner decision 77), in the Playlist screen's order. pos1 = the 1-based tapped row; outside the list
@@ -4133,17 +4133,17 @@ static int cast_select_plan(const mdb_plan_t *plan, int song_id){
 static int cast_select_playlist(long pid, int pos1){
     int n = pid > 0 ? mdb_playlist_rows(pid, NULL, 0) : -1, r = 0;
     int *ids = n > 0 && n <= CQ_MAX_OCCURRENCES ? malloc((size_t)n * sizeof *ids) : NULL;
-    if(n == 0){ ui_toast("Playlist is empty"); return 0; }
+    if(n == 0){ ui_toast(tr("Playlist is empty")); return 0; }
     if(ids && pos1 >= 1 && mdb_playlist_rows(pid, ids, n) == n){
         int start = cw_start_index(ids, n, pos1, 0);
-        if(start < 0) ui_toast("Couldn't find that song"); else r = cast_post_select_k(ids, n, start, 1);
-    } else ui_toast(ids && pos1 < 1 ? "Couldn't find that song" : "Couldn't play that list");
+        if(start < 0) ui_toast(tr("Couldn't find that song")); else r = cast_post_select_k(ids, n, start, 1);
+    } else ui_toast(ids && pos1 < 1 ? tr("Couldn't find that song") : tr("Couldn't play that list"));
     free(ids);
     return r;
 }
 static void cast_set_mode(int mode){   /* the Cast cursor and the saved mode; the local player is not told (owner decision 77) */
     cc_ev e; memset(&e, 0, sizeof e); e.type = CC_EV_MODE; e.mode = mode < 0 || mode > 4 ? 0 : mode;
-    if((playback_source() == PB_SRC_AIRPLAY ? aps_queue_mode(g_sender.queue, e.mode) : cw_post(g_cw, &e)) < 0){ ui_toast("Queue is updating - try again"); return; }
+    if((playback_source() == PB_SRC_AIRPLAY ? aps_queue_mode(g_sender.queue, e.mode) : cw_post(g_cw, &e)) < 0){ ui_toast(tr("Queue is updating - try again")); return; }
     cfg_set_int("work_mode", e.mode);
 }
 /* ---- Cast power (slice 16a). Idle hold, sleep-timer expiry and the SD gate, all derived from the machine and the session so a dead session
@@ -4212,7 +4212,7 @@ static void cast_tick(const track_state_t *st, const cs_snapshot *ss){
         if(g_cw && pm >= 0){
             cc_ev e; memset(&e, 0, sizeof e); e.start_ms = (int)g_ho.pos; e.media_id = ss->media_id; e.dur_ms = (int)g_ho.dur; e.was_playing = g_ho.was_playing;
             (void)cw_post_enter(g_cw, &e, pm, st->pos_id, g_ho.path);
-        } else ui_toast("Couldn't play that list");   /* unknown play mode or no worker: the handoff's one track keeps playing */
+        } else ui_toast(tr("Couldn't play that list"));   /* unknown play mode or no worker: the handoff's one track keeps playing */
     } else cast_ev(CC_EV_SNAPSHOT, ss, 0);
     if(!g_cast_stay && ss->media_id && (ss->player == CS_PL_PLAYING || ss->player == CS_PL_BUFFERING || ss->player == CS_PL_PAUSED)){   /* facade play state + position */
         const pb_snapshot *f = playback_effective(); pb_cast_state c;
@@ -4385,11 +4385,11 @@ static void ap_btn_cb(lv_event_t *e){
     if(ap_active(&g_ap)){ ap_proof_cancel(); return; }
     track_state_t st; ipc_get_state(&st);
     ho_local l = ap_local(&st, g_playing);
-    if(modes_output_busy() || (l.path && mdb_is_book_path(l.path)) || !ui_cast_keys_ok()){ ui_toast("Proof can't start now"); return; }   /* the same 16b guards as cast_pick */
-    if(ap_start(&g_ap, lv_tick_get(), &l) < 0) ui_toast("Proof can't start now");
+    if(modes_output_busy() || (l.path && mdb_is_book_path(l.path)) || !ui_cast_keys_ok()){ ui_toast(tr("Proof can't start now")); return; }   /* the same 16b guards as cast_pick */
+    if(ap_start(&g_ap, lv_tick_get(), &l) < 0) ui_toast(tr("Proof can't start now"));
 }
 static void ap_surface_cb(lv_timer_t *t){
-    (void)t; lv_label_set_text(g_ap_lbl, ap_active(&g_ap) ? "Cancel" : "AP proof");
+    (void)t; lv_label_set_text(g_ap_lbl, ap_active(&g_ap) ? "Cancel" : tr("AP proof"));
     if(ap_pin_wanted(&g_ap) && !kbinput_active()) kbinput_open("TV PIN", NULL, ap_pin_done);
 }
 static void ap_proof_init(void){
@@ -4403,7 +4403,7 @@ static void ap_proof_init(void){
 }
 static int ap_proof_dispatch(const track_state_t *st, int playing){   /* 1 = the proof owns this loop; Cast cannot start alongside it */
     if(!ap_active(&g_ap)){ power_set_hold(POWER_HOLD_AIRPLAY, 0); return 0; }
-    if(g_pickreq.pend){ g_pickreq.pend = 0; ui_toast("Proof is running - cancel it first"); }   /* a picker request posted meanwhile must not start when the proof ends */
+    if(g_pickreq.pend){ g_pickreq.pend = 0; ui_toast(tr("Proof is running - cancel it first")); }   /* a picker request posted meanwhile must not start when the proof ends */
     ho_local pl = ap_local(st, playing);
     if(g_cast_end){ g_cast_end = 0; ap_proof_cancel(); }   /* an explicit local output selection ends it first */
     ap_tick(&g_ap, lv_tick_get(), &pl);
@@ -4415,7 +4415,7 @@ static int ap_proof_dispatch(const track_state_t *st, int playing){   /* 1 = the
 /* Production sender integration. UI thread owns the shared handoff. */
 static int sender_pause(void){ return ipc_send_cmd("0201000C0000"); }
 static void sender_say(ho_msg msg){ if(!g_sender.error) ho_x_msg(NULL, msg); }
-static void sender_notice(pb_cmd command){ ui_toast(command == PB_CMD_VOLUME ? "Receiver volume is unavailable" : "Could not change playback"); }
+static void sender_notice(pb_cmd command){ ui_toast(command == PB_CMD_VOLUME ? tr("Receiver volume is unavailable") : tr("Could not change playback")); }
 static int sender_sink(pb_cmd cmd, long arg){
     if(cmd == PB_CMD_VOLUME){
         if(arg < 0 || arg > VOL_MAX) return -1;
@@ -4591,9 +4591,9 @@ static int sender_dispatch(const track_state_t *st, int playing){
         if(g_pickreq.pend) g_pickreq.pend = 0;
         aps_sender_tick(&g_sender, &local, now);
         static unsigned last_skipped, last_unsupported, last_changed;
-        if(g_sender.queue_changed != last_changed){ if(g_sender.queue_changed) ui_toast("Queue changed"); last_changed = g_sender.queue_changed; }
+        if(g_sender.queue_changed != last_changed){ if(g_sender.queue_changed) ui_toast(tr("Queue changed")); last_changed = g_sender.queue_changed; }
         if(g_sender.unsupported_choice != last_unsupported){
-            if(g_sender.unsupported_choice) ui_toast("This track can't be beamed");
+            if(g_sender.unsupported_choice) ui_toast(tr("This track can't be beamed"));
             last_unsupported = g_sender.unsupported_choice;
         }
         if(g_sender.skipped != last_skipped){
@@ -4607,8 +4607,8 @@ static int sender_dispatch(const track_state_t *st, int playing){
     if(!aps_sender_active(&g_sender) && g_sender_return.pending){
         if(g_sender_return.pending == 1){
             g_sender_return.pending = 0;
-            if(!g_sender.stop_confirmed && !g_sender_return.force) ui_toast("TV stop was not confirmed");
-            else if(!cast_sd_open() || ui_receiver_in_use() || local_start_refuse()) ui_toast("Disc playback is unavailable");
+            if(!g_sender.stop_confirmed && !g_sender_return.force) ui_toast(tr("TV stop was not confirmed"));
+            else if(!cast_sd_open() || ui_receiver_in_use() || local_start_refuse()) ui_toast(tr("Disc playback is unavailable"));
             else {
                 int started;
                 if(g_sender_return.id){
@@ -4619,10 +4619,10 @@ static int sender_dispatch(const track_state_t *st, int playing){
                      * preserve arbitrary order or duplicate occurrences. */
                     started = mdb_reserved_slot_set(g_sender_return.view.path) && ui_play_list(5, "", 1);
                 }
-                if(!started) ui_toast("Couldn't start playback");
+                if(!started) ui_toast(tr("Couldn't start playback"));
                 else {
                     /* Stock handles 0100 before 0103; do not wait for an A2 poll. */
-                    if(ui_seek_to(g_sender_return.view.position_ms) < 0) ui_toast("Couldn't seek - try again");
+                    if(ui_seek_to(g_sender_return.view.position_ms) < 0) ui_toast(tr("Couldn't seek - try again"));
                     else ui_np_hold_return(g_sender_return.view.path, g_sender_return.view.position_ms);
                     track_state_t ready; unsigned toggle, after_report;
                     g_sender_return.pending = 2; g_sender_return.deadline = now + 5000;
@@ -4636,14 +4636,14 @@ static int sender_dispatch(const track_state_t *st, int playing){
                 }
             }
         } else if(ipc_generation() != g_sender_return.generation){
-            g_sender_return.pending = 0; ui_toast("Player restarted - press play");
+            g_sender_return.pending = 0; ui_toast(tr("Player restarted - press play"));
         } else if(ipc_transport_seq() != g_sender_return.transport){
             g_sender_return.pending = 0;
         } else if((int32_t)(now - g_sender_return.deadline) >= 0){
             track_state_t report; unsigned serial, toggle, after;
             int valid = ipc_resume_snapshot(&report, &serial, &toggle, &after);
             fprintf(stderr, "AirPlay return timeout: report=%u before=%u valid=%d track=%d state=%d id=%d want=%d path=%d\n", serial, g_sender_return.report, valid, report.have_track, report.state, report.pos_id, g_sender_return.id, !strcmp(report.path, g_sender_return.view.path));
-            g_sender_return.pending = 0; ui_toast("Couldn't start playback");
+            g_sender_return.pending = 0; ui_toast(tr("Couldn't start playback"));
         } else {
             track_state_t ready; unsigned report, toggle, after_report;
             if(ipc_resume_snapshot(&ready, &report, &toggle, &after_report) &&
@@ -5108,7 +5108,7 @@ int main(int argc, char **argv){
         if(play_start_failed(&st)){
             if(g_play_pending && lv_tick_elaps(g_play_pending) > 6000){
                 g_play_pending = 0;
-                ui_toast("Couldn't start playback");
+                ui_toast(tr("Couldn't start playback"));
                 /* No automatic 0666/0657: 0666 releases a live local output. */
             }
         }
@@ -5183,8 +5183,8 @@ int main(int argc, char **argv){
             /* one toast per tick - toast.c shows only one at a time, so an `if/if`
              * would let the 2nd clobber the 1st. else-if leaves the other flag set
              * to surface on the next tick (both are rare; the 1-tick stagger is unseen). */
-            if(cfg_take_save_error())       ui_toast("Couldn't save settings");
-            else if(ipc_take_send_error())  ui_toast("Player didn't respond");
+            if(cfg_take_save_error())       ui_toast(tr("Couldn't save settings"));
+            else if(ipc_take_send_error())  ui_toast(tr("Player didn't respond"));
         }
 #ifdef DISKOS_PROFILE
         struct timespec pa, pb; clock_gettime(CLOCK_MONOTONIC, &pa);

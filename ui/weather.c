@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <time.h>
+#include "i18n.h"
 
 LV_FONT_DECLARE(font_weather16)
 static lv_font_t s_appwfont;   /* montserrat_22 + weather-icon fallback */
@@ -272,7 +273,7 @@ void weather_set_enabled(int on)
     if (on) {
         g_wwant = 1; g_wback = 0;
         pthread_mutex_lock(&g_wx_mu);
-        home_set_weather(g_have ? g_wbuf : "Weather unavailable");
+        home_set_weather(g_have ? g_wbuf : tr("Weather unavailable"));
         pthread_mutex_unlock(&g_wx_mu);
     }
     else    { home_set_weather(""); saver_set_weather(""); }
@@ -330,13 +331,13 @@ void weather_poll(lv_timer_t *t)
         }
         if (g_wasked && !g_wwant && g_wjobgen == g_wgen) {   /* the asked refresh finished (not an earlier fetch) */
             g_wasked = 0;
-            if (fail) ui_toast("Couldn't update the weather");
+            if (fail) ui_toast(tr("Couldn't update the weather"));
         }
         weather_app_refresh();     /* shows data, or "Weather unavailable" if none yet */
     }
     /* Keep the glance-to-editor path even before the first usable response.
      * A stale reading still wins after a transient failure; the saver stays quiet. */
-    if (!g_have) home_set_weather("Weather unavailable");
+    if (!g_have) home_set_weather(tr("Weather unavailable"));
     if (g_app_upd) {   /* keep "Updated" current ("5 min ago", clock set later); only redraw on a change */
         char u[48];
         wx_updated_text(u, sizeof u);
@@ -434,7 +435,7 @@ wx_band_t weather_snapshot_band(const weather_snapshot_t *s)
 static void loc_done(const char *text)
 {
     if(!text) return;           /* Cancel: change nothing */
-    if(strlen(text) > 47){ ui_toast("Place too long"); return; }
+    if(strlen(text) > 47){ ui_toast(tr("Place too long")); return; }
     cfg_set_str("weather_loc", text);   /* empty Save clears to Auto */
     g_wgen++;                   /* invalidate any in-flight fetch for the old location */
     g_have = 0;                 /* force a fresh fetch + show "Fetching" */
@@ -457,8 +458,8 @@ static void auto_loc_cb(lv_event_t *e)
 static void refresh_cb(lv_event_t *e)
 {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
-    if (!cfg_get_int("weather_on", 1)) { ui_toast("Weather is off in Settings"); return; }
-    if (wifi_connectivity() == 0) { ui_toast("No Wi-Fi"); return; }
+    if (!cfg_get_int("weather_on", 1)) { ui_toast(tr("Weather is off in Settings")); return; }
+    if (wifi_connectivity() == 0) { ui_toast(tr("No Wi-Fi")); return; }
     if (g_wasked) return;       /* already updating */
     g_wasked = 1;
     weather_fetch_async();      /* starts now, or as soon as the running fetch is applied */

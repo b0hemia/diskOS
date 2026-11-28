@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include "i18n.h"
 
 /* File/folder browser (SCR_FOLDER).
  *
@@ -360,21 +361,21 @@ static void fb_rebuild(void){
     /* opendir failed at scan time -> either no SD or an unreadable dir. */
     if(g_nent == 0){
         if(!g_opened){
-            fb_empty_label(strcmp(g_dir, FB_ROOT) == 0 ? "No SD card" : "Can't open folder");
+            fb_empty_label(strcmp(g_dir, FB_ROOT) == 0 ? tr("No SD card") : tr("Can't open folder"));
             return;
         }
-        fb_empty_label("Empty folder");
+        fb_empty_label(tr("Empty folder"));
         return;
     }
 
     lv_obj_scroll_to_y(g_list,0,LV_ANIM_OFF);
-    if(!row_pool_start(&g_rows,g_list,g_nent,46,6,0,11,0,0,1,fb_bind)) ui_toast("Out of memory");
+    if(!row_pool_start(&g_rows,g_list,g_nent,46,6,0,11,0,0,1,fb_bind)) ui_toast(tr("Out of memory"));
 }
 
 static void fb_descend(const char *name){
     char next[FB_MAXPATH];
     int n = snprintf(next, sizeof next, "%s/%s", g_dir, name);
-    if(n <= 0 || n >= (int)sizeof next){ ui_toast("Path too long"); return; }
+    if(n <= 0 || n >= (int)sizeof next){ ui_toast(tr("Path too long")); return; }
     snprintf(g_dir, sizeof g_dir, "%s", next);
     fb_scan();
 }
@@ -396,7 +397,7 @@ static void fb_ascend(void){
 static void fb_play(const char *name){
     char full[FB_MAXPATH];
     int n = snprintf(full, sizeof full, "%s/%s", g_dir, name);
-    if(n <= 0 || n >= (int)sizeof full){ ui_toast("Path too long"); return; }
+    if(n <= 0 || n >= (int)sizeof full){ ui_toast(tr("Path too long")); return; }
     if(ui_play_song_by_path(full))   /* toasts "Not in library" itself on a miss */
         screen_show(SCR_NOWPLAYING);
 }
@@ -404,10 +405,10 @@ static void fb_play(const char *name){
 /* Play the CUE/ISO tracks of `paths` (their SONG rows, TRACK order) through the exact queue the album drill uses. */
 static void fb_play_tracks(const char *const *paths, int n){
     mdb_plan_t plan;
-    if(!mdb_ui_read_begin()){ ui_toast("Library busy - try again"); return; }
+    if(!mdb_ui_read_begin()){ ui_toast(tr("Library busy - try again")); return; }
     int found=mdb_subtrack_plan(paths,n,&plan);
     mdb_ui_read_end();
-    if(found<=0){ ui_toast(found<0 ? "Library busy - try again" : "Not in library"); return; }
+    if(found<=0){ ui_toast(found<0 ? tr("Library busy - try again") : tr("Not in library")); return; }
     int ok = ui_play_plan(&plan, plan.ids[0]);
     mdb_plan_free(&plan);
     if(ok) screen_show(SCR_NOWPLAYING);
@@ -425,11 +426,11 @@ static int fb_cue_seen(const char *path){
 static void fb_play_sheet(const char *name){
     char full[FB_MAXPATH];
     int n = snprintf(full, sizeof full, "%s/%s", g_dir, name);
-    if(n <= 0 || n >= (int)sizeof full){ ui_toast("Path too long"); return; }
+    if(n <= 0 || n >= (int)sizeof full){ ui_toast(tr("Path too long")); return; }
     int np = 0;
     g_cue_failed=0;
     if(sd_io_begin()){ np = scan_cue_files(full, g_cue_paths, FB_CUE_FILES, fb_cue_seen); sd_io_end(); }
-    if(g_cue_failed){ ui_toast("Library busy - try again"); return; }
+    if(g_cue_failed){ ui_toast(tr("Library busy - try again")); return; }
     const char *paths[FB_CUE_FILES];
     for(int i = 0; i < np; i++) paths[i] = g_cue_paths[i];
     fb_play_tracks(paths, np);   /* np == 0: "Not in library" */
@@ -437,7 +438,7 @@ static void fb_play_sheet(const char *name){
 static void fb_play_iso(const char *name){
     char full[FB_MAXPATH];
     int n = snprintf(full, sizeof full, "%s/%s", g_dir, name);
-    if(n <= 0 || n >= (int)sizeof full){ ui_toast("Path too long"); return; }
+    if(n <= 0 || n >= (int)sizeof full){ ui_toast(tr("Path too long")); return; }
     const char *paths[1] = { full };
     fb_play_tracks(paths, 1);
 }

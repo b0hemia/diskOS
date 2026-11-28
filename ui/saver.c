@@ -931,7 +931,7 @@ void saver_wake(void)
         vinyl_random_pose();
     if(!g_cu_msg || !ui_screen_backlight_on()) return;
     g_cu_msg = 0;
-    ui_toast("Custom image unavailable");
+    ui_toast(tr("Custom image unavailable"));
 }
 
 /* The saver is being left (screenmgr.c transition(): wake touch, screen off, Back, any screen_show away from it).

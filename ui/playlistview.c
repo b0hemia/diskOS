@@ -59,15 +59,15 @@ static void plv_remove_cb(lv_event_t *e){
     int i=row_slot_index(lv_event_get_user_data(e));
     if(i<0) return;
     if(mdb_playlist_remove_occurrence(g_pid,g_songs[i].occurrence)){
-        ui_toast("Removed from playlist"); plv_reload(); library_refresh();
-    } else ui_toast("Couldn't remove song - try again");
+        ui_toast(tr("Removed from playlist")); plv_reload(); library_refresh();
+    } else ui_toast(tr("Couldn't remove song - try again"));
 }
 static void plv_song_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_SHORT_CLICKED) return;
     int i=row_slot_index(lv_event_get_user_data(e));
     if(i<0) return;
     int pos=mdb_playlist_occurrence_pos(g_pid,g_songs[i].occurrence);
-    if(pos<=0){ ui_toast("Couldn't find that song"); return; }
+    if(pos<=0){ ui_toast(tr("Couldn't find that song")); return; }
     if(ui_play_playlist(g_pid,pos)) screen_show(SCR_NOWPLAYING);
 }
 static void plv_bind(row_slot_t *s, int fresh){
@@ -104,7 +104,7 @@ static int plv_reload_read(void){
     if(!g_song_list) return 0;
     mdb_playlist_display_t *songs=NULL;
     int n=mdb_playlist_display(g_pid,&songs);
-    if(n<0){ ui_toast("Library busy - reopen to refresh"); return 0; }
+    if(n<0){ ui_toast(tr("Library busy - reopen to refresh")); return 0; }
     row_pool_clear(&g_rows);
     free(g_songs); g_songs=songs;
     lv_obj_clean(g_song_list); lv_obj_scroll_to_y(g_song_list,0,LV_ANIM_OFF);
@@ -125,7 +125,7 @@ static int plv_reload_read(void){
     }
     if(scripts) g_row_height=LV_MAX(g_row_height,5+indic_font_height_scripts(TF(USER_16),scripts)+
         1+indic_font_height_scripts(TF(USER_14),scripts)+5);
-    if(!row_pool_start(&g_rows,g_song_list,n,g_row_height,6,0,11,0,0,g_two_line,plv_bind)) ui_toast("Out of memory");
+    if(!row_pool_start(&g_rows,g_song_list,n,g_row_height,6,0,11,0,0,g_two_line,plv_bind)) ui_toast(tr("Out of memory"));
     { static int hinted=0; if(!hinted) hinted=ui_toast_hint("Hold a song to remove it"); }
     return 1;
 }
@@ -134,7 +134,7 @@ static void plv_reload(void){
     static char shown_name[sizeof g_name]="Playlist";
     if(!mdb_ui_read_begin()){
         g_pid=shown_pid; snprintf(g_name,sizeof g_name,"%s",shown_name);
-        ui_toast("Library busy - reopen to refresh"); return;
+        ui_toast(tr("Library busy - reopen to refresh")); return;
     }
     if(!plv_reload_read()){
         g_pid=shown_pid; snprintf(g_name,sizeof g_name,"%s",shown_name);
@@ -158,14 +158,14 @@ void plview_open(long pid, const char *name){
 static void play_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     int count=mdb_playlist_count(g_pid);
-    if(count < 1){ ui_toast(count<0 ? "Library busy - try again" : "Playlist is empty"); return; }
+    if(count < 1){ ui_toast(count<0 ? tr("Library busy - try again") : tr("Playlist is empty")); return; }
     ui_set_workmode(0);
     if(ui_play_playlist(g_pid, 1)) screen_show(SCR_NOWPLAYING);
 }
 static void shuffle_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     int c = mdb_playlist_count(g_pid);
-    if(c < 1){ ui_toast(c<0 ? "Library busy - try again" : "Playlist is empty"); return; }
+    if(c < 1){ ui_toast(c<0 ? tr("Library busy - try again") : tr("Playlist is empty")); return; }
     srand(lv_tick_get());
     ui_set_workmode(1);                       /* shuffle play-mode */
     if(ui_play_playlist(g_pid, rand()%c + 1)) screen_show(SCR_NOWPLAYING);   /* + random start track */
@@ -177,11 +177,11 @@ static void del_yes_cb(lv_event_t *e){
     close_pop(&g_dialog);
     int ok = mdb_playlist_delete(g_pid);
     if(ok){
-        ui_toast("Playlist deleted");
+        ui_toast(tr("Playlist deleted"));
         screen_back();                        /* back to the Playlists list */
         library_refresh();                    /* rebuild it so the deleted playlist is gone */
     } else {
-        ui_toast("Delete failed");            /* stay put on failure */
+        ui_toast(tr("Delete failed"));            /* stay put on failure */
     }
 }
 static void del_no_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) close_pop(&g_dialog); }
@@ -232,12 +232,12 @@ static void show_delete_confirm(void){
     close_pop(&g_menu);
     lv_obj_t *dc = card(264, 200);   /* card() sets g_dialog = the full-screen backdrop; content goes on dc */
     lv_obj_t *t = indic_label_create(dc);
-    lv_label_set_text(t, "Delete playlist?");
+    lv_label_set_text(t, tr("Delete playlist?"));
     lv_obj_set_style_text_font(t, TF(UI_20), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 26);
     lv_obj_t *s = indic_label_create(dc);
-    lv_label_set_text(s, "The songs are kept.");
+    lv_label_set_text(s, tr("The songs are kept."));
     lv_obj_set_style_text_font(s, TF(UI_14), 0);
     lv_obj_set_style_text_color(s, TC(TEXT_MUTED), 0);
     lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 54);
@@ -248,14 +248,14 @@ static void show_delete_confirm(void){
 /* ---- rename ------------------------------------------------------------- */
 static void rename_done(const char *name){
     if(!name || !name[0]) return;
-    if(strlen(name) >= sizeof g_name){ ui_toast("Name too long"); return; }
+    if(strlen(name) >= sizeof g_name){ ui_toast(tr("Name too long")); return; }
     if(mdb_playlist_rename(g_pid, name)){
         snprintf(g_name, sizeof g_name, "%s", name);
         theme_title_text(g_title_lbl, g_name);
         library_refresh();   /* rebuild the Playlists list so its row shows the new name (delete already does this) */
         ui_toast("Renamed");
     } else {
-        ui_toast("Rename failed");
+        ui_toast(tr("Rename failed"));
     }
 }
 static void rename_cb(lv_event_t *e){
@@ -274,7 +274,7 @@ static void export_cb(lv_event_t *e){   /* L37: write the playlist to /tmp/sdcar
     if(mdb_playlist_export(g_pid, g_name, fn, sizeof fn)){
         char msg[160]; snprintf(msg, sizeof msg, "Exported to %s", fn);
         ui_toast(msg);
-    } else ui_toast("Couldn't export playlist");
+    } else ui_toast(tr("Couldn't export playlist"));
 }
 static void open_menu_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;

@@ -354,7 +354,7 @@ void system_about_open(int v){
     char id[40]; settings_diskos_id(id, sizeof id);
     int n = sys_about_collect(NULL, id, rows, 12);
     int rb = ota_rollback_take(&OTA_DEV);                    /* boot rolled a failed update back: tell the user once */
-    ui_dialog_t d = dlg_open("Device Info");
+    ui_dialog_t d = dlg_open(tr("Device Info"));
     if(rb){
         char note[80]; snprintf(note, sizeof note, "Update failed to start - back on %s", DISKOS_VERSION);
         dlg_text(&d, note, THEME_CLR_STATUS_WARNING);
@@ -381,10 +381,10 @@ void system_about_open(int v){
 void system_update_sd_open(int v){
     (void)v;
     sys_update_t u; memset(&u, 0, sizeof u);
-    if(!sys_is_mounted(SYS_DEV_PATHS.mounts, SYS_DEV_PATHS.sd_root) || !sys_find_update(SYS_DEV_PATHS.sd_root, &u)){ ui_toast("No update file found on the SD card"); return; }
+    if(!sys_is_mounted(SYS_DEV_PATHS.mounts, SYS_DEV_PATHS.sd_root) || !sys_find_update(SYS_DEV_PATHS.sd_root, &u)){ ui_toast(tr("No update file found on the SD card")); return; }
     char body[300], ver[16]; sys_fw_label(u.version, ver, sizeof ver);
     snprintf(body, sizeof body, "Found a file named like a stock update (%s, unchecked). diskOS does not use it. A stock update replaces diskOS: set Default UI to stock, run stock's updater, then reinstall diskOS with the installer.", ver);
-    ui_dialog_t d = dlg_open("Update file");
+    ui_dialog_t d = dlg_open(tr("Update file"));
     dlg_text(&d, body, THEME_CLR_STATUS_WARNING);
     ui_dialog_button(&d, "OK", THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.ok");
     ui_dialog_finalize(&d);
@@ -522,7 +522,7 @@ static void dl_tick(lv_timer_t *t){
     if(rc == OTA_OK){
         snprintf(body, sizeof body, "diskOS %s is ready. Restart to finish updating.", g_dl.pg.version);
         settings_restart_prompt(body);
-    } else if(rc == OTA_E_CANCEL) ui_toast("Update cancelled");
+    } else if(rc == OTA_E_CANCEL) ui_toast(tr("Update cancelled"));
     else if(rc == OTA_E_SPACE){
         snprintf(body, sizeof body, "%s (need %d MB free).", ota_err_text(rc), (int)((g_dl.pg.need_free + (1 << 20) - 1) >> 20));
         modal_simple("Update failed", body);
@@ -537,12 +537,12 @@ static void cb_ota_go(lv_event_t *e){
     if(lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     if(!ota_allowed()){ ui_toast(ota_err_text(OTA_E_OFF)); return; }
     int idle = 0;
-    if(!atomic_compare_exchange_strong(&g_dl.state, &idle, 1)){ ui_toast("Already updating"); return; }
+    if(!atomic_compare_exchange_strong(&g_dl.state, &idle, 1)){ ui_toast(tr("Already updating")); return; }
     memset(&g_dl.pg, 0, sizeof g_dl.pg);
     const char *tag = lv_obj_get_user_data(lv_event_get_target(e));
     snprintf(g_dl.tag, sizeof g_dl.tag, "%s", tag);
-    if(pthread_create(&g_dl.th, NULL, dl_thread, NULL) != 0){ atomic_store(&g_dl.state, 0); modal_close(); ui_toast("Couldn't start the update"); return; }
-    ui_dialog_t d = dlg_open("Updating diskOS");
+    if(pthread_create(&g_dl.th, NULL, dl_thread, NULL) != 0){ atomic_store(&g_dl.state, 0); modal_close(); ui_toast(tr("Couldn't start the update")); return; }
+    ui_dialog_t d = dlg_open(tr("Updating diskOS"));
     g_dl_owner = g_m;
     lv_obj_add_event_cb(g_dl_owner, dl_delete, LV_EVENT_DELETE, NULL);
     g_dl_lbl = dlg_text(&d, tr("Downloading..."), THEME_CLR_TEXT_MUTED);
@@ -575,8 +575,8 @@ static void chk_tick(lv_timer_t *t){
     if(c == -1 && g_chk.bundle && ota_supported(&OTA_DEV)){
         snprintf(body, sizeof body, tr("diskOS %s is available (you have %s). Download and install it now?"), g_chk.tag, DISKOS_VERSION);
         char *offer = strdup(g_chk.tag);
-        if(!offer){ ui_toast("Couldn't start the check"); return; }
-        ui_dialog_t d = dlg_open("diskOS update");
+        if(!offer){ ui_toast(tr("Couldn't start the check")); return; }
+        ui_dialog_t d = dlg_open(tr("diskOS update"));
         dlg_text(&d, body, THEME_CLR_TEXT_MUTED);
         lv_obj_t *later = ui_dialog_button(&d, "Later", THEME_CLR_TEXT_SECONDARY, cb_ota_later, "system.ota_later");
         lv_obj_t *go = ui_dialog_button(&d, "Update", THEME_CLR_ACCENT_EMPHASIS, cb_ota_go, "system.ota_go");
@@ -655,7 +655,7 @@ void system_ota_auto_changed(int v){
     g_auto_enabled = 0;
     system_ota_check_cancel_auto();
     if(cfg_set_str("ota_auto", v ? "1" : "0") != 0){
-        ui_toast("Couldn't save your choice. Try again."); return;
+        ui_toast(tr("Couldn't save your choice. Try again.")); return;
     }
     if(v) g_auto_enabled = ota_policy_enable(&g_auto_policy);
 }
@@ -770,7 +770,7 @@ void system_ota_allow_changed(int v){
 void system_check_update_open(int v){
     (void)v;
     char pv[40];
-    if(atomic_load(&g_dl.state) != 0){ ui_toast("Already updating"); return; }
+    if(atomic_load(&g_dl.state) != 0){ ui_toast(tr("Already updating")); return; }
     if(ota_allowed() && ota_pending(&OTA_DEV, pv, sizeof pv)){   /* a verified bundle is already staged: only a restart is left */
         char n[120]; snprintf(n, sizeof n, "diskOS %s is ready. Restart to finish updating.", pv);
         settings_restart_prompt(n);
@@ -781,13 +781,13 @@ void system_check_update_open(int v){
         if(g_check.origin == CHECK_AUTO && !g_check.drop){
             ota_policy_note_manual(&g_auto_policy, g_auto_enabled);
             g_check.origin = CHECK_MANUAL;
-            ui_toast("Checking for updates...");
-        } else ui_toast("Already checking");
+            ui_toast(tr("Checking for updates..."));
+        } else ui_toast(tr("Already checking"));
         return;
     }
     ota_policy_note_manual(&g_auto_policy, g_auto_enabled);
-    if(!chk_start(CHECK_MANUAL)){ ui_toast("Couldn't start the check"); return; }
-    ui_toast("Checking for updates...");
+    if(!chk_start(CHECK_MANUAL)){ ui_toast(tr("Couldn't start the check")); return; }
+    ui_toast(tr("Checking for updates..."));
 }
 
 /* ---- Reset diskOS settings ---- */
@@ -804,7 +804,7 @@ void system_names_reset_applied(void){
 }
 void system_reset_open(int v){
     (void)v;
-    ui_dialog_t d = dlg_open("Reset diskOS settings?");
+    ui_dialog_t d = dlg_open(tr("Reset diskOS settings?"));
     dlg_text(&d, "Resets look, behaviour, both Disc names and paired nicknames. Keeps music, pairings, Wi-Fi, Last.fm, EQ and audio. Reboot for network; Bluetooth on for nicknames.", THEME_CLR_TEXT_MUTED);
     ui_dialog_button(&d, "Cancel", THEME_CLR_TEXT_SECONDARY, cb_close, "system.reset_cancel");
     ui_dialog_button(&d, "Reset", THEME_CLR_STATUS_DANGER, cb_reset_go, "system.reset_go");

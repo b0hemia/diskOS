@@ -134,9 +134,9 @@ static void render(int ph){
     int error = ui_airplay_error();
     if(s_return_choice){
         lbl(tr("Play on Disc?"), 1, 0);
-        lv_obj_t *note = lbl(tr(ui_airplay_return_single() ? "Only this track will play on Disc." : "Continue the original queue on Disc."), 0, 0);
+        lv_obj_t *note = lbl(tr(ui_airplay_return_single() ? tr("Only this track will play on Disc.") : tr("Continue the original queue on Disc.")), 0, 0);
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
-        note = lbl(tr(error == APS_ERR_STOP ? "The TV may still be playing. Stop it first." : "You may hear the start before playback resumes."), 0, 1);
+        note = lbl(tr(error == APS_ERR_STOP ? tr("The TV may still be playing. Stop it first.") : tr("You may hear the start before playback resumes.")), 0, 1);
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
         btn(s_body, ui_airplay_return_single() ? "Play this track" : "Play on Disc", return_play_cb, 1, 190, 1);
         btn(s_body, ph ? "Keep beaming" : "Back", return_keep_cb, 0, 190, 1);
@@ -222,8 +222,8 @@ static void render(int ph){
     } else {
         int w = P.st == PK_NOWIFI;
         if(w){ lv_obj_t *i = lbl(LV_SYMBOL_WIFI, 1, 0); lv_obj_set_style_text_color(i, TC(STATUS_WARNING), 0); }
-        lbl(tr(w ? "Connect to Wi-Fi to beam" : P.st == PK_NONE ? "No devices found" : "Search failed"), 1, 0);
-        lbl(tr(w ? "Speakers and TVs are found over your home Wi-Fi." : P.st == PK_NONE ? "Use the same home Wi-Fi. Guest networks may block discovery." : "Couldn't look for devices. Try again."), 0, 1);
+        lbl(tr(w ? tr("Connect to Wi-Fi to beam") : P.st == PK_NONE ? tr("No devices found") : tr("Search failed")), 1, 0);
+        lbl(tr(w ? tr("Speakers and TVs are found over your home Wi-Fi.") : P.st == PK_NONE ? tr("Use the same home Wi-Fi. Guest networks may block discovery.") : tr("Couldn't look for devices. Try again.")), 0, 1);
         btn(s_body, w ? "Wi-Fi settings" : "Search again", w ? wifi_cb : again_cb, 1, 190, 1);
         if(w) btn(s_body, "Back", back_cb, 0, 190, 1);
     }

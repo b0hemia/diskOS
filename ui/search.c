@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "i18n.h"
 
 #define MAX_RESULTS 80
 
@@ -66,7 +67,7 @@ static void rebuild(const char *q){
     int shown = n > MAX_RESULTS ? MAX_RESULTS : n;
     if(n<=0){
         lv_obj_t *l = indic_label_create(g_results);
-        lv_label_set_text(l, (q && q[0]) ? "No results" : "Tap the bar to search");
+        lv_label_set_text(l, (q && q[0]) ? tr("No results") : tr("Tap the bar to search"));
         lv_obj_set_style_text_color(l, TC(TEXT_MUTED), 0);
         lv_obj_set_style_text_font(l, TF(UI_14), 0);
         if(q && q[0]) theme_kit()->empty_state(KIT_EMPTY_SEARCH, l);
@@ -99,7 +100,7 @@ static void rebuild(const char *q){
     }
     if(n > MAX_RESULTS){    /* genuinely truncated - tell the user to narrow down */
         lv_obj_t *f = indic_label_create(g_results);
-        lv_label_set_text(f, "Showing first 80 - refine to narrow");
+        lv_label_set_text(f, tr("Showing first 80 - refine to narrow"));
         lv_obj_set_style_text_color(f, TC(TEXT_MUTED), 0);
         lv_obj_set_style_text_font(f, TF(UI_14), 0);
     }
@@ -114,7 +115,7 @@ static lv_color_t query_color(int has_query){
 static void on_query(const char *text){
     if(!text) return;
     snprintf(g_query, sizeof g_query, "%s", text);
-    if(g_bar_lbl) lv_label_set_text(g_bar_lbl, g_query[0] ? g_query : "Search library");
+    if(g_bar_lbl) lv_label_set_text(g_bar_lbl, g_query[0] ? g_query : tr("Search library"));
     if(g_bar_lbl) lv_obj_set_style_text_color(g_bar_lbl,
         query_color(g_query[0] != 0), 0);
     if(g_clear){
@@ -151,7 +152,7 @@ void search_create(lv_obj_t *root){
     lv_obj_set_style_bg_opa(g_bar, LV_OPA_COVER, 0);
     ui_on(g_bar, bar_cb, LV_EVENT_CLICKED, NULL, "search.bar", UI_CORE);
     g_bar_lbl = indic_label_create(g_bar);
-    lv_label_set_text(g_bar_lbl, "Search library");
+    lv_label_set_text(g_bar_lbl, tr("Search library"));
     lv_label_set_long_mode(g_bar_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_size(g_bar_lbl, 100, 18);   /* fixed height = ONE line: LONG_DOT truncates instead of wrapping */
     lv_obj_set_style_text_font(g_bar_lbl, TF(USER_14), 0);   /* CJK/Cyrillic queries don't tofu in the pill */
@@ -181,7 +182,7 @@ void search_create(lv_obj_t *root){
 
     /* sub-hint under the centred field (empty state only) */
     g_hint = indic_label_create(root);
-    lv_label_set_text(g_hint, "Songs, artists, albums");
+    lv_label_set_text(g_hint, tr("Songs, artists, albums"));
     lv_obj_set_style_text_font(g_hint, TF(UI_14), 0);
     lv_obj_set_style_text_color(g_hint, TC(TEXT_DISABLED), 0);
 

@@ -17,6 +17,7 @@
 #include "lastfm.h"
 #include <stdio.h>
 #include <string.h>
+#include "i18n.h"
 
 static lv_obj_t *g_body;
 static lv_timer_t *g_refresh;
@@ -115,7 +116,7 @@ static void rebuild(void){
     else if(st==LFM_AUTH_WAIT && lastfm_auth_url()[0]){
         body_label("Scan, then tap \"Allow\"\non last.fm", TF(UI_18), THEME_CLR_TEXT_PRIMARY);
         body_qr(lastfm_auth_url());
-        body_label("Waiting for approval...", TF(UI_14), THEME_CLR_TEXT_MUTED);
+        body_label(tr("Waiting for approval..."), TF(UI_14), THEME_CLR_TEXT_MUTED);
     }
     else if(st==LFM_AUTH_TOKEN){
         body_label("Connecting...", TF(UI_20), THEME_CLR_TEXT_PRIMARY);
@@ -123,7 +124,7 @@ static void rebuild(void){
     else if(lastfm_setup_url()[0]){
         body_label("Scan with your phone\nto enter your Last.fm key", TF(UI_18), THEME_CLR_TEXT_PRIMARY);
         body_qr(lastfm_setup_url());
-        body_label("Same Wi-Fi as this player", TF(UI_14), THEME_CLR_TEXT_MUTED);
+        body_label(tr("Same Wi-Fi as this player"), TF(UI_14), THEME_CLR_TEXT_MUTED);
     }
     else if(st==LFM_AUTH_ERR){
         body_label("Couldn't connect.\nTry again.", TF(UI_18), THEME_CLR_TEXT_PRIMARY);

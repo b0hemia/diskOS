@@ -65,10 +65,10 @@ static void book_row_cb(lv_event_t *e){
     /* re-read the bookmark, completion AND its age now (the list snapshot may be stale if the book
      * finished or advanced since the screen was built) so we resume at the LATEST saved position, and
      * restart a finished book from the beginning rather than its last-second tail. */
-    if(!g_books[i].path[0]){ ui_toast("Path too long"); return; }   /* the library path did not fit: refuse, never a prefix */
+    if(!g_books[i].path[0]){ ui_toast(tr("Path too long")); return; }   /* the library path did not fit: refuse, never a prefix */
     long pos = 0, updated = 0; int completed = 0;
     int r = mdb_book_progress(g_books[i].path, NULL, 0, &pos, &completed, &updated);
-    if(r < 0){ ui_toast("Couldn't read progress"); return; }   /* read error -> don't start a session that could erase the bookmark */
+    if(r < 0){ ui_toast(tr("Couldn't read progress")); return; }   /* read error -> don't start a session that could erase the bookmark */
     long resume = completed ? 0 : pos;
     if(resume > 0 && updated > 0){       /* smart rewind: back up by how long it's been idle */
         long idle = (long)time(NULL) - updated;
@@ -177,7 +177,7 @@ static void books_rebuild_read(void){
     lv_obj_scroll_to_y(g_list, 0, LV_ANIM_OFF);
 }
 static void books_rebuild(void){
-    if(!mdb_ui_read_begin()){ ui_toast("Library busy - reopen to refresh"); return; }
+    if(!mdb_ui_read_begin()){ ui_toast(tr("Library busy - reopen to refresh")); return; }
     books_rebuild_read();
     mdb_ui_read_end();
 }

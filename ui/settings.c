@@ -205,18 +205,18 @@ static void settings_bt_codec_migrate(void){ cfg_remove_if(legacy_bt_codec_key);
 static void apply_auto_time(int v){
     if(mdb_sysconfig_set_auto_time(v) != 0){           /* the player may hold its database: put the switch back */
         cfg_set_int("auto_time", g_set_prev);
-        ui_toast("Couldn't change it - try again");
+        ui_toast(tr("Couldn't change it - try again"));
         lv_async_call(detail_refresh_async, NULL);
         return;
     }
-    ui_toast("Applies after the next restart");        /* the player reads it only when it starts (see musicdb.c) */
+    ui_toast(tr("Applies after the next restart"));        /* the player reads it only when it starts (see musicdb.c) */
 }
 /* Artists grouping (stock "Artist / Album Artist", ARTIST_CLASS_TYPE via 0648): the player owns the value (mirrored
  * at startup); a send that fails puts the choice back so the menu never shows a grouping the player isn't using. */
 static void apply_artist_class(int v){
     if(ui_set_artist_class(v) != 0){
         cfg_set_int("artist_class", g_set_prev);
-        ui_toast("Couldn't change it - try again");
+        ui_toast(tr("Couldn't change it - try again"));
         lv_async_call(detail_refresh_async, NULL);
     }
 }
@@ -225,7 +225,7 @@ static void apply_artist_class(int v){
 static void apply_folder_jump(int v){
     if(ui_set_folder_jump(v) != 0){
         cfg_set_int("folder_jump", g_set_prev);
-        ui_toast("Couldn't change it - try again");
+        ui_toast(tr("Couldn't change it - try again"));
         lv_async_call(detail_refresh_async, NULL);
     }
 }
@@ -237,7 +237,7 @@ static void apply_folder_jump(int v){
 static void apply_screen_rot(int v){
     if(ui_set_screen_rot(v) != 0){
         cfg_set_int(CTL_CFG_ROT, g_set_prev);
-        ui_toast("Couldn't change it - try again");
+        ui_toast(tr("Couldn't change it - try again"));
         lv_async_call(detail_refresh_async, NULL);
     } else if(ctl_rotation_pending())
         cfg_set_int(CTL_CFG_ROT, g_set_prev);   /* stored only when the user taps Keep (controls.c); the row keeps the old one till then */
@@ -245,13 +245,13 @@ static void apply_screen_rot(int v){
 static void key_act_apply(int key, const char *cfg_key, int v){
     if(v != CTL_ACT_VOLUME && ui_cast_session_active()){   /* 16b: a track action would start local audio behind the receiver */
         cfg_set_int(cfg_key, g_set_prev);
-        ui_toast("Stop beaming to change this");
+        ui_toast(tr("Stop beaming to change this"));
         lv_async_call(detail_refresh_async, NULL);
         return;
     }
     if(ui_set_volume_key(key, v) != 0){
         cfg_set_int(cfg_key, g_set_prev);
-        ui_toast("Couldn't change it - try again");
+        ui_toast(tr("Couldn't change it - try again"));
         lv_async_call(detail_refresh_async, NULL);
     }
 }
@@ -261,7 +261,7 @@ static void apply_key_long(int v){   key_act_apply(CTL_KEY_LONG, "key_long", v);
 static void apply_charge_protect(int v){
     if(power_apply_charge(v) != 0){
         cfg_set_int("charge_protect", g_set_prev);
-        ui_toast("Couldn't change it - try again");
+        ui_toast(tr("Couldn't change it - try again"));
         lv_async_call(detail_refresh_async, NULL);
     }
 }
@@ -329,12 +329,12 @@ static int tz_install(const char *zone){
 static void apply_timezone(int v){
     if(v > 0 && v < TZ_COUNT && tz_install(TZ_ZONE[v]) != 0){
         cfg_set_int("tz_idx", g_set_prev);
-        ui_toast("Couldn't set the time zone");
+        ui_toast(tr("Couldn't set the time zone"));
         lv_async_call(detail_refresh_async, NULL);
         return;
     }
     if(ui_theme_reload("settings") != 0){              /* the installed zone and RTC already match */
-        ui_toast("Time zone saved - restart to update clock");
+        ui_toast(tr("Time zone saved - restart to update clock"));
         lv_async_call(detail_refresh_async, NULL);
     }
 }
@@ -398,7 +398,7 @@ static void apply_boot_default(int v){
 
     /* A child that times out is killed and collected by the shared reaper (kill_and_reap), never waited on. Make
      * sure it can be parked BEFORE forking: with every slot held by a stuck child, refuse rather than start another. */
-    if(rst_reap_free() < 1){ ui_toast("Couldn't change boot UI"); return; }
+    if(rst_reap_free() < 1){ ui_toast(tr("Couldn't change boot UI")); return; }
 
     int ok = 0;
     pid_t p = fork();
@@ -467,7 +467,7 @@ static void apply_boot_default(int v){
         }
         if(p > 0) kill_and_reap(p);   /* timed out: kill it (group + pid) and have it collected, never blocking */
     }
-    if(!ok) ui_toast("Couldn't change boot UI");
+    if(!ok) ui_toast(tr("Couldn't change boot UI"));
 }
 
 static lv_obj_t *g_boot_modal;
@@ -524,7 +524,7 @@ static void restart_tick(lv_timer_t *t){
 static void boot_confirm_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     if(g_rst_timer) return;                         /* already restarting */
-    if(rst_reap_free() < 3){ ui_toast("Couldn't restart - try again"); return; }   /* sync + clock + reboot fallback */
+    if(rst_reap_free() < 3){ ui_toast(tr("Couldn't restart - try again")); return; }   /* sync + clock + reboot fallback */
     /* Stop our own SD work: closing admission alone is not enough - a scan holds one lease for its whole walk and
      * the prewarm decoder is non-cancellable, so both are stopped explicitly. Then wait for the rest to drain. */
     ui_sd_quiesce_begin();          /* closes sd_io leases AND sd_write_begin writers; storage_tick won't reopen them */
@@ -573,12 +573,12 @@ static void apply_restart(int v){ (void)v;
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *t = lv_label_create(card);
-    lv_label_set_text(t, "Restart now?");
+    lv_label_set_text(t, tr("Restart now?"));
     lv_obj_set_style_text_font(t, TF(UI_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 22);
     lv_obj_t *s = lv_label_create(card);
-    lv_label_set_text(s, g_restart_note ? g_restart_note : "Boots your default UI. Hold Vol-Up at power-on for the other one.");
+    lv_label_set_text(s, g_restart_note ? g_restart_note : tr("Boots your default UI. Hold Vol-Up at power-on for the other one."));
     g_restart_note = NULL;
     lv_label_set_long_mode(s, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s, 236);
@@ -802,7 +802,7 @@ static int get_val(const setting_t *s){
 }
 static void set_val(const setting_t *s, int v){
     if(s->cfg_key && !strcmp(s->cfg_key, "work_mode") && ui_receiver_in_use()){
-        ui_toast("Return to Local first");
+        ui_toast(tr("Return to Local first"));
         return;
     }
     /* EQ and automatic checks persist after success; stock owns codec storage. */
@@ -813,11 +813,11 @@ static void set_val(const setting_t *s, int v){
         int bad = cfg_set_int_deferred(s->cfg_key, v);
         int rc = cfg_commit();
         if(bad || (rc && rc != -2)){
-            ui_toast("Could not save");
+            ui_toast(tr("Could not save"));
             lv_async_call(detail_refresh_async, NULL);
             return;
         }
-        if(rc == -2) ui_toast("Saved - not confirmed yet");
+        if(rc == -2) ui_toast(tr("Saved - not confirmed yet"));
     }
     if(s->apply) s->apply(v);
 }
@@ -918,7 +918,7 @@ static void rescan_row_tick(lv_timer_t *t){
         lv_label_set_text(rr->lbl, b);
         lv_label_set_text(rr->vl, tr("Stop"));
     } else {
-        lv_label_set_text(rr->lbl, tr(mdb_sort_rescan_needed() ? "Rescan for sort tags" : "Rescan Library"));
+        lv_label_set_text(rr->lbl, tr(mdb_sort_rescan_needed() ? tr("Rescan for sort tags") : tr("Rescan Library")));
         lv_label_set_text(rr->vl, tr("Scan"));
     }
 }
@@ -986,7 +986,7 @@ static void bt_codec_saved_del(lv_event_t *e){
 }
 static void detail_cycle_cb(lv_event_t *e){
     if(theme_outdoor() && g_active->cfg_key && !strcmp(g_active->cfg_key, "theme_variant")){
-        ui_toast("Outdoor Mode keeps Light on");   /* a Dark/Light change could not show until Outdoor Mode is off */
+        ui_toast(tr("Outdoor Mode keeps Light on"));   /* a Dark/Light change could not show until Outdoor Mode is off */
         return;
     }
     int dir = (int)(uintptr_t)lv_event_get_user_data(e);
@@ -1039,14 +1039,14 @@ static void ss_tick(lv_timer_t *t){
     if(!atomic_load(&g_ss.fin)) return;
     lv_timer_delete(t);
     g_ss.busy = 0;
-    if(atomic_load(&g_ss.rc)) ui_toast("Could not change style - Custom kept");
+    if(atomic_load(&g_ss.rc)) ui_toast(tr("Could not change style - Custom kept"));
     else cfg_set_int("saver_style", g_ss.style);
     if(is_saver_row(g_active)) setting_detail_refresh();
 }
 static void ss_leave_custom(int style){
     if(g_ss.busy) return;
     g_ss.busy = 1; g_ss.style = style; atomic_store(&g_ss.fin, 0);
-    if(bg_start(ss_worker)){ g_ss.busy = 0; ui_toast("Could not change style - Custom kept"); return; }
+    if(bg_start(ss_worker)){ g_ss.busy = 0; ui_toast(tr("Could not change style - Custom kept")); return; }
     lv_timer_create(ss_tick, 50, NULL);
 }
 /* Custom always enters its page (selected already or not: it is the only way in). It is SELECTED here only when stock's
@@ -1054,7 +1054,7 @@ static void ss_leave_custom(int style){
  * or a successful Choose Image (decision 80) selects it, so the check never sits on a Minimal fallback. */
 static void saver_style_tap(int i){
     if(g_ss.busy || g_cu.busy){
-        ui_toast("Player busy - try again");
+        ui_toast(tr("Player busy - try again"));
         return;
     }
     int cur = get_val(g_active);
@@ -1245,7 +1245,7 @@ void settings_open_key(const char *key){
     if(!key) return;
     for(int i=0;i<N_SETTINGS;i++)
         if(TABLE[i].cfg_key && !strcmp(TABLE[i].cfg_key, key)){
-            if(TABLE[i].type != ST_TOGGLE && setting_unavailable(&TABLE[i])){ ui_toast("Not supported on this firmware yet"); return; }
+            if(TABLE[i].type != ST_TOGGLE && setting_unavailable(&TABLE[i])){ ui_toast(tr("Not supported on this firmware yet")); return; }
             settings_open_detail(i); return;
         }
 }
@@ -1272,7 +1272,7 @@ static void row_cb(lv_event_t *e){
         return;
     }
     if(s->type == ST_READONLY) return;   /* info rows (Temperature/About) aren't tappable */
-    if(setting_unavailable(s)){ ui_toast("Not supported on this firmware yet"); return; }
+    if(setting_unavailable(s)){ ui_toast(tr("Not supported on this firmware yet")); return; }
     g_active = s;
     screen_show(SCR_SETTING_DETAIL);
     setting_detail_refresh();
@@ -1341,14 +1341,14 @@ static void cu_tick(lv_timer_t *t){
     lv_timer_delete(t);
     g_cu.busy = 0;
     if(atomic_load(&g_cu.rc)) ui_toast(CU_FAILED);
-    else { settings_saver_select_custom(); ui_toast("Image set"); }
+    else { settings_saver_select_custom(); ui_toast(tr("Image set")); }
     if(is_saver_row(g_active)) setting_detail_refresh();   /* the Saver Style page below shows the new check, visible or stacked */
     if(screen_current() == SCR_CUSTOM_PAGE) settings_custom_refresh();
 }
 static void cu_use_cb(lv_event_t *e){
     (void)e;
     if(g_ss.busy || g_cu.busy){
-        ui_toast("Player busy - try again");
+        ui_toast(tr("Player busy - try again"));
         return;
     }
     g_cu.busy = 1; atomic_store(&g_cu.fin, 0);
@@ -1363,7 +1363,7 @@ static void cp_back_cb(lv_event_t *e){ if(lv_event_get_code(e) == LV_EVENT_CLICK
 static void cp_save_cb(lv_event_t *e){
     (void)e;
     int rc = custom_ov_draft_save();
-    ui_toast(rc == 0 ? "Saved" : rc == -2 ? "Saved - not confirmed yet" : "Could not save");
+    ui_toast(rc == 0 ? "Saved" : rc == -2 ? tr("Saved - not confirmed yet") : tr("Could not save"));
 }
 static void cp_seg_paint(void){   /* in place: a rebuild would reset the scroll */
     int pos = custom_ov_draft_get().pos;

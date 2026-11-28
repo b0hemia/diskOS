@@ -9,6 +9,7 @@
 #include "musicdb.h"
 #include "config.h"
 #include "lrc.h"
+#include "i18n.h"
 #define JSMN_HEADER
 #include "jsmn.h"
 #include <stdio.h>
@@ -461,7 +462,7 @@ void lyrics_open(void)
 {
     track_state_t st; ly_state(&st);
     int needs_db=playback_source()==PB_SRC_LOCAL && (!st.have_track || st.title_ready) && !st.title[0];
-    if(needs_db && !mdb_ui_read_begin()){ ui_toast("Library busy - try again"); return; }
+    if(needs_db && !mdb_ui_read_begin()){ ui_toast(tr("Library busy - try again")); return; }
     g_req++;   /* path/view request supersedes any in-flight fetch */
     g_local_done = g_local_found = 0;
     g_title_pending = st.have_track && !st.title_ready;

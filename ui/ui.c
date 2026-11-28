@@ -498,7 +498,7 @@ void ui_np_hold_return(const char *path, long ms){
 }
 void ui_np_seek_refused(void){
     g_seek_target_ms = -1; g_seek_hold_until = 0;
-    ui_toast("Couldn't seek - try again");
+    ui_toast(tr("Couldn't seek - try again"));
 }
 /* a dialog took the touch: drop the armed or running seek without committing it. The ring and times keep showing the
  * dragged spot until the next progress tick repaints the played position (the same as the wander-off path in
@@ -562,7 +562,7 @@ int ui_transport_command(const char *cmd)
 {
     if(ui_receiver_active()) return transport_local(cmd);   /* the receiver's dispatch comes before Cast and local */
     int rc = playback_command(cmd, transport_local);
-    if(rc == PB_E_NOSINK) ui_toast("Beam unavailable");
+    if(rc == PB_E_NOSINK) ui_toast(tr("Beam unavailable"));
     return rc;
 }
 static int transport_local(const char *cmd)
@@ -572,14 +572,14 @@ static int transport_local(const char *cmd)
     int is_prev = !strcmp(cmd, "0201000C0002");
     int is_toggle = !strcmp(cmd, "0201000C0000");
     if(!is_next && !is_prev && !is_toggle) return -1;
-    if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
+    if(modes_output_busy()){ ui_toast(tr("Switching output - try again")); return -1; }
     if(ui_receiver_active()){   /* the receiver owns playback: its frames only, never book seek or the local play hint */
         int rc = ui_receiver_transport(cmd);
-        if(rc != 0) ui_toast("Player busy - try again");
+        if(rc != 0) ui_toast(tr("Player busy - try again"));
         return rc;
     }
     if(!ui_local_playback_allowed()){
-        ui_toast("Return to local playback first"); return -1;
+        ui_toast(tr("Return to local playback first")); return -1;
     }
     ui_defer_sleep();
     if(is_next || is_prev){
@@ -588,7 +588,7 @@ static int transport_local(const char *cmd)
             long tgt = st.position_ms + (is_next ? 30000 : -15000);
             if(tgt < 0) tgt = 0;
             if(st.duration_ms > 0 && tgt > st.duration_ms) tgt = st.duration_ms;
-            if(ui_seek_to(tgt) < 0){ ui_toast("Couldn't seek - try again"); return -1; }
+            if(ui_seek_to(tgt) < 0){ ui_toast(tr("Couldn't seek - try again")); return -1; }
             g_seek_target_ms = tgt;
             g_seek_hold_until = lv_tick_get() + 2500;
             ui_book_user_seeked(tgt);
@@ -596,7 +596,7 @@ static int transport_local(const char *cmd)
         }
     }
     ui_note_transport_sent();
-    if(ipc_send_cmd(cmd) < 0){ ui_toast("Player busy - try again"); return -1; }
+    if(ipc_send_cmd(cmd) < 0){ ui_toast(tr("Player busy - try again")); return -1; }
     if(is_toggle){
         ui_pp_tap_hint();
         ui_pp_glyph(btn_pp, ui_pp_icon_playing(ui_is_playing()));
@@ -1124,7 +1124,7 @@ static void fav_click_cb(lv_event_t *e)
         /* hold this value for the current track until the player confirms via a2 */
         g_favp_active = 1; g_favp_val = g_np_fav; g_favp_set = lv_tick_get();
         snprintf(g_favp_path, sizeof g_favp_path, "%s", g_np_curpath);
-        ui_toast(g_np_fav ? "Added to Favourites" : "Removed from Favourites");
+        ui_toast(g_np_fav ? tr("Added to Favourites") : tr("Removed from Favourites"));
     }
 }
 
@@ -2197,13 +2197,13 @@ static void sleep_opt_cb(lv_event_t *e)
         }
         long tgt = book_cur_chapter_end(&st);
         int at_end = (st.duration_ms > 0 && tgt >= st.duration_ms);   /* book_cur_chapter_end returns EXACTLY the duration only for the last / chapterless chapter -> the target is the file end (a rollover may fulfil it); a mid-book boundary is < duration */
-        if(tgt > st.position_ms){ ui_set_sleep_eoc(tgt, st.path, at_end); ui_toast("Sleep at end of chapter"); }
-        else { ui_set_sleep_timer(0); ui_toast("Sleep timer off"); }
+        if(tgt > st.position_ms){ ui_set_sleep_eoc(tgt, st.path, at_end); ui_toast(tr("Sleep at end of chapter")); }
+        else { ui_set_sleep_timer(0); ui_toast(tr("Sleep timer off")); }
     } else if(v > 0){
         ui_set_sleep_timer(v);
         char b[24]; snprintf(b, sizeof b, "Sleep in %d min", v); ui_toast(b);
     } else {
-        ui_set_sleep_timer(0); ui_toast("Sleep timer off");
+        ui_set_sleep_timer(0); ui_toast(tr("Sleep timer off"));
     }
     ui_np_close_overlays();
 }
@@ -3829,7 +3829,7 @@ static void vol_arc_cb(lv_event_t *e)
     lv_label_set_text(g_vol_num, b);
     if(code == LV_EVENT_VALUE_CHANGED){
         if(lv_tick_elaps(g_vol_last_send) >= 120){
-            if(playback_volume(v, ui_set_volume) < 0 && remote) ui_toast("Receiver volume is unavailable");
+            if(playback_volume(v, ui_set_volume) < 0 && remote) ui_toast(tr("Receiver volume is unavailable"));
             g_vol_last_send = lv_tick_get(); g_vol_pending = 0;
         } else {
             g_vol_pending = 1;                       /* defer to release */
@@ -3839,7 +3839,7 @@ static void vol_arc_cb(lv_event_t *e)
         /* commit the throttled final value on release OR press-lost (LVGL clears
          * LV_STATE_PRESSED on both - without this a deferred value never sends). */
         if(g_vol_pending){
-            if(playback_volume(v, ui_set_volume) < 0 && remote) ui_toast("Receiver volume is unavailable");
+            if(playback_volume(v, ui_set_volume) < 0 && remote) ui_toast(tr("Receiver volume is unavailable"));
             g_vol_pending = 0; g_vol_last_send = lv_tick_get();
         }
         if(remote) ui_show_volume(0);

@@ -42,9 +42,9 @@ static void render(void);
 static void submit(nr_kind kind, const char *mac, const char *text, unsigned epoch){
     if(fixture) return;
     operation=nr_submit_at(kind,mac,text,epoch);
-    if(!operation){ ui_toast(tr(kind==NR_RESET ? "Couldn't start reset - nothing changed" : "Names are busy - try again")); return; }
+    if(!operation){ ui_toast(tr(kind==NR_RESET ? tr("Couldn't start reset - nothing changed") : tr("Names are busy - try again"))); return; }
     operation_paired=kind==NR_PAIRED;
-    resetting=kind==NR_RESET; reset_notice=0; ui_toast(tr(resetting ? "Resetting..." : "Saving name..."));
+    resetting=kind==NR_RESET; reset_notice=0; ui_toast(tr(resetting ? "Resetting..." : tr("Saving name...")));
 }
 static const char *validate(const char *text){
     return tr(names_reason(names_check(edit_field ? NAMES_BT : NAMES_NETWORK,text,edit_original)));
@@ -75,10 +75,10 @@ static void reset_name(lv_event_t *e){
     ui_dialog_cfg_t cfg={.width=280,.margin=4,.scrim=1,.actions=1,.fit_width=1};
     ui_dialog_t d=ui_dialog_create(lv_layer_top(),&cfg); dialog=d.scrim;
     lv_obj_add_event_cb(dialog,dialog_deleted,LV_EVENT_DELETE,NULL);
-    lv_obj_t *t=ui_dialog_label(&d,tr(field==2 ? "Use original name?" : "Reset this name?"));
+    lv_obj_t *t=ui_dialog_label(&d,tr(field==2 ? tr("Use original name?") : tr("Reset this name?")));
     lv_obj_set_style_text_font(t,TF(UI_20),0);
     lv_obj_set_style_text_color(t,TC(TEXT_PRIMARY),0);
-    lv_obj_t *body=ui_dialog_label(&d,tr(field==2 ? "The remote device's name will be used. Pairing is kept." :
+    lv_obj_t *body=ui_dialog_label(&d,tr(field==2 ? tr("The remote device's name will be used. Pairing is kept.") :
         field ? "Returns the Bluetooth name to SNOWSKY DISC." : "Returns the network name to stock defaults after reboot."));
     lv_obj_set_style_text_font(body,TF(UI_14),0);
     lv_obj_set_style_text_color(body,TC(TEXT_SECONDARY),0);
@@ -104,7 +104,7 @@ static void render(void){
     lv_obj_set_style_pad_bottom(list,44,0); lv_obj_set_scroll_dir(list,LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list,LV_SCROLLBAR_MODE_OFF);
     const char *v=value();
-    label(list,view.ready ? (*v ? v : "Stock defaults") : "Checking...",THEME_FONT_USER_20);
+    label(list,view.ready ? (*v ? v : tr("Stock defaults")) : "Checking...",THEME_FONT_USER_20);
     if(!field){
         char b[224];
         if(!view.names.saved_valid) snprintf(b,sizeof b,"%s",tr("Saved name is invalid. Stock defaults after reboot."));
@@ -114,10 +114,10 @@ static void render(void){
             *view.names.active ? view.names.active : tr("Stock defaults"),tr("Saved. Applies after reboot."));
         else snprintf(b,sizeof b,"%s",tr("Active now"));
         label(list,b,THEME_FONT_UI_14);
-        if(!view.names.saved_valid && !view.names.capability) label(list,"Reflash needed (1.2.2+).",THEME_FONT_UI_14);
-    } else if(field==1 && !view.names.bluetooth_valid) label(list,"Saved Bluetooth name is invalid. Edit or reset it.",THEME_FONT_UI_14);
-    else if(field==1 && view.bt_pending) label(list,"Saved. Applies when Bluetooth is available.",THEME_FONT_UI_14);
-    if(view.reset_pending) label(list,view.reset_radio ? "Settings reset. Turn on Bluetooth to clear nicknames." :
+        if(!view.names.saved_valid && !view.names.capability) label(list,tr("Reflash needed (1.2.2+)."),THEME_FONT_UI_14);
+    } else if(field==1 && !view.names.bluetooth_valid) label(list,tr("Saved Bluetooth name is invalid. Edit or reset it."),THEME_FONT_UI_14);
+    else if(field==1 && view.bt_pending) label(list,tr("Saved. Applies when Bluetooth is available."),THEME_FONT_UI_14);
+    if(view.reset_pending) label(list,view.reset_radio ? tr("Settings reset. Turn on Bluetooth to clear nicknames.") :
         "Reset partly completed. Nickname clearing is pending.",THEME_FONT_UI_14);
     action("Edit",edit,"names.edit");
     action(field==2 ? "Use original name" : "Reset this name",reset_name,"names.reset");
@@ -144,14 +144,14 @@ static void poll_names(lv_timer_t *t){
         }
         if(resetting){
             if(view.result!=-1) system_names_reset_applied();
-            ui_toast(tr(view.result==-1 ? "Couldn't start reset - nothing changed" : view.reset_radio ?
+            ui_toast(tr(view.result==-1 ? tr("Couldn't start reset - nothing changed") : view.reset_radio ?
                 "Settings reset. Turn on Bluetooth to clear nicknames." : view.reset_pending ?
                 "Reset partly completed. Pending work will retry." : "Settings and names reset. Restart to finish."));
             if(view.result!=-1) settings_restart_prompt(tr(view.reset_pending ? (view.reset_radio ?
                 "Settings reset. Turn on Bluetooth to clear nicknames." :
                 "Reset partly completed. Pending work will retry after restart. Bluetooth stays off if it was off. Network defaults apply after reboot.") :
                 "Settings and names reset. Restart diskOS to finish. Network defaults apply after reboot."));
-        } else ui_toast(tr(view.result==-1 ? "Couldn't save name" : view.result==-2 ?
+        } else ui_toast(tr(view.result==-1 ? tr("Couldn't save name") : view.result==-2 ?
             "Name replaced, but saving is uncertain. Restart to check." : view.bt_pending && field==1 ?
             "Name saved. Bluetooth apply is pending." : "Name saved"));
     }
