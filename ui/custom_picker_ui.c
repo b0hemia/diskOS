@@ -509,7 +509,7 @@ static void pv_open(int i){
     const csp_entry *en = csp_entry_at(s_scan, i);
     if(r != CSP_REV_OK || !en || csp_path(s_scan, i, s_ppath, sizeof s_ppath)){
         /* the file changed, vanished or is refused since the scan: stay on the list, say so, and list the folder again */
-        ui_toast(r == CSP_REV_NO_CARD ? "Insert an SD card." : r == CSP_REV_GONE || r == CSP_REV_CHANGED ? "That image changed or was removed." : "Can't use this image.");
+        ui_toast(r == CSP_REV_NO_CARD ? tr("Insert an SD card.") : r == CSP_REV_GONE || r == CSP_REV_CHANGED ? tr("That image changed or was removed.") : tr("Can't use this image."));
         csp_restart(s_scan);
         s_shown = -1;                     /* the next tick rebuilds the rows (not here: this runs inside a row's own click) */
         s_t0 = lv_tick_get();

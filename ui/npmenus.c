@@ -110,9 +110,9 @@ static void ctx_album_cb(lv_event_t *e){
     char dbal[160], dbar[160];
     const char *album = g_album;
     int found=mdb_song_meta_by_path(g_path, dbal, sizeof dbal, dbar, sizeof dbar);
-    if(found<0){ ui_toast("Library busy - try again"); return; }
+    if(found<0){ ui_toast(tr("Library busy - try again")); return; }
     if(found>0 && dbal[0]) album = dbal;
-    if(!album[0]){ ui_toast("No album info"); return; }
+    if(!album[0]){ ui_toast(tr("No album info")); return; }
     library_open_album(album); screen_show(SCR_LIBRARY);
 }
 static void ctx_artist_cb(lv_event_t *e){
@@ -120,17 +120,17 @@ static void ctx_artist_cb(lv_event_t *e){
     char dbal[160], dbar[160];
     const char *src = g_artist;
     int found=mdb_song_meta_by_path(g_path, dbal, sizeof dbal, dbar, sizeof dbar);
-    if(found<0){ ui_toast("Library busy - try again"); return; }
+    if(found<0){ ui_toast(tr("Library busy - try again")); return; }
     if(found>0 && dbar[0]) src = dbar;
-    if(!src[0]){ ui_toast("No artist info"); return; }
+    if(!src[0]){ ui_toast(tr("No artist info")); return; }
     char a[160]; first_artist(src, a, sizeof a);
     library_open_artist(a); screen_show(SCR_LIBRARY);
 }
 static void plpick_reload(void);
 static void ctx_addpl_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
-    if(ui_receiver_active()){ ui_toast("Return to Local first"); return; }
-    if(!g_path[0]){ ui_toast("No song to add"); return; }   /* nothing playing/loaded */
+    if(ui_receiver_active()){ ui_toast(tr("Return to Local first")); return; }
+    if(!g_path[0]){ ui_toast(tr("No song to add")); return; }   /* nothing playing/loaded */
     /* read the player's pos_id NOW (not the value cached at the last refresh): a track change since then would name the wrong row */
     track_state_t raw, now; ipc_get_state(&raw); playback_display_state(&now, &raw);   /* 15b: the Cast track (pos_id 0) while casting, else raw */
     if(now.have_track && strcmp(now.path, g_path) == 0) g_pos_id = now.pos_id; else g_pos_id = 0;
@@ -140,11 +140,11 @@ static void ctx_addpl_cb(lv_event_t *e){
 }
 static void ctx_fav_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
-    if(ui_receiver_active()){ ui_toast("Return to Local first"); return; }   /* the retained local song is not what is playing */
+    if(ui_receiver_active()){ ui_toast(tr("Return to Local first")); return; }   /* the retained local song is not what is playing */
     if(!ui_set_favorite(!g_fav)) return;   /* refused while casting: leave the row and the state alone */
     g_fav = !g_fav;                   /* optimistic; player confirms on next a2 */
     fav_refresh();
-    ui_toast(g_fav ? "Added to Favourites" : "Removed from Favourites");   /* match Now Playing */
+    ui_toast(g_fav ? tr("Added to Favourites") : tr("Removed from Favourites"));   /* match Now Playing */
 }
 void npmenu_create(lv_obj_t *root){
     panel_header(root, "Options");
@@ -210,14 +210,14 @@ static int pick_add_to(long pid){
 /* 1 (after a toast) when the pending song is an unidentified track of a CUE/ISO file */
 static int pick_refuse_unsure(void){
     if(!g_pick_unsure) return 0;
-    ui_toast("Couldn't identify this track - try again while it plays");
+    ui_toast(tr("Couldn't identify this track - try again while it plays"));
     return 1;
 }
 static void pick_added_toast(int n, const char *one, const char *fail){
-    if(n<0){ ui_toast("Couldn't add - try again"); return; }
+    if(n<0){ ui_toast(tr("Couldn't add - try again")); return; }
     if(g_pick_path[0]){ ui_toast(n ? one : fail); return; }
     if(n > 0){ char m[40]; snprintf(m, sizeof m, "Added %d songs", n); ui_toast(m); }
-    else ui_toast("Nothing new to add");
+    else ui_toast(tr("Nothing new to add"));
 }
 /* duplicate-confirm dialog */
 static lv_obj_t *g_dup_dlg;
@@ -231,9 +231,9 @@ static void dup_add_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     /* "Add anyway" on a KNOWN duplicate: the song is in the playlist either way, so
      * "Kept in playlist" is accurate; only invalidate the scope if the row actually changed. */
-    if(g_pick_path[0] && pick_add_to(g_dup_pid)<0){ ui_toast("Couldn't add - try again"); return; }
+    if(g_pick_path[0] && pick_add_to(g_dup_pid)<0){ ui_toast(tr("Couldn't add - try again")); return; }
     dup_close();
-    ui_toast("Kept in playlist");
+    ui_toast(tr("Kept in playlist"));
 }
 static void dup_cancel_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) dup_close(); }
 static lv_obj_t *dlg_btn(lv_obj_t *p, int y, const char *txt, lv_color_t bg, lv_color_t fg, lv_event_cb_t cb){
@@ -278,14 +278,14 @@ static void pick_add_cb(lv_event_t *e){
     if(!pick_have() || pick_refuse_unsure()) return;
     if(g_pick_path[0] && pick_has_song(pid)){ show_dup(pid); return; }   /* a group skips its own duplicates */
     int n = pick_add_to(pid);
-    pick_added_toast(n, "Added to playlist", "Couldn't add");
+    pick_added_toast(n, tr("Added to playlist"), tr("Couldn't add"));
 }
 static long g_new_pid;
 static const char *pick_new_save(const char *name){
     if(!name || !name[0]) return "Enter a name";
     if(pick_refuse_unsure()) return "Track unknown - try again";
     g_new_pid=mdb_playlist_create(name);
-    if(g_new_pid<=0){ ui_toast("Couldn't create playlist - try again"); return "Try saving again"; }
+    if(g_new_pid<=0){ ui_toast(tr("Couldn't create playlist - try again")); return tr("Try saving again"); }
     return NULL;
 }
 static void pick_newname_done(const char *name){
@@ -294,9 +294,9 @@ static void pick_newname_done(const char *name){
     plpick_reload();
     if(pick_have()){
         int n = pick_add_to(pid);
-        pick_added_toast(n, "Created + added", "Created (song not added)");
+        pick_added_toast(n, tr("Created + added"), tr("Created (song not added)"));
     } else
-        ui_toast("Playlist created");
+        ui_toast(tr("Playlist created"));
 }
 static void pick_new_cb(lv_event_t *e){
     if(lv_event_get_code(e)==LV_EVENT_CLICKED) kbinput_open_validated("Playlist name", "", pick_newname_done, pick_new_save);
@@ -317,7 +317,7 @@ static void plpick_reload_read(void){
     free(names); free(ids);
 }
 static void plpick_reload(void){
-    if(!mdb_ui_read_begin()){ ui_toast("Library busy - reopen to refresh"); return; }
+    if(!mdb_ui_read_begin()){ ui_toast(tr("Library busy - reopen to refresh")); return; }
     plpick_reload_read();
     mdb_ui_read_end();
 }
@@ -489,7 +489,7 @@ void tune_refresh(void){
 }
 
 static void cyc_apply(const char *key, const char *const *opts, int n, void *valobj, int dir){
-    if(!strcmp(key,"work_mode") && ui_receiver_in_use()){ ui_toast("Return to Local first"); return; }   /* cfg would change under a receiver */
+    if(!strcmp(key,"work_mode") && ui_receiver_in_use()){ ui_toast(tr("Return to Local first")); return; }   /* cfg would change under a receiver */
     int base = cfg_get_int(key, 0); if(base < 0 || base >= n) base = 0;   /* normalize a corrupt stored value BEFORE stepping (no signed overflow, no OOB) */
     int v = base + dir;
     if(v<0) v=n-1; else if(v>=n) v=0;

@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <pthread.h>
+#include "i18n.h"
 
 /* Album Wall: an Apple-style COVER FLOW that FLOWS. The centred album faces the viewer; the covers to
  * each side are angled (an affine squash, dimmed) with a faded reflection. A swipe slides the whole strip
@@ -282,7 +283,7 @@ static void aw_labels(void){
         lv_label_set_text(g_initial, in); lv_obj_clear_flag(g_initial, LV_OBJ_FLAG_HIDDEN);
     }else lv_obj_add_flag(g_initial, LV_OBJ_FLAG_HIDDEN);
     lv_label_set_text(g_name, g_names[g_cur]);
-    lv_label_set_text(g_artist, mdb_artist_missing(g_artists[g_cur]) ? "Unknown artist" : g_artists[g_cur]);
+    lv_label_set_text(g_artist, mdb_artist_missing(g_artists[g_cur]) ? tr("Unknown artist") : g_artists[g_cur]);
     indic_stack_fit(g_name,g_artist,NULL);
     char cc[24]; snprintf(cc,sizeof cc,"%d / %d", g_cur+1, g_nalb); lv_label_set_text(g_counter, cc);
 }
@@ -628,7 +629,7 @@ void albumwall_refresh(void){
     g_nalb = g_names ? mdb_albums(g_names, g_artists, g_counts, g_names_cap) : 0;
     if(g_nalb <= 0){
         lv_obj_t *e = lv_label_create(g_root);
-        lv_label_set_text(e, g_names ? "No albums found" : "Out of memory");
+        lv_label_set_text(e, g_names ? tr("No albums found") : tr("Out of memory"));
         lv_obj_center(e); lv_obj_set_style_text_color(e, TC(TEXT_MUTED), 0);
         return;
     }

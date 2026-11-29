@@ -155,13 +155,13 @@ static void tile_paint(int id, int on){
 static void eq_toggle(void){
     int cur = cfg_get_int("eq_preset", 0); if(cur < 0 || cur > 20) cur = 0;
     if(cur > 0){                                  /* on -> off; remember what was on only if the send took */
-        if(ui_eq_select(0) == 0){ cfg_set_int("eq_last", cur); tile_recolor(QT_EQ, 0); ui_toast("EQ off"); }
-        else ui_toast("Couldn't apply EQ");
+        if(ui_eq_select(0) == 0){ cfg_set_int("eq_last", cur); tile_recolor(QT_EQ, 0); ui_toast(tr("EQ off")); }
+        else ui_toast(tr("Couldn't apply EQ"));
     }else{                                        /* off -> on; restore last (Rock the first time) */
         int last = cfg_get_int("eq_last", 0);
         if(last <= 0 || last > 20) last = 2;      /* 2 = Rock: an audible default before any is chosen */
         if(ui_eq_select(last) == 0){ tile_recolor(QT_EQ, 1); char m[40]; snprintf(m, sizeof m, "EQ: %s", ui_eq_name(last)); ui_toast(m); }
-        else ui_toast("Couldn't apply EQ");
+        else ui_toast(tr("Couldn't apply EQ"));
     }
 }
 
@@ -170,8 +170,8 @@ static void tile_short_cb(lv_event_t *e){
     int id = (int)(intptr_t)lv_event_get_user_data(e);
     if(tile_local_blocked(id)) return;
     switch(id){
-        case QT_WIFI:      { int on = wifi_toggle(); tile_recolor(QT_WIFI, on); ui_toast(on ? "Turning on Wi-Fi..." : "Wi-Fi off"); } break;
-        case QT_BT:        { int on = bt_toggle(); if(on < 0) break; tile_recolor(QT_BT, on); ui_toast(on ? "Turning on Bluetooth..." : "Bluetooth off"); } break;
+        case QT_WIFI:      { int on = wifi_toggle(); tile_recolor(QT_WIFI, on); ui_toast(on ? tr("Turning on Wi-Fi...") : tr("Wi-Fi off")); } break;
+        case QT_BT:        { int on = bt_toggle(); if(on < 0) break; tile_recolor(QT_BT, on); ui_toast(on ? tr("Turning on Bluetooth...") : tr("Bluetooth off")); } break;
         case QT_EQ:        eq_toggle(); break;
         case QT_SEARCH:    screen_show(SCR_SEARCH); break;
         case QT_RESCAN:    ui_rescan_library(); break;
@@ -179,14 +179,14 @@ static void tile_short_cb(lv_event_t *e){
         case QT_BEAM:      cast_ui_open(); break;   /* the picker explains a missing Wi-Fi itself; nothing is sent to the player */
         case QT_SCREENOFF: ui_request_sleep(); screen_show(SCR_SAVER); break;
         case QT_SHUFFLE: {
-            if(ui_book_active()){ ui_toast("Not available in books"); break; }   /* books stay in Single */
+            if(ui_book_active()){ ui_toast(tr("Not available in books")); break; }   /* books stay in Single */
             int on = cfg_get_int("work_mode", 0) == 1 ? 0 : 1;                    /* Shuffle <-> Sequential */
             cfg_set_int("work_mode", on); ui_set_workmode(on);
-            tile_recolor(QT_SHUFFLE, on); ui_toast(on ? "Shuffle on" : "Shuffle off");
+            tile_recolor(QT_SHUFFLE, on); ui_toast(on ? tr("Shuffle on") : tr("Shuffle off"));
         } break;
         case QT_FAV: {
             track_state_t raw, st; ipc_get_state(&raw); playback_display_state(&st, &raw);
-            if(!st.path[0] || (ui_book_active() && playback_source() == PB_SRC_LOCAL)){ ui_toast("No track playing"); break; }   /* casting: ui_set_favorite refuses with its own toast */
+            if(!st.path[0] || (ui_book_active() && playback_source() == PB_SRC_LOCAL)){ ui_toast(tr("No track playing")); break; }   /* casting: ui_set_favorite refuses with its own toast */
             int nv = !st.is_favorite; if(!ui_set_favorite(nv)) break;   /* refused while casting: no tile recolour, no "Loved" toast */
             tile_recolor(QT_FAV, nv); ui_toast(nv ? "Loved" : "Unloved");
         } break;
@@ -195,18 +195,18 @@ static void tile_short_cb(lv_event_t *e){
         case QT_GAPLESS: {
             int on = cfg_get_int("gapless", 0) ? 0 : 1;
             cfg_set_int("gapless", on); ui_set_gapless(on);
-            tile_recolor(QT_GAPLESS, on); ui_toast(on ? "Gapless on" : "Gapless off");
+            tile_recolor(QT_GAPLESS, on); ui_toast(on ? tr("Gapless on") : tr("Gapless off"));
         } break;
         case QT_GAIN: {
-            if(!fw_gain_tag()){ ui_toast("Not supported on this firmware yet"); break; }   /* nothing would be sent */
+            if(!fw_gain_tag()){ ui_toast(tr("Not supported on this firmware yet")); break; }   /* nothing would be sent */
             int on = cfg_get_int("audio_gain", 0) ? 0 : 1;
             cfg_set_int("audio_gain", on); ui_set_gain(on);
-            tile_recolor(QT_GAIN, on); ui_toast(on ? "High gain" : "Low gain");
+            tile_recolor(QT_GAIN, on); ui_toast(on ? tr("High gain") : tr("Low gain"));
         } break;
         case QT_DRE: {
             int on = cfg_get_int("audio_dre", 1) ? 0 : 1;
             cfg_set_int("audio_dre", on); ui_set_dre(on);
-            tile_recolor(QT_DRE, on); ui_toast(on ? "DRE on" : "DRE off");
+            tile_recolor(QT_DRE, on); ui_toast(on ? tr("DRE on") : tr("DRE off"));
         } break;
         case QT_RG:     settings_open_key("replay_gain"); break;    /* opens the ReplayGain chooser */
         case QT_OUTDOOR: {                                          /* redraws the UI in the new palette */
@@ -524,7 +524,7 @@ static void qscfg_sw_cb(lv_event_t *e){
     if(id < 0){
         if(on && qscfg_chosen() > QS_MAX_TILES - 1){
             lv_obj_remove_state(sw, LV_STATE_CHECKED);
-            ui_toast("Turn off a tile first");
+            ui_toast(tr("Turn off a tile first"));
             return;
         }
         cfg_set_int("qs_transport", on);

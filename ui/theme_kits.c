@@ -3,6 +3,7 @@
 /* theme_kits.c - each unique theme's component kit (theme_kit.h): its styler and the builders it replaces. */
 #include "indic.h"
 #include "rowpool.h"
+#include "i18n.h"
 /* Theme-only harnesses have no data lists. */
 #pragma weak row_pool_model
 #pragma weak row_pool_slot
@@ -1479,7 +1480,7 @@ static void blue_home(const home_parts_t *p){
     lv_obj_t *v = blue_line(p->root, 180, 0, 1, 360, TC(BORDER_STRONG));
     lv_obj_move_to_index(h, 0); lv_obj_move_to_index(v, 0);
     lv_obj_t *fig = lv_label_create(p->root);
-    lv_label_set_text(fig, "fig.1  TIME");
+    lv_label_set_text(fig, tr("fig.1  TIME"));
     lv_obj_set_style_text_font(fig, TF(UI_12), 0);
     lv_obj_set_style_text_color(fig, TC(DECOR_1), 0);
     lv_obj_set_pos(fig, 84, 68);                                     /* on the time block's left edge */

@@ -5,6 +5,7 @@
 #include "theme_kit.h"
 #include <stdio.h>
 #include <string.h>
+#include "i18n.h"
 
 /* On-screen keyboard shaped to the bottom SEMICIRCLE of the 360px round panel
  * the natural QWERTY taper (10/9/7 keys) already
@@ -191,9 +192,9 @@ static void finish(const char *result){
 }
 static void do_save(void){
     const char *text = g_ta ? lv_textarea_get_text(g_ta) : "";
-    if(strlen(text) > g_max_bytes){ lv_label_set_text(g_reason, "Text too long"); return; }
+    if(strlen(text) > g_max_bytes){ lv_label_set_text(g_reason, tr("Text too long")); return; }
     char *buf = lv_strdup(text);
-    if(!buf){ lv_label_set_text(g_reason, "Try saving again"); return; }
+    if(!buf){ lv_label_set_text(g_reason, tr("Try saving again")); return; }
     int n = (int)strlen(buf);
     while(!g_keep_spaces && n > 0 && buf[n-1]==' ') buf[--n] = 0;
     finish(buf);
@@ -204,9 +205,9 @@ static void validated_save(void){
     if(!g_modal) return;
     if(g_validate){
         const char *text = lv_textarea_get_text(g_ta);
-        if(strlen(text) > g_max_bytes){ lv_label_set_text(g_reason, "Text too long"); return; }
+        if(strlen(text) > g_max_bytes){ lv_label_set_text(g_reason, tr("Text too long")); return; }
         char *copy = lv_strdup(text);
-        if(!copy){ lv_label_set_text(g_reason, "Try saving again"); return; }
+        if(!copy){ lv_label_set_text(g_reason, tr("Try saving again")); return; }
         /* Validation may persist the entry. Allocate before it so a successful
          * write cannot be followed by an allocation failure and a duplicate retry. */
         const char *reason = g_validate(copy);

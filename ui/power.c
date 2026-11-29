@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 diskOS contributors */
 /* Power settings and the SD-safe shutdown (see power.h for the stock facts this is built on). */
 #include "power.h"
+#include "i18n.h"
 #include <stdio.h>
 #include <string.h>
 #include "sqlite3.h"
@@ -184,7 +185,7 @@ static void pw_fail(const char *msg){
          * has restarted or the Disc reboots. */
         g_pw.cancel_sent = g_pw.ops.send(g_pw.ops.ctx, "0806000C0000") == 0;
         g_pw.phase = PW_PROTECTED; g_pw.t0 = g_pw.ops.now_ms(g_pw.ops.ctx);
-        g_pw.ops.toast(g_pw.ops.ctx, "Shutdown didn't complete - restart the Disc to use the card");
+        g_pw.ops.toast(g_pw.ops.ctx, tr("Shutdown didn't complete - restart the Disc to use the card"));
         return;
     }
     if(g_pw.keep_closed){
@@ -193,7 +194,7 @@ static void pw_fail(const char *msg){
         if(g_pw.ops.failed) g_pw.ops.failed(g_pw.ops.ctx);
         g_pw.cancel_sent = 1;
         g_pw.phase = PW_PROTECTED; g_pw.t0 = g_pw.ops.now_ms(g_pw.ops.ctx);
-        g_pw.ops.toast(g_pw.ops.ctx, "Shutdown didn't complete - restart the Disc to use the card");
+        g_pw.ops.toast(g_pw.ops.ctx, tr("Shutdown didn't complete - restart the Disc to use the card"));
         return;
     }
     g_pw.ops.quiesce_end(g_pw.ops.ctx);
@@ -209,7 +210,7 @@ int power_shutdown_begin(const power_ops_t *o){
     g_pw.ops.quiesce_begin(g_pw.ops.ctx);
     g_pw.phase = PW_DRAIN;
     g_pw.t0 = g_pw.ops.now_ms(g_pw.ops.ctx);
-    g_pw.ops.toast(g_pw.ops.ctx, "Shutting down...");
+    g_pw.ops.toast(g_pw.ops.ctx, tr("Shutting down..."));
     return 0;
 }
 pw_phase_t power_shutdown_phase(void){ return g_pw.phase; }
@@ -287,7 +288,6 @@ pw_phase_t power_shutdown_tick(void){
 #include "system.h"
 #include "ui_dialog.h"
 #include "theme_kit.h"
-#include "i18n.h"
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>

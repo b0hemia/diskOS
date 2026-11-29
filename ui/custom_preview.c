@@ -51,7 +51,7 @@ static void pill(int kind)   /* one pill (24 px, bottom centre, over the group's
     lv_obj_set_flex_align(p, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_t *t = lv_label_create(p);
     kit_keep(t);
-    lv_label_set_text(t, tr(kind == PILL_SAMPLE ? "Sample data" : kind == PILL_WX_OFF ? "Weather is off" : "No image saved"));
+    lv_label_set_text(t, tr(kind == PILL_SAMPLE ? tr("Sample data") : kind == PILL_WX_OFF ? tr("Weather is off") : tr("No image saved")));
     lv_obj_set_style_text_font(t, TF(UI_14), 0);
     lv_obj_set_style_text_color(t, theme_color_from_rgb(PV_WHITE), 0);
     lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 304);

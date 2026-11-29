@@ -151,7 +151,7 @@ static void out_recover_tick(lv_timer_t *t){
     if(ipc_send_automatic(OUT_SEQ[OUT_INTERNAL].gadget, g_rec_gen) != 0) return;
     if(ipc_send_automatic(OUT_WORKMODE, g_rec_gen) == 0){
         out_rec_clear(); out_set_state(OUT_INTERNAL);
-        ui_toast("Internal DAC restored"); modes_ui_refresh();
+        ui_toast(tr("Internal DAC restored")); modes_ui_refresh();
     }
 }
 static void out_rec_enter(void){
@@ -164,24 +164,24 @@ static void out_rec_enter(void){
 static void out_resume(int moved){
     if(!g_osw.was_playing) return;
     track_state_t st; ipc_get_state(&st);
-    if(moved && (ipc_generation() != g_osw.gen || !st.have_track || strcmp(st.path, g_osw.path) != 0)){ ui_toast("Output switched - press play"); return; }
-    if(moved && g_osw.pos > 0 && ui_seek_to(g_osw.pos) < 0){ ui_toast("Couldn't resume - press play"); return; }
-    if(ipc_send_cmd(OUT_PAUSE) < 0) ui_toast("Couldn't resume - press play");   /* toggle: plays again */
+    if(moved && (ipc_generation() != g_osw.gen || !st.have_track || strcmp(st.path, g_osw.path) != 0)){ ui_toast(tr("Output switched - press play")); return; }
+    if(moved && g_osw.pos > 0 && ui_seek_to(g_osw.pos) < 0){ ui_toast(tr("Couldn't resume - press play")); return; }
+    if(ipc_send_cmd(OUT_PAUSE) < 0) ui_toast(tr("Couldn't resume - press play"));   /* toggle: plays again */
 }
 static int out_run(void){
     int target = g_osw.target;
     int rc = out_seq_send(target, g_osw.full);
-    if(rc == -1){ out_set_state(modes_output_route()); ui_toast("Couldn't switch output"); out_resume(0); modes_ui_refresh(); return -1; }
+    if(rc == -1){ out_set_state(modes_output_route()); ui_toast(tr("Couldn't switch output")); out_resume(0); modes_ui_refresh(); return -1; }
     if(rc == 0){ out_set_state(target); out_resume(1); modes_ui_refresh(); return 0; }
     /* the route moved but the tail failed: back to the internal DAC; never end without 0657 8 landing */
     if(out_seq_send(OUT_INTERNAL, 1) == 0){
         out_set_state(OUT_INTERNAL);
-        ui_toast("Output switch failed - internal DAC restored");
+        ui_toast(tr("Output switch failed - internal DAC restored"));
         out_resume(1); modes_ui_refresh();
         return -1;
     }
     out_rec_enter();
-    ui_toast("Output state uncertain - recovering");
+    ui_toast(tr("Output state uncertain - recovering"));
     modes_ui_refresh();
     return -1;
 }
@@ -215,7 +215,7 @@ static void cp_tick(lv_timer_t *t){
     if(ui_cast_session_active() && lv_tick_elaps(g_cp.t0) < CP_WAIT_MS) return;
     int target = g_cp.target, via = g_cp.via_mode, still = ui_cast_session_active();
     lv_timer_del(g_cp.tm); g_cp.tm = NULL;
-    if(still){ out_set_state(modes_output_route()); ui_toast("Couldn't switch output"); modes_ui_refresh(); return; }
+    if(still){ out_set_state(modes_output_route()); ui_toast(tr("Couldn't switch output")); modes_ui_refresh(); return; }
     out_switch(target, via);
 }
 static int cast_then_switch(int target, int via_mode){
@@ -223,7 +223,7 @@ static int cast_then_switch(int target, int via_mode){
     g_cp.tm = lv_timer_create(cp_tick, 100, NULL);
     if(!g_cp.tm) return -1;
     ui_cast_end_request();
-    ui_toast("Stopping beam to switch output");
+    ui_toast(tr("Stopping beam to switch output"));
     return 0;
 }
 static int out_switch(int target, int via_mode){
@@ -232,16 +232,16 @@ static int out_switch(int target, int via_mode){
     if(ui_cast_session_active()) return cast_then_switch(target, via_mode);
     const char *why = ui_output_blocked();
     if(why){ out_set_state(modes_output_route()); ui_toast(why); return -1; }
-    if(target == OUT_USB && !out_usb_card_ok()){ out_set_state(modes_output_route()); ui_toast("Connect a USB DAC first"); return -1; }
+    if(target == OUT_USB && !out_usb_card_ok()){ out_set_state(modes_output_route()); ui_toast(tr("Connect a USB DAC first")); return -1; }
     int was_playing = ui_is_playing();
-    if(!was_playing && !out_pcm_quiet()){ out_set_state(modes_output_route()); ui_toast("Player is busy - try again"); return -1; }   /* PCM live but not "playing": a pause toggle would START it */
+    if(!was_playing && !out_pcm_quiet()){ out_set_state(modes_output_route()); ui_toast(tr("Player is busy - try again")); return -1; }   /* PCM live but not "playing": a pause toggle would START it */
     track_state_t st; ipc_get_state(&st);
     memset(&g_osw, 0, sizeof g_osw);
     g_osw.target = target; g_osw.was_playing = was_playing;
     g_osw.full = via_mode || target == OUT_USB || modes_output_route() == OUT_USB;   /* Settings toggle = stock's 2-frame form, except to/from USB */
     g_osw.gen = ipc_generation(); g_osw.pos = st.have_track ? st.position_ms : 0;
     snprintf(g_osw.path, sizeof g_osw.path, "%s", st.have_track ? st.path : "");
-    if(was_playing && ipc_send_cmd(OUT_PAUSE) < 0){ out_set_state(modes_output_route()); ui_toast("Player is busy - try again"); return -1; }
+    if(was_playing && ipc_send_cmd(OUT_PAUSE) < 0){ out_set_state(modes_output_route()); ui_toast(tr("Player is busy - try again")); return -1; }
     g_osw.t0 = lv_tick_get();
     g_osw.tm = lv_timer_create(osw_tick, 100, NULL);
     return 0;
@@ -310,7 +310,7 @@ static void settle_cb(lv_timer_t *t){
     if(intended == 0 || intended == 1 || intended == 3){   /* USB gadget modes are readback-confirmable */
         int actual = ui_detect_source_mode();
         show = actual;
-        if(actual != intended) ui_toast("Mode didn't switch");
+        if(actual != intended) ui_toast(tr("Mode didn't switch"));
     }
     /* intended == 2 (BT receiving) is gadget-invisible and needs a phone to connect - no reliable
      * readback here, so show the intent without asserting a false confirmation. */
@@ -331,7 +331,7 @@ static void row_cb(lv_event_t *e){
             g_pending_mode = m; mark_pending(mode_row(m));
             if(g_settle) lv_timer_del(g_settle);
             g_settle = lv_timer_create(settle_cb, 500, NULL);
-            ui_toast("Switching to USB audio output");
+            ui_toast(tr("Switching to USB audio output"));
         }
         return;
     }
@@ -348,10 +348,10 @@ static void row_cb(lv_event_t *e){
         /* honest wording: the frames are queued; the async switch completes a moment later. */
         if(ui_get_source_mode() != -1){
             switch(m){
-                case 0: ui_toast("Switching to local playback"); break;
-                case 1: ui_toast("Switching to USB DAC"); break;
-                case 2: ui_toast("Switching to Bluetooth receiving"); break;
-                case 3: ui_toast("Switching to USB storage"); break;
+                case 0: ui_toast(tr("Switching to local playback")); break;
+                case 1: ui_toast(tr("Switching to USB DAC")); break;
+                case 2: ui_toast(tr("Switching to Bluetooth receiving")); break;
+                case 3: ui_toast(tr("Switching to USB storage")); break;
             }
         }
     }

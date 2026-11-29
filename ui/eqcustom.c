@@ -185,13 +185,13 @@ static int load_slot_read(int slot){
 static int load_slot(int slot){
     if(!mdb_ui_read_begin()){
         g_curve_known=0; g_slot_foreign=1;
-        ui_toast("EQ read failed, try again"); return 0;
+        ui_toast(tr("EQ read failed, try again")); return 0;
     }
     int ok=load_slot_read(slot);
     mdb_ui_read_end();
     if(!ok){
         g_curve_known=0; g_slot_foreign=1;
-        ui_toast("EQ read failed, try again");
+        ui_toast(tr("EQ read failed, try again"));
     }
     return ok;
 }
@@ -284,9 +284,9 @@ static void set_slot(int slot){
     if(g_slotlbl){ char b[16]; snprintf(b,sizeof b,"USER%d", g_slot-10); lv_label_set_text(g_slotlbl, b); }
     if(!fw_custom_peq_writable()) return;               /* view-only: show the slot's curve, select nothing */
     if(slot_has_cfg(g_slot) && !g_slot_foreign){
-        if(!apply_now()) ui_toast("Couldn't apply EQ");   /* our curve, DB agrees -> write back + select */
+        if(!apply_now()) ui_toast(tr("Couldn't apply EQ"));   /* our curve, DB agrees -> write back + select */
     } else if(ui_eq_select(g_slot) < 0){
-        ui_toast("Couldn't apply EQ");                    /* stock OR diverged slot -> select only, never overwrite */
+        ui_toast(tr("Couldn't apply EQ"));                    /* stock OR diverged slot -> select only, never overwrite */
     }
 }
 
@@ -330,12 +330,12 @@ static void band_release_cb(lv_event_t *e){
         if(band >= 0 && band <= NBAND) peq_edit(band, 0);
         g_drag_slot = -1; return;
     }
-    if(!fw_custom_peq_writable()){ ui_toast("Custom EQ: not on this firmware yet"); load_slot(g_slot); return; }
+    if(!fw_custom_peq_writable()){ ui_toast(tr("Custom EQ: not on this firmware yet")); load_slot(g_slot); return; }
     /* Blocked edit: either a stock PARAMETRIC preset (which the 10-band graphic editor would flatten), or a
      * slot whose stock curve we FAILED to read (persisting the placeholder-flat would clobber it). Either
      * way, drop the edit and reload the real curve rather than destroy it. */
     if(!g_curve_known){
-        ui_toast(g_slot_parametric ? "Advanced preset - edit it on the stock player" : "EQ read failed, try again");
+        ui_toast(g_slot_parametric ? tr("Advanced preset - edit it on the stock player") : tr("EQ read failed, try again"));
         load_slot(g_slot); return;
     }
     /* apply first; persist the whole curve only once it actually reached the player, so a PEQ
@@ -343,13 +343,13 @@ static void band_release_cb(lv_event_t *e){
      * Persisting every band (not just the touched one) captures a stock-derived slot in full on
      * its first edit, so the untouched bands keep their real values. */
     if(apply_now()) persist_slot(g_slot);
-    else ui_toast("Couldn't apply EQ");
+    else ui_toast(tr("Couldn't apply EQ"));
 }
 
 static void flat_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     if(fw_peq_band_edit()){ peq_edit(0, 1); return; }
-    if(!fw_custom_peq_writable()){ ui_toast("Custom EQ: not on this firmware yet"); return; }
+    if(!fw_custom_peq_writable()){ ui_toast(tr("Custom EQ: not on this firmware yet")); return; }
     /* LV_ANIM_OFF so the slider VALUES are actually 0 when apply_now() reads them below - with
      * LV_ANIM_ON the sliders are still mid-animation and apply_now() would send the old/intermediate
      * curve to the player while cfg + labels already said 0. */
@@ -363,7 +363,7 @@ static void flat_cb(lv_event_t *e){
      * Flat is an explicit user choice, so it is allowed even after a failed read - and it makes the
      * slot's curve known again (flat), so a following band edit persists normally. */
     if(apply_now()){ persist_slot(g_slot); g_curve_known = 1; }
-    else ui_toast("Couldn't apply EQ");
+    else ui_toast(tr("Couldn't apply EQ"));
 }
 
 static void band_press_cb(lv_event_t *e){ (void)e; g_drag_slot = g_slot; }
@@ -419,7 +419,7 @@ static void make_col(lv_obj_t *parent, int idx, const char *flabel,
 /* View-only firmware: a slider looks unavailable, and a tap on its column says why. The slider stops taking the
  * touch, so the tap lands on the column; a drag still scrolls the row of bands (no tap is sent after a scroll). */
 static void view_only_tap_cb(lv_event_t *e){
-    if(lv_event_get_code(e) == LV_EVENT_CLICKED) ui_toast("Not on this firmware");
+    if(lv_event_get_code(e) == LV_EVENT_CLICKED) ui_toast(tr("Not on this firmware"));
 }
 static void view_only_slider(lv_obj_t *sl){
     if(!sl) return;
@@ -545,7 +545,7 @@ void eqcustom_create(lv_obj_t *root){
          * Flat pill says why instead of offering a change the player would reject or repair. */
         for(int i=0;i<=NBAND;i++) view_only_slider(i < NBAND ? g_band[i] : g_master);
         lv_obj_set_width(flat, 196);   /* inside the round glass at this height (y 296..330), square corners too */
-        lv_label_set_text(fll, "Not on this firmware");
+        lv_label_set_text(fll, tr("Not on this firmware"));
         lv_obj_set_style_text_color(fll, TC(TEXT_MUTED), 0);
     }
 }

@@ -1841,7 +1841,7 @@ static void wifi_submit(int kind,const char *ssid,const char *key,int on){
     wifi_poke();pthread_mutex_unlock(&wifi_mu);
 }
 static void wifi_submit_connect(const char *ssid,const char *key){
-    if(key && *key && !wifi_psk_len_ok(key)){ui_toast("Password must be 8 to 63 characters");return;}
+    if(key && *key && !wifi_psk_len_ok(key)){ui_toast(tr("Password must be 8 to 63 characters"));return;}
     wifi_submit(WIFI_CONNECT,ssid,key,-1);
 }
 void wifi_power_set(int on){

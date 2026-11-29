@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <math.h>
+#include "i18n.h"
 
 /* Accent colour picker: choose "Album Art" (dynamic) or ANY fixed colour via
  * Hue/Saturation/Brightness sliders with a live preview. Writes cfg accent_mode
@@ -136,6 +137,6 @@ void colorpick_create(lv_obj_t *root){
     lv_obj_set_style_bg_opa(g_dyn_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(g_dyn_btn, TC(OUTLINE_BRIGHT), 0);
     ui_on(g_dyn_btn, dynamic_cb, LV_EVENT_CLICKED, NULL, "colorpick.dynamic", UI_CORE);
-    lv_obj_t *dl=lv_label_create(g_dyn_btn); lv_label_set_text(dl, "Album Art");
+    lv_obj_t *dl=lv_label_create(g_dyn_btn); lv_label_set_text(dl, tr("Album Art"));
     lv_obj_set_style_text_color(dl, TC(TEXT_PRIMARY), 0); lv_obj_center(dl);
 }

@@ -133,7 +133,7 @@ static void row_two(lv_obj_t *r, const char *top, const char *sub, const char *r
 /* ---- callbacks ---------------------------------------------------------- */
 static int missing_artist_play(int id){
     mdb_plan_t plan;
-    if(!mdb_artist_plan("", &plan)){ ui_toast("Couldn't play that list"); return 0; }
+    if(!mdb_artist_plan("", &plan)){ ui_toast(tr("Couldn't play that list")); return 0; }
     if(id < 0) id = plan.ids[id == -2 ? rand() % plan.count : 0];
     int ok = ui_play_plan(&plan, id);
     mdb_plan_free(&plan);
@@ -164,7 +164,7 @@ static void fav_confirm_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     if(g_fav_pending_generation!=g_rows.generation || g_view!=VIEW_FAVS){ fav_modal_close(); return; }
     if(!mdb_unfavorite(g_fav_pending_id)){
-        ui_toast("Couldn't remove favourite - try again"); return;
+        ui_toast(tr("Couldn't remove favourite - try again")); return;
     }
     fav_modal_close();
     lv_async_call(reload_async, NULL);
@@ -204,7 +204,7 @@ static void fav_confirm(int i){   /* i = the row's index into g_favs */
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *t = indic_label_create(card);
-    lv_label_set_text(t, "Remove from Favourites?");
+    lv_label_set_text(t, tr("Remove from Favourites?"));
     lv_obj_set_style_text_font(t, TF(UI_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
@@ -245,7 +245,7 @@ static void playlist_cb(lv_event_t *e){
 static const char *pl_new_save(const char *name){
     if(!name || !name[0]) return "Enter a name";
     if(mdb_playlist_create(name)<=0){
-        ui_toast("Couldn't create playlist - try again");
+        ui_toast(tr("Couldn't create playlist - try again"));
         return "Try saving again";
     }
     return NULL;
@@ -282,7 +282,7 @@ static void group_play_cb(lv_event_t *e){
         if(!missing_artist_play(-1)) return;
     } else if(lt == 2 && mdb_artist_mode()){          /* Artists by album artist: through the artist plan, or nothing */
         mdb_plan_t plan; int ok = 0;
-        if(!mdb_artist_plan(g_gnames[gi], &plan)){ ui_toast("Couldn't play that list"); return; }
+        if(!mdb_artist_plan(g_gnames[gi], &plan)){ ui_toast(tr("Couldn't play that list")); return; }
         ok = ui_play_plan(&plan, plan.ids[0]); mdb_plan_free(&plan);
         if(!ok) return;                        /* refused or not sent: ui_play_plan already said why; stay on the list */
     } else if(!ui_play_list(lt, g_gnames[gi], 1)) return;
@@ -340,7 +340,7 @@ static void scope_album_cb(lv_event_t *e){
 static int scope_play_plan(mdb_plan_t *plan, int song_id){
     if(plan->list_type == 8){
         int pos = mdb_plan_pos(plan, song_id);
-        if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
+        if(pos < 1){ ui_toast(tr("Couldn't find that song")); return 0; }
         return ui_play_list(8, plan->name, pos);
     }
     return ui_play_plan(plan, song_id);
@@ -348,7 +348,7 @@ static int scope_play_plan(mdb_plan_t *plan, int song_id){
 /* Play one album of the current artist / genre: song_id < 0 = from the start, -2 = a random song (Shuffle) */
 static int scope_play_album(const char *album, int song_id){
     mdb_plan_t plan;
-    if(!mdb_scope_album_plan(scope_kind(), g_drill, album, &plan)){ ui_toast("Couldn't play that list"); return 0; }
+    if(!mdb_scope_album_plan(scope_kind(), g_drill, album, &plan)){ ui_toast(tr("Couldn't play that list")); return 0; }
     if(song_id == -2 && plan.count > 1) song_id = plan.ids[rand() % plan.count];
     else if(song_id < 0) song_id = plan.ids[0];
     int ok = scope_play_plan(&plan, song_id);
@@ -487,7 +487,7 @@ static void fill_start(int n){
     }
     int x = 9;
     if(!row_pool_start(&g_rows,g_list,n-prefix,ROW_H,4,g_hdr_extra_px+(g_has_header+prefix)*(ROW_H+4),x,
-                       g_has_header+prefix+(g_hdr_extra_px!=0),prefix,two_line,bind_row)) ui_toast("Out of memory");
+                       g_has_header+prefix+(g_hdr_extra_px!=0),prefix,two_line,bind_row)) ui_toast(tr("Out of memory"));
 }
 
 static void jump_to_letter(char L){
@@ -558,7 +558,7 @@ static void empty_scan(const char *txt){
         lv_obj_set_style_translate_y(b, 216 - (a.y1 + a.y2) / 2, 0);
     }
     lv_obj_t *l = indic_label_create(b);
-    lv_label_set_text(l, tr_sym(LV_SYMBOL_REFRESH, "Scan Library"));
+    lv_label_set_text(l, tr_sym(LV_SYMBOL_REFRESH, tr("Scan Library")));
     lv_obj_set_style_text_font(l, TF(UI_16), 0);
     lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
     /* the button grows with a long translation ("Analyser la bibliotheque") up to what fits the round screen */
@@ -610,7 +610,7 @@ static void play_list_mode(int mode){
     }
     else if(lt == 2 && mdb_artist_mode()){          /* Artists by album artist: through the artist plan, or nothing */
         mdb_plan_t plan; int ok = 0;
-        if(!mdb_artist_plan(nm, &plan)){ ui_toast("Couldn't play that list"); return; }
+        if(!mdb_artist_plan(nm, &plan)){ ui_toast(tr("Couldn't play that list")); return; }
         int i = (mode == 1 && plan.count > 1) ? rand() % plan.count : 0;
         ok = ui_play_plan(&plan, plan.ids[i]);
         mdb_plan_free(&plan);
@@ -721,9 +721,9 @@ static void add_play_header(int centered){
  * setting / one album of an artist), so each CUE/ISO track is added as its own row. */
 static void add_plist_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
-    if(!g_buf || g_count <= 0 || (g_view!=VIEW_GROUP)){ ui_toast("Nothing to add"); return; }
+    if(!g_buf || g_count <= 0 || (g_view!=VIEW_GROUP)){ ui_toast(tr("Nothing to add")); return; }
     int *ids = malloc((size_t)g_count * sizeof *ids);
-    if(!ids){ ui_toast("Out of memory"); return; }
+    if(!ids){ ui_toast(tr("Out of memory")); return; }
     for(int i=0;i<g_count;i++) ids[i] = g_buf[i]->id;
     plpick_set_ids(ids, g_count);
     free(ids);
@@ -761,9 +761,9 @@ static void library_reload_read(void){
     /* one-time discoverability hints for the invisible long-press actions */
     static int s_group_hold_hint=0, s_fav_hold_hint=0;
     if((g_view==VIEW_ALBUMS || g_view==VIEW_ARTISTS || g_view==VIEW_GENRES) && !s_group_hold_hint){
-        s_group_hold_hint=1; ui_toast("Hold an item to play all");
+        s_group_hold_hint=1; ui_toast(tr("Hold an item to play all"));
     } else if(g_view==VIEW_FAVS && !s_fav_hold_hint){
-        s_fav_hold_hint=1; ui_toast("Hold to remove");
+        s_fav_hold_hint=1; ui_toast(tr("Hold to remove"));
     }
 
     char dur[12];
@@ -1038,7 +1038,7 @@ static void library_reload(void){
         /* Old row callbacks must keep the context of the rows still on screen. */
         g_view=view; g_drill_kind=kind; g_scope_lvl=level; g_scope_from_albums=from; g_deeplink=deep;
         snprintf(g_drill,sizeof g_drill,"%s",drill); snprintf(g_scope_album,sizeof g_scope_album,"%s",album);
-        ui_toast("Library busy - reopen to refresh"); return;
+        ui_toast(tr("Library busy - reopen to refresh")); return;
     }
     lib_ctx_t was, now, rest_ctx; lib_place_t rest;
     ctx_make(&was, view, kind, level, from, drill, album);

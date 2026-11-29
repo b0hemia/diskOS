@@ -11,6 +11,7 @@
 #include "cast_ctlw.h"
 #include "airplay_ipc.h"
 #include "audio_stock.h"
+#include "i18n.h"
 extern unsigned ui_airplay_attempt(void);
 extern int ui_airplay_queue_view(cw_view *);
 extern int ui_airplay_queue_edit(uint32_t, int, unsigned);
@@ -104,7 +105,7 @@ static void un_edit_deleted(lv_event_t *e){ (void)e; g_un_edit = NULL; }
 static void un_edit_close(void){ if(g_un_edit) lv_obj_delete(g_un_edit); }
 static void un_edit_choose(lv_event_t *e){
     unsigned operation = (unsigned)(uintptr_t)lv_event_get_user_data(e);
-    if(operation && (!un_still_current() || ui_airplay_queue_edit(g_un_edit_gen, g_un_edit_occ, operation))) ui_toast("Queue changed");
+    if(operation && (!un_still_current() || ui_airplay_queue_edit(g_un_edit_gen, g_un_edit_occ, operation))) ui_toast(tr("Queue changed"));
     un_edit_close();
 }
 static void un_edit_open(lv_event_t *e){
@@ -139,19 +140,19 @@ static void un_row_cb(lv_event_t *e){
     if(i < 0 || i >= g_un_n) return;
     int suppressed = g_un_suppress; g_un_suppress = -1; if(i == suppressed) return;
     if(i == 0){ screen_return_to(SCR_NOWPLAYING); return; }        /* the current song */
-    if(!un_still_current()){ un_rebuild(); ui_toast("Queue changed"); return; }   /* never jump from a stale list */
+    if(!un_still_current()){ un_rebuild(); ui_toast(tr("Queue changed")); return; }   /* never jump from a stale list */
     if(g_un_cast && playback_source() == PB_SRC_AIRPLAY && (g_un_view.fl[i] & (CQ_F_CUE | CQ_F_ISO))){
-        ui_toast(g_un_view.fl[i] & CQ_F_ISO ? "SACD ISO can't be beamed" : "CUE tracks can't be beamed"); return;
+        ui_toast(g_un_view.fl[i] & CQ_F_ISO ? tr("SACD ISO can't be beamed") : tr("CUE tracks can't be beamed")); return;
     }
     if(g_un_cast){   /* the worker re-checks the qgen: a queue replaced since says "Queue changed", a refused post "updating" */
-        if((playback_source() == PB_SRC_AIRPLAY ? ui_airplay_queue_jump(g_un_view.qgen, g_un_view.occ[i]) : cw_jump(un_cast_cw(), g_un_view.qgen, g_un_view.occ[i])) != 0){ ui_toast("Queue is updating - try again"); return; }
+        if((playback_source() == PB_SRC_AIRPLAY ? ui_airplay_queue_jump(g_un_view.qgen, g_un_view.occ[i]) : cw_jump(un_cast_cw(), g_un_view.qgen, g_un_view.occ[i])) != 0){ ui_toast(tr("Queue is updating - try again")); return; }
         screen_return_to(SCR_NOWPLAYING);
         return;
     }
     /* and the target row itself must still be that song at that position (a rebuild can keep the current song) */
     int v = mdb_queue_row_valid(g_un_rows[i].base_id, g_un_rows[i].ord, g_un_rows[i].path);
-    if(v < 0){ ui_toast("Queue is busy - try again"); return; }
-    if(v == 0){ un_rebuild(); ui_toast("Queue changed"); return; }
+    if(v < 0){ ui_toast(tr("Queue is busy - try again")); return; }
+    if(v == 0){ un_rebuild(); ui_toast(tr("Queue changed")); return; }
     if(ui_queue_jump(g_un_rows[i].ord) == 0) screen_return_to(SCR_NOWPLAYING);
 }
 

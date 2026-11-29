@@ -732,7 +732,7 @@ static void bt_jobs_step(void){
         if(!r) continue;
         int kind = g_jobs[i].kind;
         g_jobs[i].h = 0;
-        if(kind == JOB_FORGET){ ui_toast(r == PROC_COMPLETE ? "Device forgotten" : "Couldn't forget device"); scan_kick(); }
+        if(kind == JOB_FORGET){ ui_toast(r == PROC_COMPLETE ? tr("Device forgotten") : tr("Couldn't forget device")); scan_kick(); }
     }
 }
 static int bt_disconnect_job(const char *mac){      /* 0: not submitted (every facility slot is in use) */
@@ -881,7 +881,7 @@ static void bt_ops_ensure(void){ if(!g_ops_timer) g_ops_timer = lv_timer_create(
 
 /* A new attempt (or a cancel) supersedes the old one; pairing can be slow, so each stage has its own budget. */
 static void bt_connect(const char *mac){
-    if(!bt_mac_valid(mac)){ ui_toast("Bad device address"); return; }
+    if(!bt_mac_valid(mac)){ ui_toast(tr("Bad device address")); return; }
     bt_attempt_cancel(strcmp(g_at.mac, mac) != 0);   /* a re-tap of the same device needs no disconnect */
     bt_route_own(NULL);                               /* before submission: nothing is authorized while this is pending */
     snprintf(g_at.mac, sizeof g_at.mac, "%s", mac);
@@ -908,7 +908,7 @@ static void bt_forget(const char *mac){
     char cmd[128];
     snprintf(cmd, sizeof cmd, "bluetoothctl remove %s >/dev/null 2>&1", mac);
     unsigned h = proc_start(cmd, BT_JOB_MS, 16);
-    if(!h){ ui_toast("Couldn't forget device"); return; }
+    if(!h){ ui_toast(tr("Couldn't forget device")); return; }
     bt_job_add(h, JOB_FORGET, mac);
 }
 /* Tapping a connected sink is an explicit choice: it replaces any earlier ownership, ends an older attempt and
@@ -975,8 +975,8 @@ static void info_action_row(const char *label, lv_event_cb_t cb){
 }
 static void info_audio_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED || !g_info_connected) return;
-    if(ui_receiver_active()) ui_toast("Return to Local first");
-    else if(ui_cast_session_active()) ui_toast("Stop beaming to change this");
+    if(ui_receiver_active()) ui_toast(tr("Return to Local first"));
+    else if(ui_cast_session_active()) ui_toast(tr("Stop beaming to change this"));
     else bt_route_select(g_sel_mac);
 }
 static void info_rename_cb(lv_event_t *e){
@@ -1480,7 +1480,7 @@ void bt_create(lv_obj_t *root){
     /* Honesty: audio routing to a BT speaker works now (auto-routes on connect), but SBC
      * sw-encode on this MIPS CPU can be rough (occasional artifacts) - label it beta. */
     lv_obj_t *note = lv_label_create(root);
-    lv_label_set_text(note, "Connect a speaker to play audio (beta)");
+    lv_label_set_text(note, tr("Connect a speaker to play audio (beta)"));
     lv_obj_set_pos(note, 30, 120); lv_obj_set_width(note, 300);   /* clear of the card (and a theme's edge under it) */
     lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(note, TF(UI_12), 0);
