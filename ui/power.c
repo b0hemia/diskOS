@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 diskOS contributors */
 /* Power settings and the SD-safe shutdown (see power.h for the stock facts this is built on). */
 #include "power.h"
+#include "i18n.h"
 #include <stdio.h>
 #include <string.h>
 #include "sqlite3.h"
@@ -287,7 +288,6 @@ pw_phase_t power_shutdown_tick(void){
 #include "system.h"
 #include "ui_dialog.h"
 #include "theme_kit.h"
-#include "i18n.h"
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>
