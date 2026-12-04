@@ -3441,20 +3441,20 @@ void ui_create(lv_obj_t *root)
     artist = indic_label_create(scr);
     lv_obj_set_width(artist, 238);
     style_text(artist, TF(USER_16), TC(TEXT_SECONDARY));
-    lv_label_set_long_mode(artist, LV_LABEL_LONG_DOT);
+    theme_label_one_line(artist);
     lv_label_set_text(artist, "");
     lv_obj_align(artist, LV_ALIGN_TOP_MID, 0, 226);
 
     album = indic_label_create(scr);
     lv_obj_set_width(album, 218);
     style_text(album, TF(USER_14), TC(TEXT_MUTED));
-    lv_label_set_long_mode(album, LV_LABEL_LONG_DOT);
+    theme_label_one_line(album);
     lv_label_set_text(album, "");
     lv_obj_align(album, LV_ALIGN_TOP_MID, 0, 246);
 
     album_pos = lv_label_create(scr);
     style_text(album_pos, TF(USER_14), TC(TEXT_MUTED));
-    lv_label_set_long_mode(album_pos, LV_LABEL_LONG_DOT);
+    theme_label_one_line(album_pos);
     lv_label_set_text(album_pos, "");
     lv_obj_add_flag(album_pos, LV_OBJ_FLAG_HIDDEN);
 
@@ -3571,7 +3571,7 @@ void ui_create(lv_obj_t *root)
     lv_obj_set_width(fsart_title, 240);   /* round-screen chord at y~310 is ~249px wide; 300 overran the bezel */
     style_text(fsart_title, TF(USER_20), TC(TEXT_PRIMARY));
     lv_obj_set_style_text_align(fsart_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(fsart_title, LV_LABEL_LONG_DOT);
+    theme_label_one_line(fsart_title);
     lv_obj_align(fsart_title, LV_ALIGN_BOTTOM_MID, 0, -50);
     lv_obj_clear_flag(fsart_title, LV_OBJ_FLAG_CLICKABLE);
 
@@ -3579,7 +3579,7 @@ void ui_create(lv_obj_t *root)
     lv_obj_set_width(fsart_artist, 176);   /* chord at y~334 is only ~186px wide; 280 was clipped by the bezel */
     style_text(fsart_artist, TF(USER_16), TC(TEXT_SECONDARY));
     lv_obj_set_style_text_align(fsart_artist, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(fsart_artist, LV_LABEL_LONG_DOT);
+    theme_label_one_line(fsart_artist);
     lv_obj_align(fsart_artist, LV_ALIGN_BOTTOM_MID, 0, -26);
     lv_obj_clear_flag(fsart_artist, LV_OBJ_FLAG_CLICKABLE);
 

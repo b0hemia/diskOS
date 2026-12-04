@@ -337,8 +337,8 @@ static void fb_bind(row_slot_t *s, int fresh){
     lv_label_set_text(ic,en->is_dir?LV_SYMBOL_DIRECTORY:LV_SYMBOL_AUDIO);
     lv_obj_set_pos(ic,10,14); lv_obj_set_style_text_font(ic,TF(UI_16),0);
     lv_obj_set_style_text_color(ic,en->is_dir?TC(FOLDER_ICON):TC(TEXT_MUTED),0);
-    lv_label_set_text(nm,en->name); lv_label_set_long_mode(nm,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(nm,40,14); lv_obj_set_size(nm,en->is_dir?194:216,20);
+    lv_label_set_text(nm,en->name);
+    lv_obj_set_pos(nm,40,14); lv_obj_set_width(nm, en->is_dir?194:216); theme_label_one_line(nm);
     lv_obj_set_style_text_font(nm,TF(USER_16),0); lv_obj_set_style_text_color(nm,TC(TEXT_PRIMARY),0);
     lv_label_set_text(ch,en->is_dir?LV_SYMBOL_RIGHT:"");
     lv_obj_set_pos(ch,244,15); lv_obj_set_style_text_font(ch,TF(UI_16),0);

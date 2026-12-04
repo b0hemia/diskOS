@@ -72,11 +72,13 @@ static void rebuild(const char *q){
         if(q && q[0]) theme_kit()->empty_state(KIT_EMPTY_SEARCH, l);
         return;
     }
+    int ink_t, ink_b; theme_font_ink(TF(USER_14), &ink_t, &ink_b);
+    const int sub_y = theme_stack_y(TF(USER_16), 4, TF(USER_14), 26);   /* artist clear of the title's descenders */
     for(int i=0;i<shown;i++){
         const mdb_song_t *s = buf[i];
         lv_obj_t *row = lv_obj_create(g_results);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, 268, 46);
+        lv_obj_set_size(row, 268, LV_MAX(46, sub_y + ink_b + 1));
         lv_obj_set_style_radius(row, 8, 0);
         lv_obj_set_style_bg_color(row, TC(LIST_PRESSED), LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_70, LV_STATE_PRESSED);
@@ -85,14 +87,12 @@ static void rebuild(const char *q){
         ui_on(row, result_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)s->id, "search.result", UI_CORE);
         lv_obj_t *t = indic_label_create(row);
         lv_label_set_text(t, s->title[0]?s->title:"Untitled");
-        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(t, 12, 5); lv_obj_set_size(t, 244, 19);
+        lv_obj_set_pos(t, 12, 4); lv_obj_set_width(t, 244); theme_label_one_line(t);
         lv_obj_set_style_text_font(t, TF(USER_16), 0);   /* CJK titles via Source Han Sans fallback */
         lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
         lv_obj_t *a = indic_label_create(row);
         lv_label_set_text(a, s->artist);
-        lv_label_set_long_mode(a, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(a, 12, 25); lv_obj_set_size(a, 244, 16);
+        lv_obj_set_pos(a, 12, sub_y);   /* title descenders (no longer cut) stay clear */ lv_obj_set_width(a, 244); theme_label_one_line(a);
         lv_obj_set_style_text_font(a, TF(USER_14), 0);
         lv_obj_set_style_text_color(a, TC(TEXT_SECONDARY), 0);
         indic_row_fit(row, t, a);
@@ -152,8 +152,7 @@ void search_create(lv_obj_t *root){
     ui_on(g_bar, bar_cb, LV_EVENT_CLICKED, NULL, "search.bar", UI_CORE);
     g_bar_lbl = indic_label_create(g_bar);
     lv_label_set_text(g_bar_lbl, "Search library");
-    lv_label_set_long_mode(g_bar_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_size(g_bar_lbl, 100, 18);   /* fixed height = ONE line: LONG_DOT truncates instead of wrapping */
+    lv_obj_set_width(g_bar_lbl, 100); theme_label_one_line(g_bar_lbl);   /* ONE line, its font's height: dots, never wraps */
     lv_obj_set_style_text_font(g_bar_lbl, TF(USER_14), 0);   /* CJK/Cyrillic queries don't tofu in the pill */
     lv_obj_set_style_text_color(g_bar_lbl, TC(TEXT_MUTED), 0);
     lv_obj_align(g_bar_lbl, LV_ALIGN_LEFT_MID, 14, 0);

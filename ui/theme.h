@@ -86,6 +86,21 @@ void        theme_list_row(lv_obj_t *row);         /* call after a list row is f
 char       *theme_lower(char *dst, int cap, const char *src);   /* as theme_upper, lower-cased */
 void        theme_case_text(lv_obj_t *label, const char *text);   /* text in the theme's case (not a title form) */
 const lv_font_t *theme_font_smaller(const lv_font_t *f);   /* the theme's next smaller text face, NULL = none */
+/* Show text on one line in at most maxw px: in font if it fits, else the largest smaller UI face that fits (UI_12 last),
+ * else UI_12 cut with "...". Always starts again from text and font (never from what the label holds), so a theme can refit a label it resized. */
+void        theme_label_fit(lv_obj_t *label, const char *text, const lv_font_t *font, int maxw);
+/* One line, "..." when too long, its box exactly the line height of whatever font the label has now or is given later
+ * (a theme restyle included): a fixed box shorter than the line cut descenders off, no fixed height wrapped the text
+ * onto the line below. Safe to call again on a reused row label. */
+void        theme_label_one_line(lv_obj_t *label);
+/* Set text, cut with "..." (whole UTF-8 characters) to maxw px in the label's own font and letter spacing. For text a theme
+ * has already cased: LV_LABEL_LONG_DOT would rewrite what the label holds. */
+void        theme_label_cut(lv_obj_t *label, const char *text, int maxw);
+/* Where text really reaches inside a line box of font (fallback glyphs included, drawn on font's baseline as LVGL does):
+ * top = the tallest accented capital, bottom = one past the deepest descender (Latin and Cyrillic). */
+void        theme_font_ink(const lv_font_t *font, int *top, int *bottom);
+/* The y for a second line under a first one at top_y so their letters never touch, at least min_y. */
+int         theme_stack_y(const lv_font_t *top_font, int top_y, const lv_font_t *sub_font, int min_y);
 const lv_font_t *theme_title_smaller(const lv_font_t *f);   /* a title's next smaller face (HEADER_SM first), NULL = none */
 extern const char theme_title_tag;   /* user_data of a header title sized by title_fit (ui.c): a title to the kit */
 /* set on a screen title that stepped down from the header face to fit: still a title to the theme kit */

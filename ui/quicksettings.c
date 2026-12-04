@@ -85,6 +85,13 @@ static lv_obj_t *g_prev_glyph, *g_next_glyph;
 static lv_obj_t *g_pp_glyph;                 /* transport play/pause glyph (NULL when transport is off) */
 static lv_obj_t *g_tile_dot[QT_COUNT];       /* the circle per shown tile, recoloured on refresh */
 static lv_obj_t *g_tile_lbl[QT_COUNT];       /* its caption (the ring style colours it too) */
+/* A caption gets its 84 px column, less a 4 px gap, so neighbours never touch (translations run to 120 px). The fit is
+ * remembered so a repaint (every refresh) only redoes it when the theme pass changed the caption's font or text; the
+ * room is measured once per build (0 = not yet). */
+#define QS_CAP_W 80
+static char g_cap_out[QT_COUNT][48];
+static const lv_font_t *g_cap_font[QT_COUNT];
+static int g_cap_room[QT_COUNT];
 static lv_obj_t *dim_tile, *dim_cap;         /* the Favourite tile (circle, caption) currently dimmed while casting (cleared when the tiles are rebuilt) */
 
 /* the drawer shows at most this many tiles - one fewer with the transport row, so the second row never
@@ -119,10 +126,12 @@ static int qtile_is_on(int id){
 }
 
 static void tile_paint(int id, int on);
+static void caption_fit(int id, int on);
 /* paint a tile, then centre its icon by INK (after the theme's final font: icon glyphs sit high or low in their line, so
  * centring the line box left them 2 px low in some themes); word tiles (terminal) keep their baseline */
 static void tile_recolor(int id, int on){
     tile_paint(id, on);
+    caption_fit(id, on);
     if(g_tile_dot[id]) ui_glyph_center_ink(lv_obj_get_child(g_tile_dot[id], 0));
 }
 static void tile_paint(int id, int on){
@@ -275,6 +284,7 @@ static void build_tile(lv_obj_t *root, int id, int x, int y){
 
     g_tile_dot[id] = c;
     g_tile_lbl[id] = lb;
+    g_cap_out[id][0] = 0; g_cap_room[id] = 0;
     if(theme_trait(THEME_TRAIT_QS_RING)){               /* upper-case bold captions, ring styling */
         char up[24];
         lv_label_set_text(lb, theme_upper(up, sizeof up, tr(t->cap)));
@@ -292,33 +302,52 @@ static void build_tile(lv_obj_t *root, int id, int x, int y){
 int ui_screen_backlight_on(void);
 static lv_timer_t *g_beam_tm;
 static char g_beam_raw[100];   /* the caption text last set, before any theme case change or shortening */
-static int  g_beam_on = -1, g_beam_maxw;
+static int  g_beam_on = -1;
 static const lv_font_t *g_beam_font;
-/* Repaints the tile when the session, the caption font or the room for the caption changed. A long name is shortened here with "..." to fit its
- * column (not by the label's own dot mode: that rewrites the label text, and the theme tile styles lower- or upper-case what the label holds). */
+/* the room a caption has: its grid column, or a theme's checklist row (Terminal) less the box that leads it; measured
+ * once per build, since laying out the screen on every refresh is a full pass per tile */
+static int caption_room(int id){
+    if(!g_cap_room[id]){
+        lv_obj_t *par = lv_obj_get_parent(g_tile_lbl[id]);
+        if(par == g_qs_root) g_cap_room[id] = QS_CAP_W;
+        else { lv_obj_update_layout(par); g_cap_room[id] = lv_obj_get_width(par) - 64; }
+    }
+    return g_cap_room[id];
+}
+/* Fit a caption after its theme pass: the cased text as the theme left it, a grid caption one face smaller before "...".
+ * To refit, the full caption goes back (in build_tile's face) and the theme pass runs again, so the cut starts from the
+ * whole cased text. Beam fits its own name: beam_sync. */
+static void caption_set(int id, int on, const char *raw){
+    lv_obj_t *lb = g_tile_lbl[id];
+    char up[100], cased[100];
+    int ring = theme_trait(THEME_TRAIT_QS_RING), grid = lv_obj_get_parent(lb) == g_qs_root;
+    lv_label_set_text(lb, ring ? theme_upper(up, sizeof up, raw) : raw);
+    if(grid) lv_obj_set_style_text_font(lb, ring ? TF(UI_12) : TF(UI_14), 0);
+    tile_paint(id, on);                                   /* the theme's pass may case the text and set its own face */
+    snprintf(cased, sizeof cased, "%s", lv_label_get_text(lb));
+    if(grid) theme_label_fit(lb, cased, lv_obj_get_style_text_font(lb, 0), caption_room(id));
+    else theme_label_cut(lb, cased, caption_room(id));
+    g_cap_font[id] = lv_obj_get_style_text_font(lb, 0);
+    snprintf(g_cap_out[id], sizeof g_cap_out[id], "%s", lv_label_get_text(lb));
+}
+static void caption_fit(int id, int on){
+    lv_obj_t *lb = g_tile_lbl[id];
+    if(id == QT_BEAM || !lb) return;
+    if(g_cap_out[id][0] && lv_obj_get_style_text_font(lb, 0) == g_cap_font[id] && !strcmp(lv_label_get_text(lb), g_cap_out[id])) return;
+    caption_set(id, on, tr(QTILES[id].cap));
+}
+
+/* Repaints the tile when the session or the caption font changed; the name is fitted like any caption. */
 static int beam_sync(void){
     lv_obj_t *lb = g_tile_lbl[QT_BEAM];
     if(!lb) return 0;
     int on = beam_active() ? 1 : 0;
     const char *want = on ? ui_cast_device() : tr("Beam");
-    lv_obj_t *par = lv_obj_get_parent(lb);
-    if(par != g_qs_root) lv_obj_update_layout(par);   /* a checklist row (Terminal) is sized by its theme: its own width, less the box that leads it */
-    int maxw = par == g_qs_root ? 96 : lv_obj_get_width(par) - 64;   /* 84 px column pitch, a name gets 96 */
-    if(on == g_beam_on && maxw == g_beam_maxw && lv_obj_get_style_text_font(lb, 0) == g_beam_font && !strcmp(want, g_beam_raw)) return 0;
-    g_beam_on = on; g_beam_maxw = maxw; snprintf(g_beam_raw, sizeof g_beam_raw, "%s", want);
-    char up[100];
-    lv_label_set_text(lb, theme_trait(THEME_TRAIT_QS_RING) ? theme_upper(up, sizeof up, g_beam_raw) : g_beam_raw);
-    tile_recolor(QT_BEAM, on);                            /* the theme's own caption pass first (case, font) ... */
-    const lv_font_t *fn = lv_obj_get_style_text_font(lb, 0); g_beam_font = fn;
-    char buf[100]; snprintf(buf, sizeof buf, "%s", lv_label_get_text(lb));
-    int ls = lv_obj_get_style_text_letter_space(lb, 0); lv_point_t sz;
-    lv_text_get_size(&sz, buf, fn, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    for(int n = (int)strlen(buf); sz.x > maxw && n > 0;){   /* ... then the name is cut to what the final font fits */
-        do n--; while(n > 0 && ((unsigned char)buf[n] & 0xC0) == 0x80);
-        char t[104]; snprintf(t, sizeof t, "%.*s...", n, buf);
-        lv_text_get_size(&sz, t, fn, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        if(sz.x <= maxw) lv_label_set_text(lb, t);
-    }
+    if(on == g_beam_on && lv_obj_get_style_text_font(lb, 0) == g_beam_font && !strcmp(want, g_beam_raw)) return 0;
+    g_beam_on = on; snprintf(g_beam_raw, sizeof g_beam_raw, "%s", want);
+    caption_set(QT_BEAM, on, g_beam_raw);
+    if(g_tile_dot[QT_BEAM]) ui_glyph_center_ink(lv_obj_get_child(g_tile_dot[QT_BEAM], 0));   /* as tile_recolor does */
+    g_beam_font = lv_obj_get_style_text_font(lb, 0);
     return 1;
 }
 static void beam_tm_cb(lv_timer_t *t){

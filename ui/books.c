@@ -157,8 +157,7 @@ static void books_rebuild_read(void){
 
         lv_obj_t *t = indic_label_create(r);                       /* title (book names may be non-Latin) */
         lv_label_set_text(t, b->title[0] ? b->title : "Untitled");
-        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(t, 64, 8); lv_obj_set_size(t, 190, 20);
+        lv_obj_set_pos(t, 64, 8); lv_obj_set_width(t, 190); theme_label_one_line(t);
         lv_obj_set_style_text_font(t, TF(USER_16), 0);
         lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
 
@@ -168,8 +167,7 @@ static void books_rebuild_read(void){
         else             snprintf(sub, sizeof sub, "%s", prog);
         lv_obj_t *s = indic_label_create(r);                       /* author - progress */
         lv_label_set_text(s, sub);
-        lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(s, 64, 32); lv_obj_set_size(s, 190, 18);
+        lv_obj_set_pos(s, 64, 32); lv_obj_set_width(s, 190); theme_label_one_line(s);
         lv_obj_set_style_text_font(s, TF(USER_14), 0);
         lv_obj_set_style_text_color(s, TC(TEXT_MUTED), 0);
         indic_row_fit(r,t,s);
@@ -317,8 +315,7 @@ void chapters_update(const track_state_t *current){
 
         lv_obj_t *t = indic_label_create(r);                       /* chapter title (may be non-Latin) */
         lv_label_set_text(t, g_chlist[i].title);
-        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(t, 50, 16); lv_obj_set_size(t, 148, 20);
+        lv_obj_set_pos(t, 50, 16); lv_obj_set_width(t, 148); theme_label_one_line(t);
         lv_obj_set_style_text_font(t, TF(USER_16), 0);
         lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
 

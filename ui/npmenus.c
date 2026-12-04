@@ -268,7 +268,14 @@ static void show_dup(long pid){
     lv_label_set_text(t, tr("Already in this playlist"));
     lv_obj_set_style_text_font(t, TF(UI_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
+    /* wraps inside the dialog (one line did not fit in the monospace themes, nor in Japanese), centred in the room
+     * above the first button at y 70 */
+    lv_obj_set_width(t, 220);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_update_layout(t);
+    int th = lv_obj_get_height(t), ty = (70 - th) / 2;
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, ty < 6 ? 6 : ty);
     dlg_btn(g_dup_dlg, 70,  "Add anyway", TC(SURFACE_RAISED), TC(TEXT_PRIMARY), dup_add_cb);
     dlg_btn(g_dup_dlg, 116, "Cancel",     TC(SURFACE_RAISED), TC(TEXT_MUTED), dup_cancel_cb);
 }
@@ -362,12 +369,12 @@ static void beam_row(lv_obj_t *list){
     lv_obj_set_pos(g, 14, 19);
     lv_obj_move_to_index(g, 0);
     lv_obj_t *w = lv_obj_get_child(r, 1);   /* the word: a fixed box, so a theme that narrows icon rows (Bauhaus) cannot wrap it */
-    lv_obj_set_x(w, 42); lv_obj_set_width(w, 100); lv_label_set_long_mode(w, LV_LABEL_LONG_DOT);
+    lv_obj_set_x(w, 42); lv_obj_set_width(w, 100); theme_label_one_line(w);
     kit_row_layout(r, KIT_ROW_ICON);
     lv_obj_t *v = lv_label_create(r);
     snprintf(g_beam_shown, sizeof g_beam_shown, "%s", beam_value());
     lv_label_set_text(v, beam_value());
-    lv_label_set_long_mode(v, LV_LABEL_LONG_DOT); lv_obj_set_width(v, 130); lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_width(v, 130); theme_label_one_line(v); lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);   /* a long receiver name wrapped */
     static lv_font_t value_font;
     value_font = *TF(UI_12);
     value_font.fallback = ui_font_cjk(12);

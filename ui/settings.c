@@ -1136,12 +1136,17 @@ void setting_detail_refresh(void){
                 }
                 x += 3 * 12 + 14;
             }
+            int custom = is_saver && i == SS_CUSTOM;   /* Custom: check + chevron (it opens the Custom page) */
             lv_obj_t *lbl = lv_label_create(row);
             lv_label_set_text(lbl, tr(s->opts[i]));
+            const lv_font_t *of = s->opts == i18n_lang_names ? TF(USER_16) : TF(UI_16);   /* native names: any script */
+            lv_obj_set_style_text_font(lbl, of, 0);
+            /* one line that ends clear of the tick (and the Custom chevron): a long translation ("Par artiste de
+             * l'album") ran under the tick in the wider monospace themes */
+            lv_obj_set_width(lbl, 268 - x - (custom ? 68 : 44));
+            theme_label_one_line(lbl);
             lv_obj_align(lbl, LV_ALIGN_LEFT_MID, x, 0);
-            lv_obj_set_style_text_font(lbl, s->opts == i18n_lang_names ? TF(USER_16) : TF(UI_16), 0);   /* native names: any script */
             lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
-            int custom = is_saver && i == SS_CUSTOM;   /* Custom: check + chevron (it opens the Custom page) */
             if(cur){
                 lv_obj_t *ck = lv_label_create(row);
                 lv_label_set_text(ck, LV_SYMBOL_OK);
@@ -1374,12 +1379,21 @@ static void cp_seg_paint(void){   /* in place: a rebuild would reset the scroll 
     }
 }
 static void cp_pos_cb(lv_event_t *e){ custom_ov_draft_set_pos((int)(intptr_t)lv_event_get_user_data(e)); cp_seg_paint(); }
+/* A 50 px card's name over its value, each box one line of its own font: fixed 20/18 px boxes cut descenders off in faces
+ * with taller lines (blueprint, the CJK/Cyrillic chain, Large text). The pair is centred, so Default keeps its 6/27 px. */
+static void row_two_lines(lv_obj_t *top, lv_obj_t *sub, int w){
+    int h1 = lv_font_get_line_height(lv_obj_get_style_text_font(top, 0));
+    int h2 = lv_font_get_line_height(lv_obj_get_style_text_font(sub, 0));
+    int y = (50 - h1 - h2) / 2; if(y < 2) y = 2;
+    lv_obj_set_pos(top, 18, y);      lv_obj_set_width(top, w); theme_label_one_line(top);
+    lv_obj_set_pos(sub, 18, y + h1); lv_obj_set_width(sub, w); theme_label_one_line(sub);
+}
 static lv_obj_t *cp_label(lv_obj_t *row, const char *text, int y, int w, const lv_font_t *f, lv_color_t c){
     lv_obj_t *l = lv_label_create(row);
     lv_label_set_text(l, text);
-    lv_obj_set_pos(l, 18, y); lv_obj_set_size(l, w, y == 6 ? 20 : 18);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(l, 18, y); lv_obj_set_width(l, w);
     lv_obj_set_style_text_font(l, f, 0);
+    theme_label_one_line(l);
     lv_obj_set_style_text_color(l, c, 0);
     return l;
 }
@@ -1388,8 +1402,8 @@ static lv_obj_t *cp_row(lv_obj_t *list, const char *title, const char *sub, lv_e
     lv_obj_t *row = setting_card(list);
     if(cb) ui_on(row, cb, LV_EVENT_CLICKED, NULL, id, UI_CORE); else lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
     int w = chevron ? 214 : 190;   /* clear of the chevron, or of the format chip */
-    cp_label(row, tr(title), 6, w, TF(UI_16), cb ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED));
-    cp_label(row, tr(sub), 27, w, TF(UI_14), cb ? TC(TEXT_SECONDARY) : TC(TEXT_MUTED));
+    lv_obj_t *t = cp_label(row, tr(title), 6, w, TF(UI_16), cb ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED));
+    row_two_lines(t, cp_label(row, tr(sub), 27, w, TF(UI_14), cb ? TC(TEXT_SECONDARY) : TC(TEXT_MUTED)), w);
     if(chevron){
         lv_obj_t *ch = lv_label_create(row);
         lv_label_set_text(ch, LV_SYMBOL_RIGHT);
@@ -1739,21 +1753,16 @@ void setlist_refresh(void){
 
         lv_obj_t *lbl = lv_label_create(row);
         lv_label_set_text(lbl, tr(s->label));
-        lv_obj_set_pos(lbl, 18, 6);
-        lv_obj_set_size(lbl, 232, 20);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_font(lbl, TF(UI_16), 0);
         lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
 
         char b[24]; const char *value = val_text(s, b, sizeof b);
         lv_obj_t *vl = lv_label_create(row);
         lv_label_set_text(vl, value);
-        lv_obj_set_pos(vl, 18, 27);
-        lv_obj_set_size(vl, 232, 18);
-        lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_set_style_text_font(vl, s->opts == i18n_lang_names ? TF(USER_14) : TF(UI_14), 0);
         lv_obj_set_style_text_color(vl, (s->type==ST_READONLY || setting_unavailable(s)) ? TC(TEXT_MUTED) : TC(TEXT_SECONDARY), 0);
+        row_two_lines(lbl, vl, 232);
         if(s->type == ST_ACTION && !rr){
             /* Measure both captions with their final theme faces; a long name wraps beside the action. */
             lv_point_t sz;

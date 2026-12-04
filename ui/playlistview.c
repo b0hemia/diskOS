@@ -47,7 +47,7 @@ static void pl_set_transport_enabled(int on){
 static void plv_reload(void);
 static row_pool_t g_rows;
 static mdb_playlist_display_t *g_songs;
-static int g_fill_n, g_two_line, g_row_height=46;
+static int g_fill_n, g_two_line, g_row_height=46, g_sub_y=26;   /* g_sub_y: the artist line, clear of title descenders */
 int playlistview_row_pos(lv_obj_t *row, int *rows, int *two_line){
     if(rows) *rows=g_fill_n;
     if(two_line) *two_line=g_two_line;
@@ -84,17 +84,17 @@ static void plv_bind(row_slot_t *s, int fresh){
     lv_obj_set_size(r,268,g_row_height); lv_obj_set_style_radius(r,8,0);
     lv_obj_set_style_bg_color(r,TC(LIST_PRESSED),LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(r,LV_OPA_70,LV_STATE_PRESSED);
-    lv_label_set_text(t,song->title); lv_label_set_long_mode(t,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(t,12,5); lv_obj_set_size(t,244,19);
+    lv_label_set_text(t,song->title);
+    lv_obj_set_pos(t,12,4); lv_obj_set_width(t, 244); theme_label_one_line(t);
     lv_obj_set_style_text_font(t,TF(USER_16),0); lv_obj_set_style_text_color(t,TC(TEXT_PRIMARY),0);
-    lv_label_set_text(a,song->artist); lv_label_set_long_mode(a,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(a,12,25); lv_obj_set_size(a,244,16);
+    lv_label_set_text(a,song->artist);
+    lv_obj_set_pos(a,12,g_sub_y); lv_obj_set_width(a, 244); theme_label_one_line(a);
     lv_obj_set_style_text_font(a,TF(USER_14),0); lv_obj_set_style_text_color(a,TC(TEXT_SECONDARY),0);
     lv_label_set_text(d,"");
     if(!strcmp(theme_kit()->id,"terminal") && song->dur_ms>0){
         long long sec=((long long)song->dur_ms+500)/1000;
         char dur[16]; snprintf(dur,sizeof dur,"%lld:%02lld",sec/60,sec%60);
-        lv_label_set_text(d,dur); lv_obj_set_pos(d,198,17); lv_obj_set_size(d,58,18);
+        lv_label_set_text(d,dur); lv_obj_set_pos(d,198,17); lv_obj_set_width(d, 58); theme_label_one_line(d);
         lv_obj_set_style_text_font(d,TF(UI_14),0); lv_obj_set_style_text_color(d,TC(TEXT_SECONDARY),0);
         kit_row_value(r,t,a,d,KIT_VALUE_DURATION);
     } else lv_obj_add_flag(d,LV_OBJ_FLAG_HIDDEN);
@@ -122,6 +122,11 @@ static int plv_reload_read(void){
     for(int i=0;i<n;i++){
         if(songs[i].title[0] && songs[i].artist[0]) g_two_line=1;
         scripts |= indic_scripts(songs[i].title) | indic_scripts(songs[i].artist);
+    }
+    {   /* the artist under the title's real descenders, the row tall enough for the artist's own (theme, text size) */
+        int t2, b2; theme_font_ink(TF(USER_14), &t2, &b2);
+        g_sub_y = theme_stack_y(TF(USER_16), 4, TF(USER_14), 26);
+        if(g_two_line) g_row_height = LV_MAX(g_row_height, g_sub_y + b2 + 1);
     }
     if(scripts) g_row_height=LV_MAX(g_row_height,5+indic_font_height_scripts(TF(USER_16),scripts)+
         1+indic_font_height_scripts(TF(USER_14),scripts)+5);
@@ -319,7 +324,7 @@ static lv_obj_t *icon_btn(lv_obj_t *root, int x, int y, int w, const char *sym,
     lv_obj_t *l = indic_label_create(b);
     lv_label_set_text(l, sym);
     lv_obj_set_width(l, w - 8);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    theme_label_one_line(l);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(l, fg, 0);
     lv_obj_center(l);
