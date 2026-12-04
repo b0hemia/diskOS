@@ -4,6 +4,26 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
+## [Unreleased]
+
+### Fixed
+
+- Wi-Fi: networks found late in a scan now appear. The list shows what the Disc has found after
+  2.5 seconds, then updates when the scan finishes (at most 8 seconds), instead of stopping at the
+  first read.
+- Bluetooth: after Disconnect, the device list updates when the disconnect has really finished,
+  so a disconnected device no longer keeps its checkmark.
+- Long text no longer runs onto the line below: Source names and descriptions, the screensaver
+  title, the Now Playing artist and album, the full-screen art caption and Beam receiver names
+  stay on one line and end with "...". Long translations of the Library button and Source names
+  first try a smaller size.
+- Letters are no longer cut off at the bottom or top in library, playlist, search, Up Next, book
+  and folder rows, the home screen, Album Wall, the search bar, settings cards and the Wi-Fi and
+  Bluetooth details, in every theme and text size. Second lines sit clear of the first line's
+  descenders.
+- Quick Settings captions too long for their column use a smaller size before they are shortened
+  with "...", and the duplicate-song dialog keeps its message above its buttons.
+
 ## [1.2.3] - 2026-11-19
 
 Adds low-battery notices with a safe turn-off at empty, sort tags, featured artists as their own
