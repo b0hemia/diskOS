@@ -1040,8 +1040,7 @@ static void info_row(const char *key, const char *val){
     lv_obj_t *v = lv_label_create(r);
     g_info_values[g_info_count++] = v;
     lv_label_set_text(v, val && val[0] ? val : "-");
-    lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(v, 110, 11); lv_obj_set_size(v, 128, 18);
+    lv_obj_set_pos(v, 110, 11); lv_obj_set_width(v, 128); theme_label_one_line(v);
     lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_font(v, TF(USER_14), 0);   /* "Network" value = SSID: Cyrillic/CJK-capable (issue #3) */
     lv_obj_set_style_text_color(v, TC(TEXT_PRIMARY), 0);

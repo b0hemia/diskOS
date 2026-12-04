@@ -79,7 +79,7 @@ static int s_return_choice, s_keys_ok, s_dark; static unsigned s_return_attempt;
 static void tick_cb(lv_timer_t *t);
 static lv_obj_t *lbl(const char *t, int big, int muted){
     lv_obj_t *l = lv_label_create(s_body);
-    lv_label_set_text(l, t); lv_label_set_long_mode(l, LV_LABEL_LONG_DOT); lv_obj_set_width(l, 230);
+    lv_label_set_text(l, t); lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP); lv_obj_set_width(l, 230);   /* wraps: the column grows with it */
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(l, big ? TF(UI_18) : TF(UI_12), 0);
     lv_obj_set_style_text_color(l, muted ? TC(TEXT_MUTED) : TC(TEXT_PRIMARY), 0);

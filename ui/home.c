@@ -251,8 +251,7 @@ static lv_obj_t *make_pill(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_align(ic, LV_ALIGN_LEFT_MID, 30, 0);
 
     lv_obj_t *title = lv_label_create(btn);
-    lv_label_set_text(title, text);
-    lv_obj_set_style_text_font(title, TF(UI_18), 0);
+    theme_label_fit(title, text, TF(UI_18), w - 76 - 14);   /* "Biblioteca" ran past the pill's end in monospace */
     lv_obj_set_style_text_color(title, TC(TEXT_PRIMARY), 0);
     lv_obj_align(title, LV_ALIGN_LEFT_MID, 76, 0);
     return btn;
@@ -504,7 +503,7 @@ void home_create(lv_obj_t *root)
     g_weather = make_label(root, "", &s_wfont, TC(TEXT_SECONDARY));
     lv_obj_set_pos(g_weather, 0, 120);
     lv_obj_set_width(g_weather, 360);
-    lv_label_set_long_mode(g_weather, LV_LABEL_LONG_DOT);
+    theme_label_one_line(g_weather);
     lv_obj_add_flag(g_weather, LV_OBJ_FLAG_CLICKABLE);       /* glance -> tap opens the weather app */
     lv_obj_set_ext_click_area(g_weather, 12);                /* thin line: enlarge the touch target */
     ui_on(g_weather, weather_event_cb, LV_EVENT_CLICKED, NULL, "home.weather", UI_CORE);
@@ -585,17 +584,15 @@ void home_create(lv_obj_t *root)
 
     g_np_title = indic_label_create(g_np_capsule);
     lv_label_set_text(g_np_title, tr("Not Playing"));
-    lv_label_set_long_mode(g_np_title, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(g_np_title, 62, 10);
-    lv_obj_set_size(g_np_title, 148, 20);
+    lv_obj_set_width(g_np_title, 148); theme_label_one_line(g_np_title);
     lv_obj_set_style_text_font(g_np_title, TF(USER_16), 0);   /* CJK/long titles render (was tofu) */
     lv_obj_set_style_text_color(g_np_title, TC(TEXT_PRIMARY), 0);
 
     g_np_artist = indic_label_create(g_np_capsule);
     lv_label_set_text(g_np_artist, tr("Library"));
-    lv_label_set_long_mode(g_np_artist, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(g_np_artist, 62, 31);
-    lv_obj_set_size(g_np_artist, 148, 18);
+    lv_obj_set_pos(g_np_artist, 62, theme_stack_y(TF(USER_16), 10, TF(USER_14), 33));   /* clear of the title's descenders */
+    lv_obj_set_width(g_np_artist, 148); theme_label_one_line(g_np_artist);
     lv_obj_set_style_text_font(g_np_artist, TF(USER_14), 0);   /* CJK artist names render */
     lv_obj_set_style_text_color(g_np_artist, TC(TEXT_SECONDARY), 0);
 
@@ -656,8 +653,8 @@ static void something_home(lv_obj_t *root, lv_obj_t *lib_pill, lv_obj_t *search_
         lv_obj_set_style_bg_color(b, TC(TEXT_PRIMARY), 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     }
-    lv_obj_set_pos(g_np_title, 70, 12); lv_obj_set_size(g_np_title, 142, 22);
-    lv_obj_set_pos(g_np_artist, 70, 35); lv_obj_set_size(g_np_artist, 142, 18);
+    lv_obj_set_pos(g_np_title, 70, 12); lv_obj_set_width(g_np_title, 142); theme_label_one_line(g_np_title);
+    lv_obj_set_pos(g_np_artist, 70, theme_stack_y(lv_obj_get_style_text_font(g_np_title, 0), 12, lv_obj_get_style_text_font(g_np_artist, 0), 37)); lv_obj_set_width(g_np_artist, 142); theme_label_one_line(g_np_artist);
     lv_obj_t *pp = lv_obj_get_parent(g_np_state);          /* play / pause stays on the pill (rule 1: CORE) */
     lv_obj_set_pos(pp, 216, 10); lv_obj_set_size(pp, 44, 44);
     lv_obj_set_style_text_color(g_np_state, TC(ACCENT_PRIMARY), 0);

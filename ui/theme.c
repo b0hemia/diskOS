@@ -255,13 +255,14 @@ static void theme_fonts_install(void){
 }
 const theme_def_t *theme_def(void){ return g_def; }
 int theme_screen_plain(unsigned which){ return g_def && (g_def->plain & which) != 0; }
+static const theme_font_role_t UI_ROLES_DOWN[] = { THEME_FONT_UI_24, THEME_FONT_UI_20, THEME_FONT_UI_18,
+                                                   THEME_FONT_UI_16, THEME_FONT_UI_14, THEME_FONT_UI_12 };
+#define UI_ROLES_N (sizeof UI_ROLES_DOWN / sizeof UI_ROLES_DOWN[0])
 const lv_font_t *theme_font_smaller(const lv_font_t *f){   /* the theme's next smaller text face (NULL = none) */
-    static const theme_font_role_t R[] = { THEME_FONT_UI_24, THEME_FONT_UI_20, THEME_FONT_UI_18, THEME_FONT_UI_16,
-                                           THEME_FONT_UI_14, THEME_FONT_UI_12 };
     if(!g_def || !f) return NULL;
     int h = lv_font_get_line_height(f);
-    for(unsigned i = 0; i < sizeof R / sizeof R[0]; i++)
-        if(g_tfp[R[i]] && lv_font_get_line_height(g_tfp[R[i]]) < h) return g_tfp[R[i]];
+    for(unsigned i = 0; i < UI_ROLES_N; i++)
+        if(g_tfp[UI_ROLES_DOWN[i]] && lv_font_get_line_height(g_tfp[UI_ROLES_DOWN[i]]) < h) return g_tfp[UI_ROLES_DOWN[i]];
     return NULL;
 }
 /* A label still in one of Default's Montserrat text sizes, under a theme with its own faces: the theme's face at the
@@ -618,6 +619,78 @@ static const lv_font_t *font_unsized(theme_font_role_t role){
 }
 
 const lv_font_t *theme_font(theme_font_role_t role){ return font_unsized(sized_role(role)); }
+static int text_w(const char *t, const lv_font_t *f, int ls){
+    lv_point_t sz; lv_text_get_size(&sz, t, f, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE); return sz.x;
+}
+static void one_line_cb(lv_event_t *e){
+    lv_obj_t *l = lv_event_get_target(e);
+    int32_t h = lv_font_get_line_height(lv_obj_get_style_text_font(l, 0));
+    if(lv_obj_get_style_height(l, 0) != h) lv_obj_set_height(l, h);   /* equal: no restyle, so no loop */
+}
+void theme_font_ink(const lv_font_t *f, int *top, int *bottom){
+    static struct { const lv_font_t *f; int top, bottom; } cache[16];
+    static unsigned next;
+    for(unsigned i = 0; i < sizeof cache / sizeof cache[0]; i++)
+        if(cache[i].f == f){ *top = cache[i].top; *bottom = cache[i].bottom; return; }
+    static const uint32_t SAMPLE[] = { 0xC5, 0xC9, 0xD6, 0xC7, 'g', 'j', 'p', 'q', 'y',   /* accented capitals, descenders */
+                                       0x419, 0x414, 0x401, 0x429, 0x443 };            /* Cyrillic Й Д Ё Щ у */
+    int base = lv_font_get_line_height(f) - f->base_line, t = base, b = base;
+    for(unsigned i = 0; i < sizeof SAMPLE / sizeof SAMPLE[0]; i++){
+        lv_font_glyph_dsc_t g;
+        if(!lv_font_get_glyph_dsc(f, &g, SAMPLE[i], 0)) continue;
+        int gt = base - g.ofs_y - g.box_h, gb = base - g.ofs_y;
+        if(gt < t) t = gt;
+        if(gb > b) b = gb;
+    }
+    unsigned k = next++ % (sizeof cache / sizeof cache[0]);
+    cache[k].f = f; cache[k].top = t; cache[k].bottom = b;
+    *top = t; *bottom = b;
+}
+int theme_stack_y(const lv_font_t *top_font, int top_y, const lv_font_t *sub_font, int min_y){
+    int t1, b1, t2, b2;
+    theme_font_ink(top_font, &t1, &b1);
+    theme_font_ink(sub_font, &t2, &b2);
+    int y = top_y + b1 - t2 + 1;          /* one clear pixel between the deepest descender and the tallest accent */
+    return y > min_y ? y : min_y;
+}
+void theme_label_one_line(lv_obj_t *l){       /* cheap to repeat on a rebound row: the mode and the hook are set once */
+    if(lv_label_get_long_mode(l) != LV_LABEL_LONG_DOT) lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    int hooked = 0;
+    for(uint32_t i = 0, n = lv_obj_get_event_count(l); i < n && !hooked; i++)
+        hooked = lv_event_dsc_get_cb(lv_obj_get_event_dsc(l, i)) == one_line_cb;
+    if(!hooked) lv_obj_add_event_cb(l, one_line_cb, LV_EVENT_STYLE_CHANGED, NULL);
+    int32_t h = lv_font_get_line_height(lv_obj_get_style_text_font(l, 0));
+    if(lv_obj_get_style_height(l, 0) != h) lv_obj_set_height(l, h);
+}
+void theme_label_cut(lv_obj_t *l, const char *text, int maxw){
+    const lv_font_t *f = lv_obj_get_style_text_font(l, 0);
+    int ls = lv_obj_get_style_text_letter_space(l, 0);
+    if(text_w(text, f, ls) <= maxw){ lv_label_set_text(l, text); return; }
+    char buf[128]; snprintf(buf, sizeof buf, "%s", text);
+    int ends[128], k = 0;                                  /* each whole-character prefix length, shortest first */
+    for(int n = 1, len = (int)strlen(buf); n <= len; n++)
+        if(n == len || ((unsigned char)buf[n] & 0xC0) != 0x80) ends[k++] = n;
+    char t[132]; int lo = 0, hi = k - 1, best = 0;        /* the longest prefix whose "..." form fits (binary search) */
+    while(lo <= hi){
+        int mid = (lo + hi) / 2, n = ends[mid];
+        while(n > 0 && buf[n-1] == ' ') n--;               /* "Hohe..." not "Hohe ..." */
+        snprintf(t, sizeof t, "%.*s...", n, buf);
+        if(text_w(t, f, ls) <= maxw){ best = n; lo = mid + 1; } else hi = mid - 1;
+    }
+    snprintf(t, sizeof t, "%.*s...", best, buf);
+    lv_label_set_text(l, t);
+}
+void theme_label_fit(lv_obj_t *l, const char *text, const lv_font_t *f, int maxw){
+    int ls = lv_obj_get_style_text_letter_space(l, 0);
+    /* down the active UI faces (theme_font: also right for Default, which has no theme set) until it fits, UI_12 last;
+     * measured first, so the label is restyled once */
+    for(unsigned i = 0; i < UI_ROLES_N && text_w(text, f, ls) > maxw; i++){
+        const lv_font_t *s = theme_font(UI_ROLES_DOWN[i]);
+        if(s && lv_font_get_line_height(s) < lv_font_get_line_height(f)) f = s;
+    }
+    lv_obj_set_style_text_font(l, f, 0);
+    theme_label_cut(l, text, maxw);
+}
 /* The active theme's face for a role at its design size: ignores the Font Size setting (Small/Large), for surfaces
  * that lay out against fixed pixel sizes (the custom saver overlay). */
 const lv_font_t *theme_font_fixed(theme_font_role_t role){ return font_unsized(role); }

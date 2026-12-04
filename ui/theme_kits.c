@@ -13,6 +13,7 @@
 #include "theme_kit.h"
 #include "ui_dialog.h"
 #include "screens.h"
+#include "i18n.h"
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -329,7 +330,11 @@ static void home_library_fit(lv_obj_t *btn){
         if(strlen(lv_label_get_text(c)) == 3) icon = c; else word = c;
     }
     if(icon) lv_obj_align(icon, LV_ALIGN_LEFT_MID, 16, 0);
-    if(word){ lv_obj_align(word, LV_ALIGN_LEFT_MID, 46, 0); }
+    if(word){
+        lv_obj_update_layout(btn);                           /* the theme's new width */
+        theme_label_fit(word, tr("Library"), TF(UI_18), lv_obj_get_width(btn) - 46 - 12);   /* zine's 150 px pill fits less */
+        lv_obj_align(word, LV_ALIGN_LEFT_MID, 46, 0);
+    }
 }
 
 /* ================================================================ hi-fi
@@ -745,7 +750,7 @@ static void term_title_cursor(lv_obj_t *title){
 static void term_row_value(lv_obj_t *row, lv_obj_t *title, lv_obj_t *sub, lv_obj_t *value, kit_value_kind_t kind){
     (void)row;
     if(kind != KIT_VALUE_DURATION) return;
-    lv_obj_set_pos(value, 198, 17); lv_obj_set_size(value, 58, 18);
+    lv_obj_set_pos(value, 198, 17); lv_obj_set_width(value, 58); theme_label_one_line(value);
     lv_obj_set_style_text_font(value, TF(UI_14), 0);
     lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_color(value, TC(TEXT_SECONDARY), 0);
@@ -2234,7 +2239,7 @@ static void bauh_row_decor(lv_obj_t *row, lv_obj_t *title){
             else if(i == 3){
                 lv_obj_set_x(child, x + 6);
                 lv_obj_set_width(child, 148);
-                lv_label_set_long_mode(child, LV_LABEL_LONG_DOT);
+                theme_label_one_line(child);
             }
         } else if(lv_obj_check_type(child, &lv_label_class) && x >= 11 && x <= 24){
             int shift = 24 - x;
@@ -2349,8 +2354,8 @@ static void bauh_home(const home_parts_t *p){
         if(!lv_obj_check_type(c, &lv_label_class)) continue;
         lv_obj_set_style_text_color(c, TC(DOT_GRID), 0);
         if(strlen(lv_label_get_text(c)) == 3) lv_obj_align(c, LV_ALIGN_CENTER, 0, -10);
-        else { char up[24]; lv_label_set_text(c, theme_upper(up, sizeof up, lv_label_get_text(c)));
-               lv_obj_set_style_text_font(c, TF(UI_14), 0); lv_obj_align(c, LV_ALIGN_CENTER, 0, 16); }
+        else { char up[48]; theme_label_fit(c, theme_upper(up, sizeof up, tr("Library")), TF(UI_14), 72);   /* the circle's chord at the caption's foot */
+               lv_obj_align(c, LV_ALIGN_CENTER, 0, 14); }
     }
     lv_obj_set_pos(p->search, 239, 140); lv_obj_set_size(p->search, 58, 58);   /* centred under the Library circle (268) */
     bauh_block(p->search, TC(DECOR_1));

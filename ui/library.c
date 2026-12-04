@@ -106,15 +106,15 @@ static lv_obj_t *base_row(void){
 }
 static void row_two(lv_obj_t *r, const char *top, const char *sub, const char *right, kit_value_kind_t kind){
     lv_obj_t *t = indic_label_create(r);
-    lv_label_set_text(t, top); lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(t, 12, sub&&sub[0]?6:16); lv_obj_set_size(t, right&&right[0]?186:242, 21);
+    lv_label_set_text(t, top);
+    lv_obj_set_pos(t, 12, sub&&sub[0]?6:16); lv_obj_set_width(t, right&&right[0]?186:242); theme_label_one_line(t);
     lv_obj_set_style_text_font(t, TF(USER_16), 0);   /* CJK titles render via Source Han Sans fallback */
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_t *s = NULL;
     if(sub && sub[0]){
         s = indic_label_create(r);
-        lv_label_set_text(s, sub); lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(s, 12, 28); lv_obj_set_size(s, right&&right[0]?186:242, 17);   /* stops before the duration, as the title does */
+        lv_label_set_text(s, sub);
+        lv_obj_set_pos(s, 12, 28); lv_obj_set_width(s, right&&right[0]?186:242); theme_label_one_line(s);   /* stops before the duration, as the title does */
         lv_obj_set_style_text_font(s, TF(USER_14), 0);
         lv_obj_set_style_text_color(s, TC(TEXT_SECONDARY), 0);
     }
@@ -122,7 +122,7 @@ static void row_two(lv_obj_t *r, const char *top, const char *sub, const char *r
     if(right && right[0]){
         lv_obj_t *rl = indic_label_create(r);
         lv_label_set_text(rl, right);
-        lv_obj_set_pos(rl, 204, 17); lv_obj_set_size(rl, 52, 18);
+        lv_obj_set_pos(rl, 204, 17); lv_obj_set_width(rl, 52); theme_label_one_line(rl);
         lv_obj_set_style_text_align(rl, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_set_style_text_font(rl, TF(UI_14), 0);
         lv_obj_set_style_text_color(rl, TC(TEXT_MUTED), 0);
@@ -210,7 +210,7 @@ static void fav_confirm(int i){   /* i = the row's index into g_favs */
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
     lv_obj_t *s = indic_label_create(card);
     lv_label_set_text(s, title);
-    lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
+    theme_label_one_line(s);
     lv_obj_set_width(s, 224);
     lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s, TF(USER_14), 0);   /* song title is user data: Cyrillic/CJK-capable (issue #3) */
@@ -433,15 +433,15 @@ static void bind_row(row_slot_t *slot, int fresh){
     const char *top, *sub; char right[16], number[MDB_STR+16]; kit_value_kind_t kind;
     row_text(i,&top,&sub,right,sizeof right,number,sizeof number,&kind);
     int has_sub=sub && sub[0], has_right=right[0]!=0;
-    lv_label_set_text(t,top); lv_label_set_long_mode(t,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(t,12,has_sub?6:16); lv_obj_set_size(t,has_right?186:242,21);
+    lv_label_set_text(t,top);
+    lv_obj_set_pos(t,12,has_sub?6:16); lv_obj_set_width(t, has_right?186:242); theme_label_one_line(t);
     lv_obj_set_style_text_font(t,TF(USER_16),0); lv_obj_set_style_text_color(t,TC(TEXT_PRIMARY),0);
-    lv_label_set_text(a,has_sub?sub:""); lv_label_set_long_mode(a,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(a,12,28); lv_obj_set_size(a,has_right?186:242,17);
+    lv_label_set_text(a,has_sub?sub:"");
+    lv_obj_set_pos(a,12,28); lv_obj_set_width(a, has_right?186:242); theme_label_one_line(a);
     lv_obj_set_style_text_font(a,TF(USER_14),0); lv_obj_set_style_text_color(a,TC(TEXT_SECONDARY),0);
     if(!has_sub) lv_obj_add_flag(a,LV_OBJ_FLAG_HIDDEN);
     indic_row_fit(r,t,has_sub?a:NULL);
-    lv_label_set_text(d,right); lv_obj_set_pos(d,204,17); lv_obj_set_size(d,52,18);
+    lv_label_set_text(d,right); lv_obj_set_pos(d,204,17); lv_obj_set_width(d, 52); theme_label_one_line(d);
     lv_obj_set_style_text_align(d,LV_TEXT_ALIGN_RIGHT,0); lv_obj_set_style_text_font(d,TF(UI_14),0);
     lv_obj_set_style_text_color(d,TC(TEXT_MUTED),0);
     if(has_right) kit_row_value(r,t,has_sub?a:NULL,d,kind);
@@ -694,7 +694,7 @@ static void add_album_cover_header(const char *album, const char *artist){
     }
     if(has_artist){
         lv_obj_t *a = indic_label_create(r);
-        lv_label_set_long_mode(a, LV_LABEL_LONG_DOT); lv_obj_set_width(a, 240);
+        theme_label_one_line(a); lv_obj_set_width(a, 240);
         lv_obj_set_style_text_align(a, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(a, artist);
         lv_obj_set_style_text_font(a, TF(USER_16), 0);

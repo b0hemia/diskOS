@@ -449,7 +449,7 @@ static lv_obj_t *mk(lv_obj_t *p, const lv_font_t *font, lv_color_t c, int y)
     lv_obj_set_style_text_font(l, font, 0);
     lv_obj_set_style_text_color(l, c, 0);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    theme_label_one_line(l);   /* "..." on one line: with no fixed height a long title wrapped onto the artist below */
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
     lv_label_set_text(l, "");
     return l;
