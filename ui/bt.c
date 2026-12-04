@@ -87,7 +87,7 @@ static void scan_stop(void){
 /* ---- header helpers (local copies) -------------------------------------- */
 
 /* UI polling never waits for a child. Separate keys preserve the existing timer callers. */
-enum { JOB_DRAIN = 1, JOB_FORGET };
+enum { JOB_DRAIN = 1, JOB_FORGET, JOB_DISCONNECT };   /* DISCONNECT: user-asked; re-lists when it ends */
 static void bt_job_add(unsigned h, int kind, const char *mac);
 static struct { char cmd[512]; unsigned handle; } g_queries[4];
 static void bt_capture_drop_except(const char *keep){
@@ -733,14 +733,17 @@ static void bt_jobs_step(void){
         int kind = g_jobs[i].kind;
         g_jobs[i].h = 0;
         if(kind == JOB_FORGET){ ui_toast(r == PROC_COMPLETE ? "Device forgotten" : "Couldn't forget device"); scan_kick(); }
+        /* re-list when the disconnect really ends (it may take up to BT_JOB_MS): the rows come from
+         * `bluetoothctl info`, so the checkmark shows the verified state, whatever the exit status says */
+        else if(kind == JOB_DISCONNECT) scan_kick();
     }
 }
-static int bt_disconnect_job(const char *mac){      /* 0: not submitted (every facility slot is in use) */
+static int bt_disconnect_job(const char *mac, int kind){   /* 0: not submitted (every facility slot is in use) */
     char cmd[128];
     snprintf(cmd, sizeof cmd, "bluetoothctl disconnect %s >/dev/null 2>&1", mac);
     unsigned h = proc_start(cmd, BT_JOB_MS, 16);
     if(!h) return 0;
-    bt_job_add(h, JOB_DRAIN, mac);
+    bt_job_add(h, kind, mac);
     return 1;
 }
 /* Cancel the current attempt: its child group is killed and its result drained. cleanup: also ask the daemon to drop
@@ -750,7 +753,7 @@ static void bt_attempt_cancel(int cleanup){
     if(g_at.stage == AT_IDLE) return;
     if(g_at.h){ proc_cancel(g_at.h); bt_job_add(g_at.h, JOB_DRAIN, NULL); }
     bt_route_revoke(g_at.mac);
-    if(cleanup && g_at.stage == AT_CONNECT) bt_disconnect_job(g_at.mac);
+    if(cleanup && g_at.stage == AT_CONNECT) bt_disconnect_job(g_at.mac, JOB_DRAIN);
     g_at.stage = AT_IDLE; g_at.h = 0;
 }
 static const char *bt_stage_error(int stage){
@@ -896,7 +899,7 @@ static void bt_disconnect(const char *mac){
     bt_route_revoke(mac);
     if(g_at.stage != AT_IDLE && !strcmp(g_at.mac, mac)) bt_attempt_cancel(0);
     if(!strcmp(mac, ui_route_mac())) ui_route_analog();
-    ui_toast(bt_disconnect_job(mac) ? "Disconnecting..." : tr("Connection failed"));
+    ui_toast(bt_disconnect_job(mac, JOB_DISCONNECT) ? "Disconnecting..." : tr("Connection failed"));
 }
 /* Forget = remove (BlueZ drops the link first). The result toast arrives when the job finishes. */
 static void bt_forget(const char *mac){
@@ -986,10 +989,13 @@ static void info_rename_cb(lv_event_t *e){
 static void info_disc_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     bt_info_cancel();
-    if(g_info_connected) bt_disconnect(g_sel_mac); else bt_connect(g_sel_mac);
+    int was_connected = g_info_connected;
+    if(was_connected) bt_disconnect(g_sel_mac); else bt_connect(g_sel_mac);
     screen_back();
-    /* re-list shortly so the now-disconnected device loses its checkmark / blue styling
-     * (mirrors the connect path; disconnect is async via bluetoothctl). */
+    /* A disconnect re-lists itself when its job ends (bt_jobs_step), not on a guess: a fixed
+     * timer fired before a slow disconnect finished and left the checkmark up. A connect also
+     * re-lists when it ends; this early re-list just frees the list for other taps meanwhile. */
+    if(was_connected) return;
     if(g_scan_timer) lv_timer_del(g_scan_timer);
     g_scan_timer = lv_timer_create(scan_timer_cb, 4000, NULL);
     lv_timer_set_repeat_count(g_scan_timer, 1);
