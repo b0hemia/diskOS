@@ -8,6 +8,7 @@
 #include "config.h"
 #include "fwcaps.h"
 #include "ipc.h"
+#include "wifiscan.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -98,8 +99,7 @@ static int wifi_list_ready(void);
 static void scan_fill(void);
 
 static lv_obj_t *g_sw, *g_list;
-static int g_scanning;
-static uint32_t g_scan_due;
+static wifiscan_t g_scan;   /* worker-only: scan request -> scan_results read timing */
 /* 0: clean, 1: awaiting outcome, 2: rollback required. Never save in 1 or 2. */
 static int g_conn_dirty;
 static int g_save_pending;  /* verified attempt or sanitation changes awaiting SAVE_CONFIG */
@@ -710,7 +710,7 @@ static int wifi_lease_ready(const char *status){
 
 /* Failed leases back off, except an acquisition still resumable in its window. */
 static int wifi_lease_slow(void){
-    return g_lease.phase == LEASE_FAILED && !g_conn_active && !g_scanning &&
+    return g_lease.phase == LEASE_FAILED && !g_conn_active && !wifiscan_busy(&g_scan) &&
         !(g_lease.resume == LEASE_ACQUIRE && wifi_elapsed(g_lease.since) <= 30000);
 }
 
@@ -1518,7 +1518,7 @@ static void wifi_scan_start(void){
     if(!wifi_list_ready()) return;
     char out[64];run_cap(WCLI "scan 2>/dev/null",out,sizeof out);
     if(!wifi_reply_ok(out) && !strstr(out,"FAIL-BUSY")){wifi_feedback("Couldn't scan Wi-Fi");return;}
-    g_scanning=1;g_scan_due=wifi_now()+2500;
+    wifiscan_start(&g_scan,wifi_now());
 }
 static void wifi_snapshot_read(void){
     char status[2048],signal[512],gw[32],*p;
@@ -1541,17 +1541,17 @@ static void wifi_snapshot_read(void){
         int freq;if((p=strstr(status,"\nfreq=")) && sscanf(p+6,"%d",&freq)==1) snprintf(g_work.info[5],64,"%d MHz",freq);
         if((p=strstr(status,"bssid="))) sscanf(p+6,"%63[^\n]",g_work.info[6]);
     }
-    g_work.scanning=g_scanning;
+    g_work.scanning=wifiscan_placeholder(&g_scan);
 }
 static void wifi_scan_snapshot(void){
-    if(!wifi_list_ready()){g_scanning=0;wifi_scan_requested=1;wifi_scan_retry_due=wifi_now()+2500;return;}
+    if(!wifi_list_ready()){wifiscan_cancel(&g_scan);wifi_scan_requested=1;wifi_scan_retry_due=wifi_now()+2500;return;}
     char *buf=malloc(1<<20);if(!buf){wifi_feedback("Couldn't scan Wi-Fi");return;}
     run_cap(WCLI "scan_results 2>/dev/null",buf,1<<20);
     char ssid[64],ip[32],status[2048];
     if(!wifi_status(ssid,sizeof ssid,ip,sizeof ip)) ssid[0]=0;
     run_cap(WCLI "status 2>/dev/null",status,sizeof status);
     g_work.n=wifi_scan_order(buf,ssid,wifi_cur_rssi(),wifi_status_secured(status),g_work.nets);
-    free(buf);g_scanning=0;
+    free(buf);
 }
 /* Loss/truncation/overflow make old association evidence unusable. The DHCP
  * barrier keeps its owner identity, but must witness the resumed transaction. */
@@ -1587,7 +1587,7 @@ static int wifi_monitor_drain(void){
             g_lease.net.allowed=0;
             if(g_lease.phase==LEASE_RELEASE || g_lease.phase==LEASE_ACQUIRE){g_lease.resume=g_lease.phase;g_lease.phase=LEASE_FAILED;}
         }
-        if(strstr(b,"CTRL-EVENT-SCAN-RESULTS") && g_scanning)g_scan_due=wifi_now();
+        if(strstr(b,"CTRL-EVENT-SCAN-RESULTS"))wifiscan_event(&g_scan);
     }
     if(changed)wifi_lease_retry_reset();
     return changed;
@@ -1633,7 +1633,7 @@ static void wifi_power_apply(void){
                         if(system("/usr/bin/wifi_up.sh >/dev/null 2>&1 &")==0)g_wifi_last_start=wifi_now();
                     g_sanitize_pending=1;
                 }else{
-                    g_scanning=0;wifi_scan_requested=0;wifi_discard_attempt();wifi_lease_step();
+                    wifiscan_cancel(&g_scan);wifi_scan_requested=0;wifi_discard_attempt();wifi_lease_step();
                     system("/usr/bin/wifi_down.sh >/dev/null 2>&1");g_wifi_last_start=0;
                 }
 
@@ -1774,10 +1774,11 @@ static int wifi_worker_step(struct wifi_worker_state *state){
             if(wifi_list_ready()){wifi_scan_requested=0;wifi_scan_start();}
             else wifi_scan_retry_due=wifi_now()+2500;
         }
-        if(g_scanning && (int32_t)(wifi_now()-g_scan_due)>=0){wifi_scan_snapshot();refresh=1;}
+        /* early read for a quick list, then again once the scan really completes (see wifiscan.h) */
+        if(wifiscan_tick(&g_scan,wifi_now())!=WIFISCAN_NONE){wifi_scan_snapshot();refresh=1;}
         if(g_conn_active && (refresh || (int32_t)(wifi_now()-state->conn)>=0)){conn_poll_cb(NULL);state->conn=wifi_now()+1000;refresh=1;}
         const char *current=g_lease.net.allowed && g_lease.phase==LEASE_READY ? g_lease.net.ssid : "";
-        if(atomic_load(&wifi_page)==SCR_WIFI && !g_scanning && strcmp(current,g_cur_ssid)){
+        if(atomic_load(&wifi_page)==SCR_WIFI && !wifiscan_busy(&g_scan) && strcmp(current,g_cur_ssid)){
             snprintf(g_cur_ssid,sizeof g_cur_ssid,"%s",current);
             wifi_scan_snapshot();refresh=1;
         }
@@ -1790,7 +1791,7 @@ static int wifi_worker_step(struct wifi_worker_state *state){
     if(g_reco_hold)wait=ui_deadline_min(wait,now,state->reco);
     if(!g_reco_hold){
         if(g_conn_active)wait=ui_deadline_min(wait,now,state->conn);
-        if(g_scanning)wait=ui_deadline_min(wait,now,g_scan_due);
+        if(wifiscan_busy(&g_scan))wait=ui_deadline_min(wait,now,wifiscan_due(&g_scan));
         if(wifi_scan_requested && atomic_load(&wifi_page)==SCR_WIFI)
             wait=ui_deadline_min(wait,now,wifi_scan_retry_due);
     }

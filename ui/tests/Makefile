@@ -15,11 +15,16 @@ config_test: ../config.c config_test.c ../config.h
 playstate_test: ../playstate.c playstate_test.c ../playstate.h
 	$(CC) $(CFLAGS) -I.. ../playstate.c playstate_test.c -o $@
 
+wifiscan_test: ../wifiscan.c wifiscan_test.c ../wifiscan.h
+	$(CC) $(CFLAGS) -I.. ../wifiscan.c wifiscan_test.c -o $@
+
 .PHONY: run clean
-run: config_test playstate_test
+run: config_test playstate_test wifiscan_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
+	@echo "--- wifiscan ---"
+	./wifiscan_test
 
 clean:
-	rm -f config_test playstate_test
+	rm -f config_test playstate_test wifiscan_test
