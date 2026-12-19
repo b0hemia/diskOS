@@ -169,5 +169,26 @@ _elf=$(_bytes -An -tx1 -j4 -N2 "$UIBIN") || exit $?
 _elf=$(_bytes -An -tx1 -j18 -N2 "$UIBIN") || exit $?
 [ "$_elf" = "0800" ] || reject "binary: not MIPS"
 
+# The v1 manifest signs the whole UI but has no firmware field. On V2.73 require
+# the port's explicit base list inside those signed bytes, both at staging and
+# at boot. Do not execute the candidate to query its capabilities.
+if [ -f /etc/product_version/version.in ]; then
+    _base=$(_field /etc/product_version/version.in MAIN_OS_VER) || exit $?
+    if [ "$_base" = 273 ]; then
+        command -v strings >/dev/null 2>&1 || incomplete "missing verifier tool: strings"
+        # A reader failure must not discard a good bundle. strings only emits
+        # printable runs; a final control byte means it completed successfully.
+        { strings "$UIBIN" && printf '\n\001\n'; } | awk '
+            /^diskOS-MainOS:( [0-9]+)* 273( [0-9]+)*$/ { supported=1 }
+            END { if ($0 != "\001") exit 2; if (!supported) exit 1 }
+        '
+        case $? in
+            0) ;;
+            1) reject "binary: incompatible MainOS" ;;
+            *) incomplete "cannot read MainOS support" ;;
+        esac
+    fi
+fi
+
 echo "OK component=$COMPONENT version=$VERSION epoch=$UEPOCH keyepoch=$KEYEPOCH"
 exit 0

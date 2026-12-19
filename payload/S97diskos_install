@@ -164,8 +164,8 @@ write_run() {
         && mv -f /tmp/.diskos_run.tmp /tmp/.diskos_run 2>/dev/null
 }
 # The run record exists ONLY when a signed non-flashed build was selected (the hook then uses the launcher); the
-# flashed build (every boot of a user who never updated) publishes readiness exactly as v1.1.3 did, and a failure to
-# write the record never gates readiness (the hook then simply takes the v1.1.3 path, which S97 already verified).
+# flashed build has no record. Never publish readiness for an OTA without a run record:
+# the boot hook would mistake the writable trial for the embedded baseline.
 ready() {
     # A reset cannot use any ordinary fast/final-repair exit to acknowledge partial work.
     if [ "$RESET_PENDING" = 1 ]; then
@@ -176,7 +176,11 @@ ready() {
         log "flash: reset durable, identity completed"
     fi
     override_on || return 1
-    if [ "${BUILD:-flashed}" = flashed ]; then rm -f /tmp/.diskos_run 2>/dev/null; else write_run; fi
+    if [ "${BUILD:-flashed}" = flashed ]; then
+        rm -f /tmp/.diskos_run 2>/dev/null || return 1
+    else
+        write_run && [ -f /tmp/.diskos_run ] && [ ! -L /tmp/.diskos_run ] || return 1
+    fi
     : > /tmp/.diskos_ready 2>/dev/null
 }
 disarm() { ready; _ready_log=$?

@@ -77,6 +77,7 @@ void datetime_create(lv_obj_t *root);  /* SCR_DATETIME: set the date + time by h
 void datetime_refresh(void);           /* rebuilt from the current time on each show */
 void ui_rtc_save_now(void);            /* save the system clock to the RTC now (hwclock -w, off the UI thread) */
 void ui_note_transport_sent(void);      /* a play/pause/next/prev went to the player: this ipc generation needs no local-init one-shot */
+int  ui_defer_startup_transport(const char *cmd); /* 1 if startup queued or cancelled the action */
 void ui_art_redo(void);                /* re-request the cover without same-album reuse (Online Album Art switched) */
 /* Shared cover API: UI thread only; callers borrow, never free the descriptor. */
 void sharp_cover_set_source(const char *path);
@@ -277,7 +278,7 @@ void search_refresh(void);
 void ui_clock_refresh(void);
 /* IPC decode seams (frames wired in once decoded) */
 int ui_seek_to(long ms);   /* returns 0 if the seek frame was queued, -1 if the send failed */
-int  ui_play_book(const char *path, long resume_ms);  /* 1 = sent */   /* play an audiobook file + resume at resume_ms (0 = start) */
+int  ui_play_book(const char *path, long resume_ms);  /* 1 = accepted; resume at resume_ms (0 = start) */
 void ui_cancel_book_resume(void);                      /* end the book session (call on any explicit track change) */
 void ui_book_user_seeked(long target_ms);              /* manual seek in a book: drop pending resume, persist target_ms to the bookmark now, keep session */
 int  ui_set_volume(int vol);   /* set absolute volume 0..VOL_MAX; returns 0=queued, -1=failed */
@@ -299,10 +300,10 @@ void ui_rescan_library(void);
 int ui_theme_reload_setting(const char *screen,const char *key,int previous);
 int  ui_theme_reload(const char *screen);   /* re-launch the UI to apply a theme change (main.c) */
 int  ui_play_mode_now(void);           /* the play mode the player is using (0..4), -1 unknown (main.c) */
-int  ui_queue_jump(int ord1);          /* Up Next: type-0 jump to 1-based position in the current queue (0 = sent) */
+int  ui_queue_jump(int ord1);          /* Up Next: type-0 jump to 1-based position in the current queue (0 = accepted) */
 /* play a library list (0100): list_type 0=all,2=artist,3=album,10=genre;
  * name = artist/album/genre (NULL/"" for all); pos1 = 1-based start track. */
-int  ui_play_list(int list_type, const char *name, int pos1);   /* 1 = the play was sent (else refused/failed, toasted) */
+int  ui_play_list(int list_type, const char *name, int pos1);   /* 1 = accepted (sent or queued for startup) */
 int  ui_play_favorite(int love_id, int pos1);   /* V2.57 favourites queue from this MY_LOVE.ID (row pos1) */
 int  ui_press_travel(void);   /* px the current/last touch moved; tap handlers under swipes ignore a moved press */
 int  ui_play_song_by_path(const char *path);   /* folder browser: play a track by absolute path (1=ok) */

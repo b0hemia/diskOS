@@ -257,7 +257,7 @@ int ui_bt_codec_frame(const char *mac, char *out, int cap){
     return bt_codec_frame_value(mac, 0, out, cap);
 }
 int ui_bt_codec_set(int value){
-    if(fw_os_ver() != 257 || value < 0 || value >= BT_CODEC_N) return -1;
+    if(!fw_bt_codec_selectable() || value < 0 || value >= BT_CODEC_N) return -1;
     char frame[16]; snprintf(frame, sizeof frame, "06b3000C%04X", (unsigned)value);
     return ipc_send_cmd(frame);
 }
@@ -1212,12 +1212,6 @@ static void scan_render(void){
     for(int i = 0; i < n; i++) if(local[i].connected & 1)  add_dev_row(local[i].mac, local[i].name, local[i].connected);  /* connected first */
     for(int i = 0; i < n; i++) if(!(local[i].connected & 1)) add_dev_row(local[i].mac, local[i].name, local[i].connected);
     if(n == 0) list_msg("No audio devices found");
-    /* NOTE: audio output routing to the BT sink is intentionally DISABLED.
-     * bluez+bluealsa does SBC encoding in software, which is too heavy for this
-     * MIPS CPU (laggy audio + watchdog reboots), and the 0666 output-mux command
-     * destabilises mq_player's local audio engine.  The page still pairs/connects
-     * devices, but the player always uses its native DAC output.  Smooth BT audio
-     * would require the stock Broadcom BSA (hardware a2dp), a separate effort. */
 }
 
 /* main thread: poll until the worker finishes, then render. Keeps waiting (does NOT

@@ -24,7 +24,7 @@ typedef struct {
 } ota_paths_t;
 extern const ota_paths_t OTA_DEV;
 
-enum { OTA_OK = 0, OTA_E_CANCEL, OTA_E_NET, OTA_E_SPACE, OTA_E_UNSUPPORTED, OTA_E_SIG, OTA_E_OLDER, OTA_E_BAD, OTA_E_IO, OTA_E_OFF, OTA_E_REJECTED };
+enum { OTA_OK = 0, OTA_E_CANCEL, OTA_E_NET, OTA_E_SPACE, OTA_E_UNSUPPORTED, OTA_E_SIG, OTA_E_OLDER, OTA_E_BAD, OTA_E_IO, OTA_E_OFF, OTA_E_REJECTED, OTA_E_INCOMPATIBLE };
 
 #define OTA_FETCH_DEADLINE_S 20              /* whole release lookup, CLOCK_MONOTONIC */
 #define OTA_NFILES 6

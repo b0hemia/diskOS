@@ -854,14 +854,12 @@ static void fmt_slider(const setting_t *s, int v, char *buf, int n){
     else if(s->cfg_key && !strcmp(s->cfg_key, "brightness")) snprintf(buf,n, "%d%%", v*100/40);  /* 4..40 -> 10..100% */
     else                                                    snprintf(buf,n, "%d", v);
 }
-/* A setting the running firmware cannot apply (only Gain today: its player command is mapped per verified
- * firmware in fwcaps.c, and an unmapped firmware gets no command). The row stays visible so it is not a mystery,
- * but says so and is not editable - otherwise the menu would show a choice that silently does nothing. */
+/* Keep unsupported rows visible but never offer an action the player cannot apply. */
 static int setting_unavailable(const setting_t *s){
     return s->cfg_key && ((!strcmp(s->cfg_key, "audio_gain") && fw_gain_tag() == NULL)
                        || (!strcmp(s->cfg_key, "artist_class") && !fw_artist_class_settable())
                        || (!strcmp(s->cfg_key, "folder_jump") && !fw_folder_jump_settable())
-                       || (!strcmp(s->cfg_key, "bt_codec") && fw_os_ver() != 257)
+                       || (!strcmp(s->cfg_key, "bt_codec") && !fw_bt_codec_selectable())
                        || (!strcmp(s->cfg_key, "ota_allow") && !ota_supported(&OTA_DEV))
                        || (!strcmp(s->cfg_key, "ota_auto") && !ota_supported(&OTA_DEV))
                        || ((!strcmp(s->cfg_key, "idle_off_idx") || !strcmp(s->cfg_key, "charge_protect")

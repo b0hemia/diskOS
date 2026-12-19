@@ -595,6 +595,7 @@ static int transport_local(const char *cmd)
             return 0;
         }
     }
+    if(ui_defer_startup_transport(cmd)) return 0;
     ui_note_transport_sent();
     if(ipc_send_cmd(cmd) < 0){ ui_toast("Player busy - try again"); return -1; }
     if(is_toggle){

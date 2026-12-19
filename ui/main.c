@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <sys/mman.h>   /* mmap /dev/mem: read the Vol-Up GPIO pin level directly at boot */
 #include <stdint.h>
+#include <stddef.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>     /* mount(): direct SD mount fallback when the player's uevent listener won't (V2.40) */
@@ -66,6 +67,14 @@
 #include "power.h"
 #include "shutdown_anim.h"
 #include "airplay_sender.h"
+
+#if defined(__mips__)
+/* LVGL reads input_event directly. Older Linux headers use libc's timeval,
+ * shifting type past the Disc's 16-byte record when built with time64 musl. */
+_Static_assert(sizeof(struct input_event) == 16 && offsetof(struct input_event, type) == 8,
+               "Disc evdev requires 16-byte input_event; use time64-aware Linux UAPI headers");
+#endif
+
 static aps_sender g_sender;
 static int g_sender_pending; static rd_receiver g_sender_target;
 static int sender_dispatch(const track_state_t *, int);
@@ -905,8 +914,8 @@ static int route_bt(const char *mac, int automatic){
     if(route_send("0666000C0002", automatic, gen) != 0) return -1;     /* out_dev = BT source */
     modes_output_reset();                               /* no longer on SPDIF / USB audio */
     if(route_send("0657000C0008", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;
-    /* V2.57 owns connect-time codec application. Retain the older sequence. */
-    if(fw_os_ver() != 257){
+    /* A legacy MAC-addressed SBC command would overwrite the player's saved codec. */
+    if(!fw_bt_codec_selectable()){
         char f[48];
         if(ui_bt_codec_frame(norm, f, sizeof f) != 0) return -1;
         if(route_send(f, automatic, gen) != 0) return -1;
@@ -1263,8 +1272,7 @@ static int storage_player_guarded(void){
     return found > 0 && ok;
 }
 static int source_send(int mode){
-    int v = fw_os_ver();
-    if(v != 209 && v != 228 && v != 240 && v != 257) return -1;
+    if(!fw_source_switch_supported()) return -1;
     route_loss_invalidate_seek();
     if(ipc_send_cmd("0666000C0006") < 0) return -1;
     modes_output_reset();                                /* every source change starts from the internal DAC route */
@@ -1274,7 +1282,7 @@ static int source_send(int mode){
             if(ipc_send_cmd("0642000C0000") < 0) return -1;
             return ipc_send_cmd("0657000C0008");           /* LOCALPLAYER */
         case 1:
-            usleep(100000);                              /* V209/V228/V240/V257 stock sequence */
+            usleep(100000);                              /* stock route-to-gadget settle */
             if(ipc_send_cmd("0642000C0002") < 0) return -1;
             return ipc_send_cmd("0657000C0001");           /* UAC */
         case 2:
@@ -1301,8 +1309,7 @@ int ui_set_source_mode(int mode){
         ui_toast("Return to Local first"); return -1;
     }
     if(mode < 0 || mode > 3) return -1;
-    int v = fw_os_ver();
-    if(v != 209 && v != 228 && v != 240 && v != 257){
+    if(!fw_source_switch_supported()){
         ui_toast("Source switching unavailable on this firmware"); return -1;
     }
     if(ui_source_switch_pending()){ ui_toast("Storage is switching"); return -1; }
@@ -1906,13 +1913,111 @@ static int startup_route_reconcile(void){
     g_startup_route_checked = 1;
     return 1;   /* route_analog logs the single recovery line */
 }
+/* On 2.73 an early 96 kHz start can leave a running but silent PCM. The
+ * player chooses the native rate. Hold the user's intent, not an already
+ * sent play: g_play_pending would inhibit the very init we're waiting for. */
+enum startup_action { START_NONE, START_LIST, START_JUMP, START_BOOK, START_TRANSPORT };
+static struct {
+    enum startup_action action;
+    unsigned gen, transport;
+    uint64_t media, library;
+    uint32_t at;
+    int type, pos, index;
+    long resume;
+    char text[TRACK_PATH_MAX];
+} g_start;
+static unsigned g_local_ready_gen = UINT32_MAX;
+static int g_start_dispatch;
+
+static int startup_internal(void){
+    return !g_route_mac[0] && modes_output_route() == OUT_INTERNAL &&
+           !modes_output_busy() && ui_local_playback_allowed() && !local_start_blocked() &&
+           !ui_receiver_in_use() && !ui_cast_session_active();
+}
+static int startup_waiting(void){
+    if(fw_os_ver() != 273 || g_playing) return 0;
+    unsigned gen = ipc_generation();
+    return gen != g_local_ready_gen && gen != g_play_sent_gen && startup_internal();
+}
+static void startup_queue(enum startup_action action, const char *text, int type, int pos, int index, long resume){
+    g_start.action = action;
+    g_start.gen = ipc_generation();
+    g_start.transport = ipc_transport_seq();
+    g_start.media = sd_io_generation();
+    g_start.library = ipc_library_epoch();
+    g_start.at = lv_tick_get();
+    g_start.type = type; g_start.pos = pos; g_start.index = index; g_start.resume = resume;
+    snprintf(g_start.text, sizeof g_start.text, "%s", text);
+    ui_toast("Starting audio...");
+}
+int ui_defer_startup_transport(const char *cmd){
+    if(g_start.action && !strcmp(cmd, "0201000C0000")){
+        g_start.action = START_NONE;
+        ui_toast("Playback cancelled");
+        return 1;
+    }
+    if(!startup_waiting()) return 0;
+    startup_queue(START_TRANSPORT, cmd, 0, 0, 0, 0);
+    return 1;
+}
+static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_idx);
+static void startup_play_tick(unsigned initialized){
+    static unsigned probe_gen = UINT32_MAX, before;
+    static uint32_t probe_at;
+    unsigned gen = ipc_generation();
+    if(g_start.action){
+        if(gen != g_start.gen || g_play_sent_gen == gen || g_playing || !startup_internal() ||
+           ipc_transport_seq() != g_start.transport || sd_io_generation() != g_start.media ||
+           ipc_library_epoch() != g_start.library || ipc_poweroff_announced(NULL) ||
+           g_sd_quiesce || power_shutdown_phase() != PW_OFF){
+            g_start.action = START_NONE;
+        } else if(lv_tick_elaps(g_start.at) >= 20000){
+            g_start.action = START_NONE;
+            ui_toast("Audio not ready - try again");
+        }
+    }
+    if(initialized != gen || g_local_ready_gen == gen || g_play_sent_gen == gen) return;
+    if(probe_gen == gen && !g_start.action && lv_tick_elaps(probe_at) >= 2000) return;
+    if(!startup_internal() || !ipc_confirmed_snapshot(NULL)) return;
+
+    /* 0642/0666/0657 are asynchronous. Ask for state after the boot sequence
+     * and wait for a newer complete A2 from this player, not position ticks.
+     * This is a player liveness barrier, not a DAC clock-lock indication. */
+    track_state_t report;
+    unsigned serial, toggle, after;
+    int valid = ipc_resume_snapshot(&report, &serial, &toggle, &after);
+    if(probe_gen != gen || !valid || serial == before || report.state < 0 || report.state > 2){
+        if(probe_gen != gen || (g_start.action && lv_tick_elaps(probe_at) >= 1000)){
+            if(ipc_send_probe("02020008") == 0){
+                probe_gen = gen; before = serial; probe_at = lv_tick_get();
+            }
+        }
+        return;
+    }
+    g_local_ready_gen = gen;
+    enum startup_action action = g_start.action;
+    g_start.action = START_NONE;
+    if(!action) return;
+    if(report.have_track && report.state == 0) return; /* started outside the UI */
+    g_start_dispatch = 1;
+    switch(action){
+    case START_LIST: ui_play_list_ex(g_start.type, g_start.text, g_start.pos, g_start.index); break;
+    case START_JUMP: ui_queue_jump(g_start.pos); break;
+    case START_BOOK: ui_play_book(g_start.text, g_start.resume); break;
+    case START_TRANSPORT: ui_transport_command(g_start.text); break;
+    case START_NONE: break;
+    }
+    g_start_dispatch = 0;
+}
+
 static void localplayer_workmode_cb(lv_timer_t *t){
+    static unsigned done_gen = 0xFFFFFFFFu;   /* generation whose one-shot we've already sent */
+    if(fw_os_ver() == 273) startup_play_tick(done_gen);
     if(fw_beam_interlock() && ui_cast_session_active()) return;
     /* These commands drive the player and its USB/card ownership, so they need the same admission as any
      * other card access: a qualified launch verdict, SD not held, no decoder fault. A pending verdict waits
      * (the timer retries), it is never a reason to go ahead. */
     if(!ui_local_playback_allowed()) return;
-    static unsigned done_gen = 0xFFFFFFFFu;   /* generation whose one-shot we've already sent */
     static unsigned wait_gen = 0xFFFFFFFFu;   /* generation whose settle timer is running */
     static uint32_t wait_start = 0;
     static unsigned age_gen = 0xFFFFFFFFu;
@@ -2104,7 +2209,7 @@ static int g_book_single_mode = 0;  /* 1 while a book has forced Single play-mod
 static uint32_t g_book_noadopt_until = 0;  /* after an explicit play, don't let book_tick adopt the (possibly still-reported) old book during the transition */
 /* build_idx: the 0100 start index sent when the list is (re)built; -1 = the 0-based position (pos1-1). A jump
  * inside the already-loaded list always uses pos1. */
-/* Returns 1 if the play frame was sent, 0 if it was refused or the send failed. */
+/* Returns 1 if accepted (sent or queued for startup), 0 on refusal or send failure. */
 static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_idx){
     if(cast_on() && build_idx < 0 && cast_list_type(list_type)) return cast_select_list(list_type, name, pos1, 0);   /* Cast 14e2 */
     if(local_start_refuse()) return 0;   /* Cast 14a: first, before any other check, write or frame */
@@ -2114,6 +2219,12 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
      * UNFILTERED SONG table. If a .m4b hasn't migrated out yet, it would leak into that queue - so ensure
      * migration first, and refuse the play (rather than queue a book) if it still can't complete. */
     if(list_type != 5 && !books_ensure_migrated()){ ui_toast("Library is finishing setup - try again"); return 0; }
+    if(!name) name = "";
+    if(strlen(name) >= 380){ ui_toast("Couldn't play that list"); return 0; }
+    if(startup_waiting()){
+        startup_queue(START_LIST, name, list_type, pos1, build_idx, 0);
+        return 1;
+    }
     ui_cancel_book_resume();   /* a new list play supersedes any pending audiobook resume seek */
     ui_disarm_book_eoc();      /* explicit navigation disarms any end-of-chapter sleep (so a later path change can only be an auto-rollover) */
     g_book_noadopt_until = lv_tick_get() + 4000;   /* the player may still report the OLD book while this play loads -> don't adopt it */
@@ -2122,8 +2233,6 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
         g_book_single_mode = 0;
     }
     if(pos1 < 1) pos1 = 1;
-    if(!name) name = "";
-    if(strlen(name) >= 380){ ui_toast("Couldn't play that list"); return 0; }   /* the frame must hold the WHOLE name (a type-7 artist+album name is up to ~2x160 chars) */
     char f[420];
     int sent = 0;
     ui_note_transport_sent();
@@ -2140,7 +2249,7 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
     /* Not while a previous play is still starting (g_playing lags the stream by seconds): 0666 releases the local
      * output under it (seen live). Only the idle / long-gap case needs the preamble. */
     int recent_play = play_recent();
-    if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !recent_play){
+    if(!g_start_dispatch && fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !recent_play){
         modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
     }
     {   /* always rebuild: the player's queue can change under us (Play Through Folders), so no type-0 shortcut */
@@ -2186,11 +2295,12 @@ int ui_play_playlist(long pid, int pos){
      * playlist into the reserved slot and play seq 0 - isolated, and it finally plays the right list.
      * The caller (playlistview) has already set the music play-mode via ui_set_workmode, so this is
      * NOT Single. */
+    g_start.action = START_NONE; /* replacing the reserved slot invalidates an earlier selection */
     int n = mdb_reserved_slot_set_playlist(pid);
     if(n <= 0){ ui_toast("Couldn't prepare playlist - try again"); return 0; }
     g_book_single_mode = 0;                                 /* not a book */
     send_play_mode(cfg_get_int("work_mode", 0));  /* set the music play-mode explicitly - a song-row tap in a playlist does not, and a prior book left Single */
-    if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");  /* local work-mode: a type-5 play from an idle player needs it (same as a book) */
+    if(ui_get_source_mode() == 0 && !g_route_mac[0] && !startup_waiting()) ipc_send_cmd("0657000C0008");
     if(pos < 1) pos = 1;
     int ppos = mdb_reserved_slot_player_pos(pid, pos);      /* the tapped row in the player's read of the slot */
     if(ppos < 1){ ui_toast("Couldn't find that song"); return 0; }   /* never start a guessed, possibly different song */
@@ -2206,9 +2316,13 @@ int ui_queue_jump(int ord1){
     if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return -1; }
     if(g_play_pending){ ui_toast("Queue is updating - try again"); return -1; }
     if(ord1 < 1 || ord1 > 0xFFFF) return -1;
+    if(startup_waiting()){
+        startup_queue(START_JUMP, "", 0, ord1, 0, 0);
+        return 0;
+    }
     ui_cancel_book_resume();
     ui_disarm_book_eoc();
-    if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent()){
+    if(!g_start_dispatch && fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent()){
         modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
     }
     ui_note_transport_sent();
@@ -2220,19 +2334,20 @@ int ui_queue_jump(int ord1){
 }
 /* Play `song_id` through a play plan (musicdb mdb_album_plan): a stock queue (type 3/7) when the plan found one that
  * holds exactly the visible songs, else the exact reserved-slot queue (type 5), whose real order is adopted before
- * the position is taken. Returns 1 if a play was sent (0 when ui_play_list_ex refused it or the send failed). Never sends a position computed against a different list. */
+ * the position is taken. Returns 1 if accepted. Never sends a position computed against a different list. */
 int ui_play_plan(mdb_plan_t *plan, int song_id){
     /* every failure path toasts once (here or in ui_play_list_ex), so callers only return */
     if(!plan || !plan->ids || plan->count <= 0){ ui_toast("Couldn't play that list"); return 0; }
     if(cast_on()) return cast_select_plan(plan, song_id);   /* Cast 14e2: the plan's own ids, no reserved slot */
     if(plan->list_type == 5){
         if(local_start_refuse()) return 0;   /* Cast 14a: before the plan DB write, 0102 and 0657 (types 2/3/7 are refused in ui_play_list_ex) */
+        g_start.action = START_NONE;
         if(!mdb_plan_materialize(plan)){ ui_toast("Couldn't play that list"); return 0; }
         int pos = mdb_plan_pos(plan, song_id);
         if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
         g_book_single_mode = 0;
         send_play_mode(cfg_get_int("work_mode", 0));
-        if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");
+        if(ui_get_source_mode() == 0 && !g_route_mac[0] && !startup_waiting()) ipc_send_cmd("0657000C0008");
         return ui_play_list_ex(5, "", pos, -1);
     }
     if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
@@ -2400,6 +2515,10 @@ int ui_play_book(const char *path, long resume_ms){
     /* The path must fit the 1023-byte decoded report limit so resume and checkpoint identities round-trip.
      * Reject early with feedback rather than start a book we can't track. */
     if(strlen(path) >= sizeof g_book_sess){ ui_toast("Path too long"); return 0; }
+    if(startup_waiting()){
+        startup_queue(START_BOOK, path, 0, 0, 0, resume_ms);
+        return 1;
+    }
     /* ISOLATED playback: a book plays from a RESERVED custom-playlist slot (list_type 5, seq 0), never
      * the all-songs scope, so it can never share the music queue. Device-verified 2026-09-18: the player
      * reads the reserved slot's membership AND registry fresh on each play (no mq_player restart), a
@@ -3984,7 +4103,7 @@ static cb *ho_cb(void){   /* lazy: the SD root is a runtime constant; follows g_
     return &g_cb;
 }
 static int ho_x_teardown(void *c){ return modes_local_teardown(((ho *)c)->gen); }
-static int ho_x_lock(void *c){ return modes_beam_lock(((ho *)c)->gen); }   /* beam interlock, V2.57 only: see fw_beam_interlock */
+static int ho_x_lock(void *c){ return modes_beam_lock(((ho *)c)->gen); }
 static int ho_x_unlock(void *c){ (void)c; return modes_beam_unlock(); }
 static int ho_x_pause(void *c){ (void)c; return ipc_send_cmd("0201000C0000"); }   /* a toggle: the machine sends it once, only while playing */
 static int ho_x_load(void *c, uint32_t a, const char *p, long ms){   /* c = &g_ho: the machine kept the validated track metadata */
@@ -4467,8 +4586,7 @@ static int sender_reload_ready(void){
     aps_sender_cancel_reason(&g_sender, lv_tick_get(), "reload"); return 0;
 }
 static struct { int pending, id, ord, force; uint32_t deadline, probe_at; unsigned generation, report, transport; pb_view view; } g_sender_return;
-/* V2.57 dispatcher tables 0x6db9b0 / 0x6dba00, handlers 0x4e74ec,
- * 0x4e7510, 0x4e7370, 0x4e7678, 0x4e760c, 0x4e7594.
+/* V2.57 dispatcher tables 0x6db9b0 / 0x6dba00; V2.73 0x727730 / 0x727780.
  * Read the kernel's already classified gestures. Never infer intent from a714:
  * route changes and player metadata can also report Local volume. */
 static int sender_key_direction(unsigned type, unsigned code, int value){
@@ -4511,7 +4629,7 @@ static int sender_keys(void){
     attempt = current; last_source = source;
     if(g_key_fd < 0 && (!tried || (int32_t)(lv_tick_get() - retry_at) >= 0)){
         tried = 1; retry_at = lv_tick_get() + 5000u;
-        if(fw_os_ver() == 257){
+        if(fw_beam_interlock()){
             for(int i = 0; i < 8 && g_key_fd < 0; i++){
                 char path[80], name[32]; snprintf(path, sizeof path, "/sys/class/input/event%d/device/name", i);
                 FILE *f = fopen(path, "r"); if(!f) continue;
@@ -4772,6 +4890,9 @@ int main(int argc, char **argv){
     dup2(fileno(stderr), fileno(stdout));
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
+    /* Also read from the signed executable by diskos-verify.sh. Keep this line
+     * independent of the UI version: the original 1.2.3 lacks the V2.73 port. */
+    fputs("diskOS-MainOS: 209 228 240 257 273\n", stderr);
     { static char altstk[32768];   /* run the handler on its own stack so a stack-overflow crash can still report */
       stack_t ss; ss.ss_sp = altstk; ss.ss_size = sizeof altstk; ss.ss_flags = 0; sigaltstack(&ss, NULL);
       struct sigaction sa; memset(&sa, 0, sizeof sa);

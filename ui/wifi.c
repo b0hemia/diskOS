@@ -403,8 +403,8 @@ static int wifi_sanitize_savenets(void){
  * flag (set on first run + every launch we initiate, cleared after one run), so it's
  * deterministic and idempotent regardless of pid reuse or a transient pidof miss. Enforce a
  * deliberate OFF against a late in-flight wifi_up. Self-rate-limited: safe to call each loop. */
-/* ---- V2.57 radio reconciliation ---------------------------------------------------------------------
- * V2.57's player turns Wi-Fi off at boot when both radios were saved on (keeps Bluetooth, saves WIFI_STATUS=0).
+/* ---- Radio reconciliation ---------------------------------------------------------------------------
+ * The V2.57 and V2.73 players turn Wi-Fi off at boot when both radios were saved on (keep Bluetooth, save WIFI_STATUS=0).
  * diskOS keeps the user's saved "wifi_on" intent. Wait for stock startup to settle before restoring it.
  * Stock arbitration must not turn that preference into a permanent OFF. Explicit user choices end the hold.
  * A player that never answers releases the hold unchanged after RECO_GIVEUP_MS. */

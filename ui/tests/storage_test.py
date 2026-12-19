@@ -9,12 +9,9 @@ LVGL and running-player inspection are replaced at their boundaries.
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 app = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(app.parents[1] / "tests/release"))
-from host_test_support import function
 source = (app / "main.c").read_text()
 source = source[source.index("/* SD operations share"):source.index("static int book_session_active(void);")]
 a = source.index("static int storage_player_guarded(void){")
@@ -83,7 +80,7 @@ static uint32_t lv_tick_get(void){ return test_clock; }
 static void ui_toast(const char *s){ (void)s; }
 static void art_cancel(void){}
 void modes_output_reset(void){}   /* output routing is not under test here */
-static int fw_os_ver(void){ return 257; }   /* source_send() refuses unverified firmware */
+static char frames[4][16];
 static void route_loss_invalidate_seek(void){}
 int modes_output_busy(void){ return 0; }
 static int scanner_active(void){ return test_scan; }
@@ -94,6 +91,7 @@ static void albumwall_prewarm_seed(void){ test_seed++; }
 static void ui_library_check(void){ test_lib_checks++; }   /* Cover Flow refresh request; counted, not run */
 static void custom_picker_dark(void){}   /* no CustomCover preview is open in these storage fixtures */
 int ipc_send_cmd(const char *s){
+    if(test_sends < 4) snprintf(frames[test_sends], sizeof frames[0], "%s", s);
     test_sends++;
     if(test_fail) return -1;
     if(!strcmp(s,"0642000C0001")){
@@ -103,7 +101,8 @@ int ipc_send_cmd(const char *s){
     return 0;
 }
 '''
-    headers += function((app / "airplay_sender.c").read_text(), "aps_sender_active")
+    version = root / "version.in"
+    headers += (app / "fwcaps.c").read_text().replace("/etc/product_version/version.in", str(version))
     tests = r'''
 static int sd_exported_to_host(void){ return test_exported; }
 static int coldplug_mounted(void){ return test_mounted; }
@@ -132,6 +131,22 @@ static void enter_host(void){
     storage_tick(NULL); assert(g_sd_phase==SD_HOST);
 }
 int main(void){
+    if(fw_os_ver()==999){
+        reset();
+        for(int mode=0;mode<=3;mode++) assert(ui_set_source_mode(mode)<0);
+        assert(test_sends==0 && sd_io_allowed() && access(SD_EXPORT_MARKER,F_OK)!=0);
+        puts("PASS unverified firmware never starts a handoff");
+        puts("HARNESS COMPLETE");
+        return 0;
+    }
+    reset();
+    assert(ui_set_source_mode(1)==0 && test_sends==3);
+    assert(!strcmp(frames[0],"0666000C0006") && !strcmp(frames[1],"0642000C0002") && !strcmp(frames[2],"0657000C0001"));
+    reset();
+    assert(ui_set_source_mode(2)==0 && test_sends==4);
+    assert(!strcmp(frames[0],"0666000C0006") && !strcmp(frames[1],"0818000C0000"));
+    assert(!strcmp(frames[2],"0642000C0000") && !strcmp(frames[3],"0657000C0006"));
+    puts("PASS USB DAC and Bluetooth receiving");
     reset(); ui_sd_quiesce_begin(); assert(ui_sd_quiesce_drained());
     g_sender.phase=APSS_ENDING; assert(!ui_sd_quiesce_drained());
     g_sender.phase=APSS_IDLE; g_sender_pending=1; assert(!ui_sd_quiesce_drained());
@@ -157,10 +172,13 @@ int main(void){
     storage_tick(NULL); assert(test_sends==0 && g_sd_phase==SD_DRAIN);
     sd_io_end(); storage_tick(NULL);
     assert(g_sd_phase==SD_WAIT_HOST && test_export_sends==1);
+    assert(test_sends==3 && !strcmp(frames[0],"0666000C0006") && !strcmp(frames[1],"0642000C0001") && !strcmp(frames[2],"0657000C0008"));
     storage_tick(NULL); assert(g_sd_phase==SD_WAIT_HOST && !sd_io_allowed());
     test_mounted=0; test_exported=1; test_host=1; storage_tick(NULL);
     assert(g_sd_phase==SD_HOST && !sd_io_begin());
+    test_sends=0;
     assert(ui_set_source_mode(0)==0);
+    assert(test_sends==3 && !strcmp(frames[0],"0666000C0006") && !strcmp(frames[1],"0642000C0000") && !strcmp(frames[2],"0657000C0008"));
     test_host=0; test_mounted=1; storage_tick(NULL);
     assert(g_sd_phase==SD_WAIT_LOCAL && !sd_io_allowed()); /* LUN still attached */
     test_exported=0; storage_tick(NULL);
@@ -237,7 +255,12 @@ int main(void){
     exe = root / "test"
     subprocess.run([os.environ.get("CC", "cc"), "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-g", "-pthread", '-DSD_IO_FAULT_MARKER="' + str(root / "fault") + '"', "-I", str(app),
-                    str(c), str(app / "sdio.c"), "-o", str(exe)], check=True)
-    run_harness(exe, 10)
+                    '-DSD_IO_OWNER_MARKER="' + str(root / "owner") + '"',
+                    "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                    str(c), str(app / "sdio.c"), str(app / "airplay_sender.c"), "-o", str(exe)], check=True)
+    for firmware in (257, 273, 999):
+        (root / "fault").unlink(missing_ok=True)
+        version.write_text(f"MAIN_OS_VER={firmware}\n")
+        run_harness(exe, 10)
 
 print('COMPLETE storage_test.py')   # last line: the runner requires it, so an early clean exit cannot pass

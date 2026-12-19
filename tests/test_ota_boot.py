@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_boot_select import FW_ROOT, QEMU, _have_fw_ash
+from test_boot_select import FW_BASE, FW_ROOT, QEMU, _have_fw_ash
 
 ROOT = Path(__file__).resolve().parents[1]
 PAYLOAD = ROOT / 'payload'
@@ -69,6 +69,8 @@ class BootEnv:
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}',
                         DISKOS_BOOT_SELECT=str(self.rec), DISKOS_SELECTED=str(PAYLOAD / 'diskos-selected'))
         self.verifier = self.ro / 'diskos-verify.sh'
+        self.version = self.root / 'version.in'
+        self.version.write_text(f'MAIN_OS_VER={FW_BASE}\n')
         self.restore_verifier()
         self.key = self.root / 'key.pem'
         self.openssl('ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', self.key)
@@ -79,10 +81,11 @@ class BootEnv:
         self.man = self.root / 'manifest'
         self.man.write_text(f'SHA256={digest(self.embedded)}\nSIZE={self.embedded.stat().st_size}\n')
         text = (PAYLOAD / 'S97diskos_install').read_text()
-        for old, new in (('/opt/diskos/bin/diskos-flashstate', self.helper),
+        # Remap /tmp first: the private paths inserted below can themselves start with /tmp/.
+        for old, new in (('/tmp/', str(self.tmp) + '/'), ('/bin/sh', self.ash),
+                         ('/opt/diskos/bin/diskos-flashstate', self.helper),
                          ('/opt/diskos/mq_ui', self.embedded), ('/usr/data', self.data),
-                         ('/etc/diskos_manifest', self.man), ('/etc/diskos-ota', self.ro),
-                         ('/tmp/', str(self.tmp) + '/'), ('/bin/sh', self.ash)):
+                         ('/etc/diskos_manifest', self.man), ('/etc/diskos-ota', self.ro)):
             text = text.replace(old, str(new))
         self.script = self.root / 'S97'
         self.script.write_text(text)
@@ -99,12 +102,13 @@ class BootEnv:
         subprocess.run(['openssl', *map(str, args)], check=True, capture_output=True, timeout=10)
 
     def restore_verifier(self):
-        self.verifier.write_bytes((PAYLOAD / 'diskos-verify.sh').read_bytes())
+        text = (PAYLOAD / 'diskos-verify.sh').read_text()
+        self.verifier.write_text(text.replace('/etc/product_version/version.in', str(self.version)))
 
-    def bundle(self, name, epoch=2):
+    def bundle(self, name, epoch=2, marker=b'\0diskOS-MainOS: 209 228 240 257 273\n'):
         d = self.upd / name
         d.mkdir()
-        (d / 'mq_ui').write_bytes(self.elf(name.encode()))
+        (d / 'mq_ui').write_bytes(self.elf(name.encode()) + marker)
         shutil.copyfile(self.ro / 'root.pub.pem', d / 'leafpub.pem')
         (d / 'keyauthz').write_text('diskos-keyauthz-v1\nkeyid=test\nkeyepoch=1\nrole=tier-a\n'
                                    f'pubkey_sha256={digest(d / "leafpub.pem")}\n')
@@ -275,6 +279,19 @@ class RetainedBundleTests(unittest.TestCase):
                 self.assertIn('retry', e.log())
                 e.restore_verifier()
                 self.assertEqual(e.run(), before, e.log())
+
+    def test_signed_app_must_include_the_273_port_only_on_273(self):
+        for base, marker, accepted in (
+                (257, b'', True), (273, b'', False),
+                (273, b'\0diskOS-MainOS: 257 2730\n', False),
+                (273, b'\0diskOS-MainOS: 257 273 280\n', True)):
+            with self.subTest(base=base, marker=marker):
+                e = self.make()
+                e.version.write_text(f'MAIN_OS_VER={base}\n')
+                d = e.bundle('pending', marker=marker)
+                expected = (d / 'mq_ui' if accepted else e.embedded).read_bytes()
+                self.assertEqual(e.run(), expected, e.log())
+                self.assertEqual((e.upd / 'active').exists(), accepted)
 
     def test_invalid_signature_and_nul_text_still_reject(self):
         for fault in ('signature', 'nul'):

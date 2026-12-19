@@ -11,7 +11,7 @@
 #define RADIO_CFG_DB_PATH "/usr/data/fiio/db/sysconfig.db"   /* same file radio_cfg.c reads */
 #endif
 
-/* Stock frames (static RE, V2.09..V2.57 tables in radio_cfg.c): tag 0701 = Wi-Fi on, 0700 = Wi-Fi off, value always 0. */
+/* Stock frames (see radio_cfg.c): tag 0701 = Wi-Fi on, 0700 = Wi-Fi off, value always 0. */
 #define WIFI_FRAME_ON  "0701000C0000"
 #define WIFI_FRAME_OFF "0700000C0000"
 

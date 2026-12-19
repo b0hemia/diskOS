@@ -44,7 +44,7 @@ void receiver_get_snapshot(receiver_snapshot *out){
             g_receiver.source_sequence=e.sequence;
         }
         if(g_receiver.phase!=RECEIVER_PENDING_ARM && e.sequence>g_receiver.source_sequence){
-            /* V2.40/V2.57 external wire modes: 8 = Local, 0A = AirPlay. A2 work_mode
+            /* External wire modes: 8 = Local, 0A = AirPlay. A2 work_mode
              * strings and the player's internal enum 6 are not source evidence. */
             receiver_source source=e.mode==8 ? RECEIVER_SOURCE_LOCAL :
                 e.mode==10 ? RECEIVER_SOURCE_AIRPLAY : RECEIVER_SOURCE_UNKNOWN;

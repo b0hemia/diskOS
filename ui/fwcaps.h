@@ -18,7 +18,7 @@ int fw_os_ver(void);
 /* True for firmware generations whose player needs diskOS's runtime LOCALPLAYER init handshake
  * (0666 route + 0657 work-mode, sent once per player generation), and separately for those that
  * need diskOS to mount the SD directly. Both are false for unknown firmware. They are independent
- * capabilities that currently cover the same firmware set (V2.40 and V2.57). */
+ * capabilities that currently cover V2.40, V2.57 and experimental V2.73. */
 int fw_needs_localplayer_init(void);
 int fw_needs_direct_sd_mount(void);
 
@@ -32,7 +32,7 @@ const char *fw_gain_tag(void);
 int fw_custom_peq_writable(void);
 int fw_peq_band_edit(void);   /* V2.57 single-control commands + authoritative DB readback */
 
-/* True where the stock player turns Wi-Fi off at boot when both radios were saved on (V2.57 only). */
+/* True where the stock player turns Wi-Fi off at boot when both radios were saved on. */
 int fw_has_radio_boot_arbitration(void);
 
 /* True where a favourites (0100 type 6) play takes the MY_LOVE.ID of the first track as its start index and
@@ -45,14 +45,18 @@ int fw_fav_play_by_love_id(void);
 int fw_power_key_driveable(void);
 /* 1 = this player takes 0648 (Artist / Album Artist grouping); 0 = unknown firmware, never send it */
 int fw_artist_class_settable(void);
-int fw_folder_jump_settable(void);    /* 0687 = folder jump (V2.28/V2.40/V2.57) */
-int fw_track_display_settable(void);  /* 064d = track display (V2.40/V2.57) */
+int fw_folder_jump_settable(void);    /* 0687 = folder jump */
+int fw_track_display_settable(void);  /* 064d = track display */
 
-/* Initial receiver target only; older/unknown firmware has no qualified contract. */
+/* 06b3 takes a codec index; the player reapplies the saved choice on connect. */
+int fw_bt_codec_selectable(void);
+/* Local, USB DAC, Bluetooth receiving and USB storage share the gadget selector.
+ * AirPlay additionally requires explicit source-change reports on /ui. */
+int fw_source_switch_supported(void);
 int fw_airplay_receiver(void);
-/* Beam interlock (cast_handoff.h local_lock): 0657000C0002 keeps the stock play/pause key from starting the Disc while a song
- * beams. Verified on a V2.57 Disc only. V2.40: static evidence says the same table maps wire mode 2 to NO_WORK_MODE, but it is
- * NOT device-tested and diskOS does not read the key there, so it stays OFF until the V2.40 device check in HANDOFF passes. */
+/* Beam needs both the NO_WORK_MODE interlock and the x2000_key mappings.
+ * Device-tested on V2.57; statically matched on V2.73. A mode table alone
+ * (e.g. V2.40) is insufficient to enable physical receiver controls. */
 int fw_beam_interlock(void);
 
 #endif /* FWCAPS_H */

@@ -162,7 +162,7 @@ int  mdb_playlist_rows(long pid, int *ids, int cap);
 int  mdb_playlist_rows_get(const int *ids, int n, mdb_srow_t *out, unsigned char *flags);
 int mdb_sysconfig_play_mode(void);                                 /* the player's saved PLAY_MODE 0..4, -1 unreadable */
 int mdb_sysconfig_bt_codec(void);                                  /* stock BT_CODEC 0..4, -1 unreadable */
-int  ui_play_plan(mdb_plan_t *plan, int song_id);   /* main.c: play song_id through the plan (1 = sent) */
+int  ui_play_plan(mdb_plan_t *plan, int song_id);   /* main.c: play song_id through the plan (1 = accepted) */
 int  mdb_artist_class_type(void);                          /* player Artist grouping: 0 ARTIST, 1 album artist, -1 unknown */
 void mdb_set_artist_mode(int album_artist);                 /* Artists view: 0 = by ARTIST (collabs split), 1 = by album artist */
 int  mdb_artist_mode(void);

@@ -1,6 +1,6 @@
 # A tour of diskOS 1.2.3
 
-diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. The available player controls differ on V2.09, V2.28, V2.40, and V2.57; unavailable firmware-specific controls say "Not on this firmware". AirPlay Receiving is offered on V2.40 and V2.57 only.
+diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. Available controls vary by firmware; unavailable controls say "Not on this firmware". V2.73 support is experimental.
 
 [Home](../README.md) | [Install](INSTALL.md) | [Docs](README.md)
 
@@ -50,7 +50,7 @@ Wi-Fi, Bluetooth, EQ, Search, Rescan, and Source are the initial tiles. The othe
 
 ### Volume
 
-Press a volume key to change the level when that key action is set to Adjust Volume; the on-screen volume display appears with the new value. Drag its arc to set a level; it closes by itself shortly after the last change. Audio > Max Volume caps the value sent to the player. Volume key press, double press, and long press actions can be changed on V2.57.
+Press a volume key to change the level when that key action is set to Adjust Volume; the on-screen volume display appears with the new value. Drag its arc to set a level; it closes by itself shortly after the last change. Audio > Max Volume caps the value sent to the player. Volume key press, double press, and long press actions can be changed on V2.57 and V2.73.
 
 <table>
 <tr>
@@ -121,7 +121,7 @@ If Wi-Fi is off, tap Wi-Fi settings to connect. Use Search again to refresh the 
 
 AirPlay PIN pairing uses a keypad on the Disc; enter the digits shown by the receiver and tap Pair. Successful pairing is remembered. If pairing fails before PIN entry, Beam keeps the failure on screen so you can try again. After a PIN or verification failure, Forget pairing clears the saved pairing before retrying. Password-protected AirPlay 1 receivers are not supported.
 
-While you beam, the Disc stays quiet. Play, pause, skip, seek, volume keys and the volume dial act on the receiver. On V2.57, the physical play/pause key also pauses and resumes the Cast or AirPlay receiver when the key reader is available, without starting local playback. Other firmware keeps its previous key behavior. A press early in the handoff can cancel it. Now Playing says "Beaming to" with its name, or "Paused -" with its name when paused. Before starting, set all three volume-key actions (Press, Double Press and Long Press) to Adjust Volume under Settings > Controls. If they need changing, the picker explains this before listing devices and its Controls button opens that category directly. You cannot change them to Switch Track during Beam.
+While you beam, the Disc stays quiet. Play, pause, skip, seek, volume keys and the volume dial act on the receiver. On V2.57 and V2.73, the physical play/pause key also pauses and resumes the Cast or AirPlay receiver when the key reader is available, without starting local playback. Other firmware keeps its previous key behavior. A press early in the handoff can cancel it. Now Playing says "Beaming to" with its name, or "Paused -" with its name when paused. Before starting, set all three volume-key actions (Press, Double Press and Long Press) to Adjust Volume under Settings > Controls. If they need changing, the picker explains this before listing devices and its Controls button opens that category directly. You cannot change them to Switch Track during Beam.
 
 Compatible AirPlay receivers show the track's cover, title, artist and progress. TV remotes can play, pause and skip to the next or previous track where supported. Cast and AirPlay covers update with the track; Beam waits up to 15 seconds for a cover that is not ready when playback starts.
 
@@ -137,7 +137,7 @@ Remote sessions hold off idle shutdown while in use. The sleep timer ends remote
 
 ### AirPlay Receiving
 
-On V2.40 and V2.57, choose AirPlay Receiving as a source (Quick Settings > Source, or Settings > Network > Audio Source), then pick SNOWSKY DISC on your iPhone or Mac. The Disc must be on Wi-Fi. The row is hidden on V2.09 and V2.28.
+On V2.40, V2.57 and V2.73, choose AirPlay Receiving as a source (Quick Settings > Source, or Settings > Network > Audio Source), then pick SNOWSKY DISC on your iPhone or Mac. The Disc must be on Wi-Fi. The row is hidden on V2.09 and V2.28.
 
 The receiving view follows your theme and shows the track, artist and cover the sender provides. Use previous, play/pause and next to control playback. When the sender provides usable timing, Now Playing shows progress or elapsed and remaining time, depending on the theme. Timing stays hidden when it is unavailable.
 
@@ -304,16 +304,16 @@ Audio controls equalization, DAC options and output limits. SPDIF Output is avai
 
 ### Settings: Network
 
-Switch a radio on its row, tap the row to open it, rescan, and tap a listed device or network. Bluetooth Codec is available on V2.57; older bases say "Not on this firmware". Further taps are disabled while a radio starts. USB DAC makes the Disc a sound card for a computer. USB Storage gives the computer the card: eject it safely before returning to Local Playback.
+Switch a radio on its row, tap the row to open it, rescan, and tap a listed device or network. Bluetooth Codec is available on V2.57 and V2.73; older bases say "Not on this firmware". Further taps are disabled while a radio starts. USB DAC makes the Disc a sound card for a computer. USB Storage gives the computer the card: eject it safely before returning to Local Playback.
 
 | Row | Action and default |
 |---|---|
 | Wi-Fi | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, connection, and saved-network details. |
 | Bluetooth | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, pairing, connection, and device details. |
-| Bluetooth Codec | SBC by default; V2.57 offers AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
+| Bluetooth Codec | SBC by default; V2.57 and V2.73 offer AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
 | Device name | The Disc's network name (letters, digits and hyphens, up to 32 characters, starting and ending with a letter or digit) and the name Beam shows to receivers. Applies after a restart; needs a full flash of 1.2.2 or later. Reset this name returns to the stock default. |
 | Bluetooth name | The name other Bluetooth devices see (printable ASCII, up to 32 characters and nine words). Reset this name returns to SNOWSKY DISC. A pending change applies when Bluetooth is available. |
-| Audio Source | Open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40 and V2.57), USB DAC, or USB Storage. Local Playback is the usual music mode. |
+| Audio Source | Open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40, V2.57 and V2.73), USB DAC, or USB Storage. Local Playback is the usual music mode. |
 
 ### Settings: Display
 
@@ -383,9 +383,9 @@ Display controls appearance and idle behavior. Changing theme or text size redra
 | Row | Action and default |
 |---|---|
 | Quick Settings | Open the tile picker and optional playback-control row. Choose up to six tiles, or five with playback controls; the picker shows the selected count and available capacity. Beam starts hidden. |
-| Vol Keys: Press | Adjust Volume by default; on V2.57 a single press can instead Switch Track. |
-| Vol Keys: Double Press | Adjust Volume by default; on V2.57 a double press can instead Switch Track. |
-| Vol Keys: Long Press | Adjust Volume by default; on V2.57 a hold can instead Switch Track. |
+| Vol Keys: Press | Adjust Volume by default; on V2.57 and V2.73 a single press can instead Switch Track. |
+| Vol Keys: Double Press | Adjust Volume by default; on V2.57 and V2.73 a double press can instead Switch Track. |
+| Vol Keys: Long Press | Adjust Volume by default; on V2.57 and V2.73 a hold can instead Switch Track. |
 | Back-swipe | 60 pixels by default; drag from 30 to 120 pixels to change the needed travel. |
 
 ### Settings: Battery & Power
@@ -516,6 +516,10 @@ Keep or Go back when asked. An update that fails its startup or health checks ro
 Allow diskOS Updates can stop downloads on the Disc. Turning it off with a staged update offers
 Discard or Cancel. An install without a key reports that updates are unsupported.
 
+On V2.73 the signed app must also declare support for that firmware. A release
+without the port is refused before restart. To update FiiO firmware instead,
+use the stock UI; that replaces diskOS.
+
 At startup, a light splits into two spectra across the disc, the diskOS wordmark appears
 in the hub, and the hub opens to reveal the interface. The animation lasts about 2.4 seconds
 and its glow follows the current theme's accent. The wordmark uses Archivo, matching the
@@ -525,7 +529,7 @@ The stock player handles the physical power button: one press blanks the display
 
 When the sleep timer shuts the Disc down, or it powers off after being idle, with the screen on, the screen closes into the disc. A light travels once round the ring while the card is saved safely, and the screen fades to black when done. If saving cannot finish, the screen comes back. When the player announces a power-key shutdown, diskOS stops new card work, stops cover helpers and image previews, and attempts to drain and flush pending work before the player turns off. It joins a shutdown already in progress. It cannot guarantee flushing finishes before stock shutdown. If the player restarts, card access resumes and the library is checked again. Announcement behavior on every older firmware remains unverified. The charging icon follows the stock player's charging report and disappears when full; idle power-off does not run while charging, with AirPlay Receiving or Bluetooth Receiving selected, or using USB DAC or USB Storage. These idle holds do not cancel an explicit sleep-timer shutdown.
 
-The physical play/pause button controls local playback through the stock player. While beaming on V2.57, it pauses and resumes the Cast or AirPlay receiver when the key reader is available; other firmware keeps its previous key behavior. The Volume Up and Volume Down keys adjust volume by default, or switch tracks according to the V2.57 Vol Keys settings. The separate Screensaver, Screen Off, Sleep Timer, and Idle Power-off choices control later idle behavior. For USB Storage, eject the card safely on the computer before changing modes; diskOS can refuse the switch when card ownership is uncertain.
+The physical play/pause button controls local playback through the stock player. While beaming on V2.57 and V2.73, it pauses and resumes the Cast or AirPlay receiver when the key reader is available; other firmware keeps its previous key behavior. The Volume Up and Volume Down keys adjust volume by default, or switch tracks according to the Vol Keys settings. The separate Screensaver, Screen Off, Sleep Timer, and Idle Power-off choices control later idle behavior. For USB Storage, eject the card safely on the computer before changing modes; diskOS can refuse the switch when card ownership is uncertain.
 
 ### Limits
 
@@ -546,7 +550,7 @@ in the stock player. diskOS checks briefly for a missed track advance while the 
 is lit and checks once on wake, but advancing from one mono Opus file to another can
 still leave the previous track on screen.
 
-On V2.57, Wi-Fi can still be delayed or turned off after a restart when Bluetooth is saved on.
+On V2.57 and V2.73, Wi-Fi can still be delayed or turned off after a restart when Bluetooth is saved on.
 If Wi-Fi is off, turn it on in Settings > Network > Wi-Fi; if it shows no IP, reconnect there.
 
 Beam: Cast and AirPlay receivers must be on the same Wi-Fi and may not appear on guest networks. Format limits are listed under Beam. Cast control messages are encrypted, but the Disc does not check the receiver's identity. Music and artwork are sent over plain HTTP on your local network. Use a network you trust.

@@ -55,11 +55,16 @@ The embedded stock decoder also needs two external inputs, supplied by the build
   <https://ffmpeg.org/releases/ffmpeg-4.2.2.tar.xz>, SHA-256
   `cb754255ab0ee2ea5f66f8850e1bd6ad5cac1cd855d0a2f4990fb8c668b0d29c`.
   The build checks this pin and extracts public headers only; it does not compile FFmpeg.
-- `STOCK_SYSROOT`: your own extracted stock V2.57 root filesystem, containing
+- `STOCK_SYSROOT`: your own extracted stock V2.57 or V2.73 root filesystem, containing
   `lib/ld-linux-mipsn8.so.1`, `lib/libc.so.6`, and `usr/lib/libav{format,codec,util}.so.*`.
   Stock binaries are not supplied in this source tree. The helper links against these
   stock libraries. It also requires `mipsel-linux-gnu-gcc` and `mipsel-linux-gnu-strip`
   on PATH (override with `STOCK_CC` and `STOCK_STRIP`).
+
+For the Disc's touchscreen, use Linux UAPI headers that keep `struct input_event`
+at 16 bytes on MIPS32, including when libc uses 64-bit time. The UI build rejects
+a mismatched layout rather than shipping a binary that cannot read touch events.
+Building the UI for V2.73 does not enable V2.73 in the USB installer.
 
 From the public `ui/` directory, with its bundled `third_party/`, `tools/` and `lvgl/`:
 

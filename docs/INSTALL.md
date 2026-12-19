@@ -482,6 +482,7 @@ written even when the writer fails closed.
 | **E2xx** | Firmware extraction and image build |
 | E201-E226 | Unsafe archive, OTA manifest, decrypt, rootfs, version, payload, hash, or firmware-base problem. E221/E224/E225 mean the firmware is not an unmodified supported version; install and build cannot override them |
 | E230-E250 | Squashfs extraction/build, size, validation, filesystem, symlink, partition, or variant problem |
+| E232 | The rebuilt image failed a content check, such as a changed boot script or missing launcher. Do not flash it. Use the complete installer and the matching unmodified stock firmware. |
 | E234 | Build filesystem could not be verified as case-sensitive, or scratch-volume setup failed; see the accompanying message |
 | **E3xx** | Host-side flashing |
 | E301 / E302 | Missing or truncated result; outcome unknown |

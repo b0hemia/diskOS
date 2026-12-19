@@ -15,11 +15,15 @@ config_test: ../config.c config_test.c ../config.h
 playstate_test: ../playstate.c playstate_test.c ../playstate.h
 	$(CC) $(CFLAGS) -I.. ../playstate.c playstate_test.c -o $@
 
+ipc_metadata_test: ipc_metadata_test.c ../ipc.c ../ipc.h ../jsmn.h ../fwcaps.c ../fwcaps.h ../track_path.h
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -I.. ipc_metadata_test.c ../fwcaps.c -Wl,--gc-sections -pthread -lrt -o $@
+
 .PHONY: run clean
-run: config_test playstate_test
+run: config_test playstate_test ipc_metadata_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
+	./ipc_metadata_test
 
 clean:
-	rm -f config_test playstate_test
+	rm -f config_test playstate_test ipc_metadata_test

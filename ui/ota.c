@@ -559,6 +559,7 @@ static int dl_file(const ota_paths_t *p, const char *tag, const char *asset, int
 
 /* ---------------------------------------------------------------- verify */
 static int reject_class(const char *out){
+    if(strstr(out, "binary: incompatible MainOS")) return OTA_E_INCOMPATIBLE;
     if(strstr(out, "signature invalid") || strstr(out, "substituted key") || strstr(out, "bad magic") || strstr(out, "role '")) return OTA_E_SIG;
     if(strstr(out, "downgrade") || strstr(out, "revoked key")) return OTA_E_OLDER;
     return OTA_E_BAD;
@@ -818,6 +819,7 @@ const char *ota_err_text(int code){
     case OTA_E_SIG: return "Update rejected - not signed by diskOS";
     case OTA_E_OLDER: return "Update refused - older than what you have";
     case OTA_E_BAD: return "Update rejected - the download is damaged";
+    case OTA_E_INCOMPATIBLE: return "This diskOS release does not support your FiiO firmware.";
     case OTA_E_REJECTED: return "Update refused - this version was rolled back on this device";
     default: return "Couldn't save the update. Try again.";
     }

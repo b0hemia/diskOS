@@ -11,7 +11,7 @@
 #define RADIO_CFG_DB_PATH "/usr/data/fiio/db/sysconfig.db"   /* same file radio_cfg.c reads */
 #endif
 
-/* Stock frames (static RE, V2.09..V2.57 tables in radio_cfg.c): tag 06c1 = BT on, 06c0 = BT off, value always 0. */
+/* Stock frames (see radio_cfg.c): tag 06c1 = BT on, 06c0 = BT off, value always 0. */
 #define BT_FRAME_ON  "06c1000C0000"
 #define BT_FRAME_OFF "06c0000C0000"
 

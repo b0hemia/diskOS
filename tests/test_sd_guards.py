@@ -372,6 +372,14 @@ class InstallHookOutcomeTests(unittest.TestCase):
         self.assertIn('BUILD=trial', (self.runtime / '.diskos_run').read_text())
         self.assertFalse((self.data / 'mq_ui.rejected').exists())
 
+    def test_trial_without_a_publishable_run_record_boots_stock(self):
+        self.signed_trial()
+        (self.runtime / '.diskos_run').mkdir()
+        log = self.run_worker()
+        self.assertIn('verified -> trial boot 1', log)
+        self.assertFalse((self.runtime / '.diskos_ready').exists())
+        self.assertIn('stock UI will run', log)
+
     def test_no_verified_build_falls_back_to_stock(self):
         log = self.run_worker()
         self.assertIn('final outcome -> stock UI will run', log)

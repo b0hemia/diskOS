@@ -2,6 +2,7 @@
 #include "ui_wake.h"
 /* Copyright (C) 2026 diskOS contributors */
 #include "ipc.h"
+#include "fwcaps.h"
 #include "receiver.h"
 #include "path_nosymlink.h"
 #include <stdio.h>
@@ -616,28 +617,48 @@ static void adopt_begin_locked(void){
     g_receiver_meta.generation=g_generation; g_receiver_meta.session_revision=++g_receiver_session;
 }
 
-static int parse_a2(const char*payload,int len){
-    jsmn_parser p; jsmntok_t tk[64];
+static int parse_a2(const char*payload,int len,int version){
+    jsmntok_t tk[64], st[96];
     static char repaired[8192], song[8192];
-    jsmntok_t st[96]; int nt, n2=0, v;
-    /* An id-first song object identifies the stock layout. A recognized but
-     * malformed/ambiguous frame must never fall through to permissive JSON. */
-    const char *stock_head="{\"song\":\"{\\\"id\\\":";
-    int head_len=(int)strlen(stock_head);
-    if(len>=head_len && !memcmp(payload,stock_head,head_len)){
-        int normalized=stock_a2_normalize(payload,len,repaired,sizeof repaired);
-        if(!normalized) return 0;
-        payload=repaired; len=normalized;
+    int nt, n2=0, v;
+    /* V2.73 serializes both layers as JSON (mq_player 0x50a65c). A status
+     * reply puts state last, and folder tracks may include dir_pos. Validate
+     * both objects by key instead of rewriting their already escaped strings. */
+    if(version==273){
+        nt=receiver_object(payload,len,tk,64);
+        if(!nt) return 0;
+        v=find_val(payload,tk,nt,"song");
+        if(v>=0){
+            if(tk[v].type!=JSMN_STRING) return 0;
+            int decoded=receiver_text(payload+tk[v].start,tk[v].end-tk[v].start,song,sizeof song);
+            if(decoded<0) return 0;
+            if(decoded){
+                n2=receiver_object(song,decoded,st,96);
+                if(!n2) return 0;
+                int path=find_val(song,st,n2,"song_file_path");
+                if(path>=0 && st[path].type!=JSMN_STRING) return 0;
+            }
+        }
+    } else {
+        /* Legacy snprintf reports may contain raw quotes. Never fall through
+         * to permissive JSON for a malformed or ambiguous id-first layout. */
+        const char *stock_head="{\"song\":\"{\\\"id\\\":";
+        int head_len=(int)strlen(stock_head);
+        if(len>=head_len && !memcmp(payload,stock_head,head_len)){
+            int normalized=stock_a2_normalize(payload,len,repaired,sizeof repaired);
+            if(!normalized) return 0;
+            payload=repaired; len=normalized;
+        }
+        jsmn_parser p; jsmn_init(&p);
+        nt=jsmn_parse(&p,payload,len,tk,64);
+        if(nt<1) return 0;
+        v=find_val(payload,tk,nt,"song");
+        if(v>=0 && tk[v].type==JSMN_STRING && (tk[v].end-tk[v].start)>2){
+            int decoded=unescape(payload+tk[v].start,tk[v].end-tk[v].start,song,sizeof song);
+            jsmn_init(&p);
+            if(decoded<0 || (n2=jsmn_parse(&p,song,decoded,st,96))<0) return 0;
+        }
     }
-    jsmn_init(&p);
-    nt=jsmn_parse(&p,payload,len,tk,64);
-    v=nt>0 ? find_val(payload,tk,nt,"song") : -1;
-    if(v>=0 && tk[v].type==JSMN_STRING && (tk[v].end-tk[v].start)>2){
-        int decoded=unescape(payload+tk[v].start,tk[v].end-tk[v].start,song,sizeof song);
-        jsmn_parser p2; jsmn_init(&p2);
-        n2=decoded>=0 ? jsmn_parse(&p2,song,decoded,st,96) : -1;
-    }
-    if(nt<1 || n2<0) return 0;
     if(n2>0 && (st[0].type!=JSMN_OBJECT || st[0].start!=0 || st[0].end!=(int)strlen(song))) return 0;
     /* A truncated title cannot be used as eligibility evidence. Reject before publication. */
     if(n2>0){
@@ -695,7 +716,7 @@ static int parse_a2(const char*payload,int len){
             if(sv>=0){
                 int decoded=unescape(song+st[sv].start, st[sv].end-st[sv].start, t_path, sizeof t_path);
                 if(decoded<0 || decoded>=(int)sizeof g_state.path){ path_long=1; accepted=0; }   /* never confirms a session; still published as unavailable below */
-                else if(t_path[0]) have_path=1;
+                else if(t_path[0] && (version!=273 || strcmp(t_path,"(null)"))) have_path=1;
             }
             sv=find_val(song,st,n2,"song_duration_time"); if(sv>=0) t_dur=tok_long(song,&st[sv]);
             sv=find_val(song,st,n2,"song_sample_rate");   if(sv>=0) t_sr=(int)tok_long(song,&st[sv]);
@@ -1008,7 +1029,7 @@ static void parse_frame(const char*buf,int n){
         pthread_mutex_lock(&g_recov_mu);
         unsigned generation=g_generation; int pending=g_rx_reopen;
         pthread_mutex_unlock(&g_recov_mu);
-        int accepted=parse_a2(buf+8, n-8);
+        int accepted=parse_a2(buf+8, n-8, fw_os_ver());
         pthread_mutex_lock(&g_recov_mu);
         if(complete && accepted && !pending && !g_rx_reopen && generation==g_generation){
             g_confirmed=1;

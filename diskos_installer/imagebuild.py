@@ -446,7 +446,8 @@ _BOOT_DECISION_FILES = (
     (_LAUNCHER.lstrip("/"), "diskos-launch"),
     ("opt/diskos/bin/diskos-flashstate", "diskos-flashstate"),
 )
-_IF_LINE = "if " + _SELECT_LINE + " && [ -f /tmp/.diskos_ready ] && [ -f /usr/data/mq_ui ] && [ -f /usr/data/mq_player ]"
+_READY = _SELECT_LINE + " && [ -f /tmp/.diskos_ready ] && [ -f /usr/data/mq_ui ] && [ -f /usr/data/mq_player ]"
+_IF_LINE = "if " + _READY
 _OTA_BRANCH = (
     _OTA_BRANCH_BEGIN +
     _IF_LINE + " && diskos_ota_build; then\n"
@@ -516,6 +517,55 @@ _BLOCK = (
 # reviewed entry here.
 KNOWN_FIIO_INIT_SHA256 = {"ad8455ad0a3d9577260419a06ad2e0802c24bc6bb8e9ed4b64637b7bd968ccf2"}
 
+# V2.73 tracks child PIDs and uses PLAYER_BINARY --app for SD apps. Keep that
+# path stock; only the initial supervised pair can use the diskOS override.
+# Start the verified launcher directly, not the old background shell function:
+# its exec preserves PID_UI so stock can still supervise and stop the actual UI.
+_INIT_273_SHA256 = "1bb422dce84551ca449e7e76a3993eb45e2e745b48b1be49d99605284d04adbb"
+_START_273 = (
+    "start_fiio() {\n"
+    "    local startup_reason=${1:-boot}\n"
+    '    if [ "$startup_reason" = boot ] && [ -z "$PID_UI" ] && ' + _READY + "; then\n"
+    "        local ota=0\n"
+    "        if [ -f /tmp/.diskos_run ]; then\n"
+    "            ota=1\n"
+    '            ( : > /tmp/.diskos_launch_token && FIIO_UI_STARTUP_REASON="$startup_reason" exec ' + _LAUNCH_RUN + " ) &\n"
+    "        else\n"
+    '            FIIO_UI_STARTUP_REASON="$startup_reason" /usr/data/mq_ui &\n'
+    "        fi\n"
+    "        PID_UI=$!\n"
+    "        sleep 2\n"
+    "        /usr/data/mq_player &\n"
+    "        PID_PLAYER=$!\n"
+    '        if [ "$ota" = 1 ]; then\n'
+    "            local left=" + str(_STARTUP_BOUND_SECS - 2) + "\n"
+    '            while [ "$left" -gt 0 ] && [ ! -f /tmp/.diskos_launched ] && kill -0 "$PID_UI" 2>/dev/null; do\n'
+    "                sleep 1\n"
+    "                left=$((left - 1))\n"
+    "            done\n"
+    "            rm -f /tmp/.diskos_launch_token\n"
+    '            if [ "$left" = 0 ] && [ ! -f /tmp/.diskos_launched ]; then\n'
+    '                case "$(readlink /proc/$PID_UI/exe 2>/dev/null)" in\n'
+    "                    /usr/bin/mq_ui|/opt/diskos/mq_ui) ;;\n"
+    '                    *) kill -KILL "$PID_UI" 2>/dev/null ;;\n'
+    "                esac\n"
+    "            fi\n"
+    "        fi\n"
+    "    else\n"
+)
+
+
+def _patch_init_273(script):
+    # The pinned production script has a debug-only /usr/data launch in both
+    # places. Remove it: a failed first start must restart the stock pair.
+    player = script.index("PLAYER_BINARY=mq_player\n")
+    setup = script.index("if mkdir -p -m 0700", player)
+    start = script.index("start_fiio() {\n", setup)
+    stock = script.index('        FIIO_UI_STARTUP_REASON="$startup_reason" mq_ui &\n', start)
+    return (script[:player] + _GUARD_PATH_LINE + "\n" + _NAMES_PATH +
+            "PLAYER_BINARY=mq_player\n" + script[setup:start] + _START_273 + script[stock:])
+
+
 # The only forms in which a patched script may mention the diskOS (/usr/data) binaries, after strip().
 _USR_DATA_ALLOWED = (
     'PROCESS_MQ_UI="/usr/data/mq_ui"',
@@ -531,7 +581,7 @@ def _validate_boot_hook(fi):
     """Sanity-check a PATCHED fiio_init.sh (bytes or str). Raises BuildError (E232).
 
     This is NOT the safety proof and does not claim to establish shell control flow. The guarantee is:
-    _patch_fiio_init only ever patches the one pinned stock script (KNOWN_FIIO_INIT_SHA256, raw bytes), and
+    _patch_fiio_init only ever patches pinned stock scripts (SHA-256 of raw bytes), and
     the output image must contain exactly the bytes that patch produced (checked by the caller). These
     checks catch gross corruption early and with a readable message: strict UTF-8, no carriage returns,
     exactly one patch, the SD-guard PATH export first, the generated block intact, and no mention of the
@@ -548,6 +598,13 @@ def _validate_boot_hook(fi):
     # command into a comment. The known script has none, so any CR is corruption.
     if "\r" in fi:
         bad("contains a carriage return")
+    if "start_fiio() {" in fi:
+        if (fi.count(_START_273) != 1 or fi.count("start_fiio() {") != 1
+                or fi.count(_GUARD_PATH_LINE + "\n" + _NAMES_PATH + "PLAYER_BINARY=mq_player\n") != 1
+                or fi.index(_GUARD_PATH_LINE) > fi.index(_START_273)
+                or "/usr/data/mq_" in fi.replace(_START_273, "")):
+            bad("invalid V2.73 supervised launch")
+        return
     if fi.count("diskOS override") != 1:
         bad("does not contain exactly one diskOS boot-hook patch")
     g = fi.find(_GUARD_PATH_LINE)
@@ -615,8 +672,7 @@ def _check_decision_file(path, payload_path, name, fs=None, mode=0o755):
 
 
 def _check_boot_script_output(actual, expected):
-    """The output-image check for the boot script, on RAW BYTES: sanity checks, then exact equality with
-    the bytes the build wrote (which _patch_fiio_init only ever derives from the one pinned script)."""
+    """Check the boot script against the exact bytes derived from the pinned input."""
     _validate_boot_hook(actual)
     if actual != expected:
         raise BuildError("repacked image: fiio_init.sh differs from the patched script the build wrote - "
@@ -627,6 +683,8 @@ def _patched_boot_bytes(raw):
     """Derive the boot hook from pinned raw bytes, independent of storage."""
     import hashlib
     sha = hashlib.sha256(raw).hexdigest()
+    if sha == _INIT_273_SHA256:
+        return _patch_init_273(raw.decode("utf-8")).encode("utf-8")
     if sha not in KNOWN_FIIO_INIT_SHA256:
         raise BuildError(f"fiio_init.sh (sha256 {sha[:12]}...) is not the stock boot script the diskOS boot "
                          "hook was built and tested against - refusing to patch this firmware.", code="E223")

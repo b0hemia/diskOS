@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "sqlite3.h"
 
-int ctl_supported_ver(int os_ver){ return os_ver == 257; }
+int ctl_supported_ver(int os_ver){ return os_ver == 257 || os_ver == 273; }
 
 /* ---- rotation ---------------------------------------------------------------------------------------------------- */
 /* Stock value -> clockwise degrees (mq_ui 0x420e24: value 0,1,2,3 -> lv rotation 2,3,0,1). */

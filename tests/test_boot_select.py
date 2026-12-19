@@ -40,7 +40,8 @@ QEMU = shutil.which('qemu-mipsel-static')
 RELEASED = 0xF6EFE127     # live V2.40 read, all keys released (bit 13 high)
 HELD = 0xF6EFC127         # the same with bit 13 low = Vol-Up held
 FW_BUSYBOX_MD5 = {'209': 'e6b2bb328e1c08238878991c0aae062d', '228': 'c1af60e81cea22b040b957c00404de9e',
-                  '240': '5d8a5e60ee7d40002fe70f43228596cb', '257': '8651f07f6387df9f10a22a73f0f9450f'}
+                  '240': '5d8a5e60ee7d40002fe70f43228596cb', '257': '8651f07f6387df9f10a22a73f0f9450f',
+                  '273': '48741a7b6cd85808be47e47088f45773'}
 FW_APPLETS = ('mkdir', 'rm', 'mv', 'cat')
 PROBE_SRC = Path(__file__).resolve().parents[1] / 'ui' / 'tools' / 'diskos_bootprobe.c'
 _HOST_PROBE = None

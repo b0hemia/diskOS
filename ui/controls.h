@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
-/* Screen rotation and volume-key actions, on top of the stock V2.57 player's own backends.
+/* Screen rotation and volume-key actions, on top of the stock player's own backends.
  *
  * Stock facts (V2.57):
  *   Screen rotation: SYSCONFIG.SCREEN_ROT (CFG[31]) is set by player tag 0646 (handler 0x4f1978: stores the first
@@ -22,7 +22,8 @@ typedef enum { CTL_KEY_SINGLE, CTL_KEY_DOUBLE, CTL_KEY_LONG, CTL_KEY_N } ctl_key
 enum { CTL_ACT_TRACK = 0, CTL_ACT_VOLUME = 1 };
 typedef enum { CTL_DO_TRACK, CTL_DO_VOLUME } ctl_effect_t;
 
-/* Firmware gate: the tags/handlers above are RE-verified on V2.57 only (other firmware: never send). */
+/* V2.73 keeps the same fields and values: 0646 -> 0x533ac8, 0820/21/22 ->
+ * 0x533bec/0x533c80/0x533d14. The dispatcher at 0x526754 still tests for 1. */
 int  ctl_supported_ver(int os_ver);
 int  ctl_supported(void);
 

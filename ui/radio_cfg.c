@@ -100,6 +100,10 @@ radio_saved_t radio_cfg_read(void){ return radio_cfg_read_path(RADIO_CFG_DB_PATH
 /* Firmware capability table. Handler VAs are mq_player addresses from the design (tag -> handler also re-resolved
  * with tools/fw_tag_handler.py). EVERY row is static RE only: nothing here has been exercised on a Disc.
  * Handlers (BT off/on, Wi-Fi off/on) and persistence evidence per row:
+ *   V2.73  06c0 0x532dc0  06c1 0x532e8c  0700 0x533b50  0701 0x533b0c
+ *          Both on: 0x52d628..0x52d6cc clears Wi-Fi and saves key 40=0.
+ *          Wi-Fi on saves key 40 only on success (0x52e1f0); off saves immediately.
+ *          BT updates RAM at 0x887936, saved as key 41 by 0x529f00.
  *   V2.57  06c0 0x4f0dcc  06c1 0x4f0e98  0700 0x4f1a00  0701 0x4f19bc
  *          Wi-Fi: off saves key 40=0 in the handler (0x4f1a00-0x4f1a28); on saves key 40=1 only after a successful
  *          async bring-up (callback 0x4ed050, save at 0x4ed078-0x4ed088) -> persists_now = 1.
@@ -120,6 +124,7 @@ static const radio_fw_caps_t TABLE[] = {
     { 228, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  0,       0,     0,      RADIO_UV_WIFI_PERSIST | RADIO_UV_BOOT_RULE },
     { 240, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  1,       0,     0,      0 },
     { 257, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  1,       0,     1,      0 },
+    { 273, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  1,       0,     1,      0 },
 };
 
 const radio_fw_caps_t *radio_fw_caps(int ver){

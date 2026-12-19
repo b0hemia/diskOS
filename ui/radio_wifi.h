@@ -8,8 +8,8 @@
  * Frames: 0701000C0000 = on, 0700000C0000 = off (the TAG selects, the value is zero, never ...0001).
  *
  * Per firmware (radio_fw_caps_t.wifi_persists_now, static RE, UNVERIFIED on a Disc):
- *   persists_now = 1 (V2.40 on+off immediately; V2.57 off immediately, on only after its asynchronous bring-up
- *     succeeds): the command is sent and diskOS writes NOTHING. A diskOS write would falsely complete a V2.57
+ *   persists_now = 1 (V2.40 on+off immediately; V2.57/V2.73 off immediately, on only after asynchronous bring-up
+ *     succeeds): the command is sent and diskOS writes NOTHING. A diskOS write would falsely complete an async
  *     enable that later fails. Result PENDING; completion is observed later from the saved value / player report.
  *   persists_now = 0 (V2.28, V2.09: the handlers change RAM without an immediate save): command FIRST, then the
  *     narrow UPDATE, the radio_bt order, for the same reason (a DB-only write is undone by a shutdown save of RAM;
