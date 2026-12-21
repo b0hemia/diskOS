@@ -1,39 +1,19 @@
-# Third-party libraries bundled in a self-built onefile
+# Third-party libraries in the Linux onefile
 
-> **Scope:** this applies to a Linux self-contained PyInstaller onefile built
-> with `build/build.sh`. Linux/macOS source release tarballs use your system
-> Python; the Windows package bundles Python and has a separate inventory in
-> [`../build/WINDOWS_FROZEN_DEPENDENCIES.md`](../build/WINDOWS_FROZEN_DEPENDENCIES.md).
-> See [`../NOTICE.md`](../NOTICE.md) for the release-specific obligations.
->
-> The Linux onefile inventory contains CPython plus **~90 native shared libraries**
-> from the CPython, Tkinter, pycryptodome and pyusb dependency chains. The table
-> lists the principal permissive families with verbatim texts in
-> [`bundled/`](bundled/); it is not a complete manifest. Collection varies with
-> the build host. Map each extracted shared object to its distribution package
-> before redistributing your build. The GUI chain includes **libudev (LGPL-2.1)**
-> and **FreeType (FTL/GPL dual)**; their obligations apply alongside the table.
+The x86-64 package includes the notices below, the exact build's package
+copyright files under `licenses/linux-runtime/`, and
+`linux-onefile-inventory.json`. See
+[the Linux inventory recipe](../build/ONEFILE_DEPENDENCIES.md) for the collection
+and staging rules. Windows has a [separate inventory](../build/WINDOWS_FROZEN_DEPENDENCIES.md).
 
-| Bundled library (`.so`) | License | Text |
-|---|---|---|
-| `libcrypto.so.3` (OpenSSL 3) | Apache-2.0 | [`bundled/libcrypto.copyright.txt`](bundled/libcrypto.copyright.txt) |
-| `libbrotlicommon.so.1`, `libbrotlidec.so.1` (Brotli) | MIT | [`bundled/libbrotli.copyright.txt`](bundled/libbrotli.copyright.txt) |
-| `libbsd.so.0` | BSD-2/3-Clause, ISC, etc. | [`bundled/libbsd.copyright.txt`](bundled/libbsd.copyright.txt) |
-| `libbz2.so.1.0` (bzip2) | bzip2 (BSD-style) | [`bundled/libbz2.copyright.txt`](bundled/libbz2.copyright.txt) |
-| `libcap.so.2` | BSD-3-Clause OR GPL-2.0-only (used under BSD) | [`bundled/libcap.copyright.txt`](bundled/libcap.copyright.txt) |
-| `libX11.so.6` | MIT/X11 | [`bundled/libX11.copyright.txt`](bundled/libX11.copyright.txt) |
-| `libXau.so.6` | MIT/X11 | [`bundled/libXau.copyright.txt`](bundled/libXau.copyright.txt) |
-| `libXdmcp.so.6` | MIT/X11 | [`bundled/libXdmcp.copyright.txt`](bundled/libXdmcp.copyright.txt) |
-| `libXext.so.6` | MIT/X11 | [`bundled/libXext.copyright.txt`](bundled/libXext.copyright.txt) |
-| `libXft.so.2` | MIT/X11 | [`bundled/libXft.copyright.txt`](bundled/libXft.copyright.txt) |
-| `libXrender.so.1` | MIT/X11 | [`bundled/libXrender.copyright.txt`](bundled/libXrender.copyright.txt) |
-| `libXss.so.1` | MIT/X11 | [`bundled/libXss.copyright.txt`](bundled/libXss.copyright.txt) |
-| `libBLT.2.5.so.8.6` (BLT, a Tk widget library) | BSD-style | [`bundled/libBLT.copyright.txt`](bundled/libBLT.copyright.txt) |
+| Component | Notice text and release status |
+|---|---|
+| **CPython** | [PSF terms](PSF-Python.txt) and the installed CPython 3.12.11 `LICENSE.txt` from the build image (`licenses/linux-runtime/CPython-3.12.11-LICENSE.txt`). The release also ships the [incorporated-software notices](CPython-3.12.10-Incorporated-Software.txt), including the libmpdec notice. |
+| **Tcl/Tk** | Tcl 8.6.11 and Tk 8.6.11 from Debian 11: the exact package copyright files `libtcl8.6_8.6.11+dfsg-1.copyright` and `libtk8.6_8.6.11-2.copyright` under `licenses/linux-runtime/`. |
+| **FreeType** | [FreeType License](FTL-FreeType.txt) (the FTL option) and the Debian `libfreetype6_2.10.4+dfsg-1+deb11u2.copyright` copyright file under `licenses/linux-runtime/`. FreeType 2.10.4. |
+| **PyUSB** | [BSD-3-Clause](BSD-3-Clause-pyusb.txt) for the universal 1.3.1 wheel. |
+| **PyCryptodome** | [Base licence](pycryptodome-LICENSE.txt), [native notices](PyCryptodome-3.23.0-Native-NOTICES.txt), [LibTomCrypt](PyCryptodome-3.23.0-libtom-LICENSE.txt) and [SipHash](CC0-1.0-SipHash.txt). The Linux wheel (3.23.0, manylinux2014) carries the same native modules and a `LICENSE.rst` identical to the base licence. |
+| **PyInstaller, certifi, platformdirs** | [PyInstaller COPYING](PyInstaller-COPYING.txt), [certifi notice](MPL-2.0-certifi.txt) and [MPL text](MPL-2.0.txt), [platformdirs MIT terms](MIT-platformdirs.txt). |
+| **libusb and libudev** | Dynamic copies are excluded. The static usbboot embeds libusb and ships with the [LGPL licence](LGPL-2.1-libusb.txt) and [source and relink materials](../corresponding-source/README.md). |
 
-CPython itself is PSF-licensed (see [`PSF-Python.txt`](PSF-Python.txt)); the Python packages `pyusb`
-(BSD) and `pycryptodome` (BSD / public-domain) are covered in [`README.md`](README.md).
-
-If you build and redistribute a onefile, you are responsible for the licences
-of everything it embeds. Linux/macOS source releases run the installer with
-your Python (`./install.sh` then `./diskos-installer`); they do not redistribute
-that Python runtime or its transitive libraries.
+The 1.3.0 onefile also bundles these system libraries from Debian 11: Tcl 8.6.11, Tk 8.6.11, FreeType 2.10.4, fontconfig, libpng, brotli, OpenSSL 1.1.1w, expat, libffi, bzip2, xz (liblzma), zlib, libuuid, libbsd, libmd and the X11 client libraries libX11, libXau, libXdmcp, libXext, libXft, libXrender and libXss. Each package's exact copyright file is under `licenses/linux-runtime/`. `linux-onefile-inventory.json` lists the bundled shared objects and records hashes for selected embedded inputs. libcap is not bundled. The reference copyright texts in [bundled/](bundled/) came from earlier inventory work; the build-generated files are the ones that apply.

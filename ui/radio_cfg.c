@@ -100,6 +100,10 @@ radio_saved_t radio_cfg_read(void){ return radio_cfg_read_path(RADIO_CFG_DB_PATH
 /* Firmware capability table. Handler VAs are mq_player addresses from the design (tag -> handler also re-resolved
  * with tools/fw_tag_handler.py). EVERY row is static RE only: nothing here has been exercised on a Disc.
  * Handlers (BT off/on, Wi-Fi off/on) and persistence evidence per row:
+ *   V2.73  06c0 0x532dc0  06c1 0x532e8c  0700 0x533b50  0701 0x533b0c: the V2.57 bodies with the runtime config one
+ *          byte lower (IPC.md:187). Wi-Fi off saves key 40=0 (0x533b68-0x533b78); on saves key 40=1 in callback
+ *          0x52e1f0 (0x52e218-0x52e228). BT: RAM byte +0x42 (0x532ddc / 0x532eac); the shutdown saver not re-traced.
+ *          Boot: both saved on -> WIFI_STATUS rewritten to 0 (test 0x52d628-0x52d640, write 0x52d6c0-0x52d6cc).
  *   V2.57  06c0 0x4f0dcc  06c1 0x4f0e98  0700 0x4f1a00  0701 0x4f19bc
  *          Wi-Fi: off saves key 40=0 in the handler (0x4f1a00-0x4f1a28); on saves key 40=1 only after a successful
  *          async bring-up (callback 0x4ed050, save at 0x4ed078-0x4ed088) -> persists_now = 1.
@@ -120,6 +124,7 @@ static const radio_fw_caps_t TABLE[] = {
     { 228, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  0,       0,     0,      RADIO_UV_WIFI_PERSIST | RADIO_UV_BOOT_RULE },
     { 240, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  1,       0,     0,      0 },
     { 257, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  1,       0,     1,      0 },
+    { 273, RADIO_CAP_CMD_BT | RADIO_CAP_CMD_WIFI,  1,       0,     1,      0 },
 };
 
 const radio_fw_caps_t *radio_fw_caps(int ver){

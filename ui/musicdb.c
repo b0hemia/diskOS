@@ -4,6 +4,7 @@
 #include "musicdb.h"
 #include "sqlite3.h"
 #include "library.h"
+#include "fwcaps.h"
 #include <stdint.h>
 #define JSMN_HEADER      /* declarations only; the implementation lives in ipc.c */
 #include "jsmn.h"
@@ -138,7 +139,15 @@ int mdb_ui_read_begin(void){
     sqlite3 *d=db();
     if(!d) return 0;
     int owns=sqlite3_get_autocommit(d);
-    if(owns && !g_ui_read_depth && !mdb_playlist_sync_registry()) return 0;
+    /* The registry sync runs here, before the snapshot and never inside it: it commits or rolls back completely
+     * first, so a list never shows a playlist row that is later rolled back. It is best effort: a sync that another
+     * connection blocks (the player or a worker mid-write, a reader refusing the commit) only delays adopting the
+     * stock-side change to the next read; this read shows the committed library instead of failing every list. */
+    if(!g_ui_read_depth){
+        if(!owns) return 0;   /* a write left open on this connection: never read inside it */
+        mdb_playlist_sync_registry();
+        if(!sqlite3_get_autocommit(d)) return 0;   /* never open a snapshot on top of an unfinished write */
+    }
     if(sqlite3_exec(d,"SAVEPOINT ui_read;",0,0,0)!=SQLITE_OK) return 0;
     sqlite3_stmt *st=NULL;
     int rc=sqlite3_prepare_v2(d,"SELECT ID FROM SONG LIMIT 1;",-1,&st,NULL);
@@ -404,6 +413,11 @@ int mdb_sort_rescan_needed(void){ return !g_sort_ready; }
 
 static sqlite3_int64 g_catalog_version = -1;
 static int g_catalog_changed;
+static uint64_t g_catalog_generation;
+static void (*g_before_catalog_replace)(void);
+void mdb_set_before_catalog_replace(void (*before_replace)(void)){
+    g_before_catalog_replace = before_replace;
+}
 static sqlite3_int64 mdb_data_version(void){
     sqlite3_stmt *st = NULL;
     sqlite3_int64 v = -1;
@@ -412,6 +426,64 @@ static sqlite3_int64 mdb_data_version(void){
        && sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
     sqlite3_finalize(st);
     return v;
+}
+
+/* ---- Genre tokens (issue 46) ----------------------------------------------------------------------------------------
+ * One GENRE field may list several genres separated by ';', with or without spaces ("Rock;Pop", "Rock; Pop"): the
+ * separator taggers use and the one the stock tag reader itself joins repeated Vorbis GENRE fields with. The Genres list,
+ * a genre's songs and Genre -> Albums all use this one token rule; the stored GENRE is never changed, so the stock UI and
+ * the player's own queues see the value as written. Each token is trimmed of ASCII whitespace and empty tokens are
+ * skipped; a field without ';' is one token, its whole trimmed value (the behaviour before the split). '/', '&', '+' and
+ * ',' are not separators: they occur inside real genre names ("Pop/Funk", "Drum & Bass", "Folk, World, & Country"). */
+static int genre_space(unsigned char c){ return c==' ' || c=='\t' || c=='\r' || c=='\n' || c=='\v' || c=='\f'; }
+typedef struct { const char *p; } mdb_genre_iter;
+/* Next non-empty token as a slice of the field: *tok / *len (not NUL-terminated). 0 when there are no more. */
+static int mdb_genre_next(mdb_genre_iter *it, const char **tok, int *len){
+    while(it->p && *it->p){
+        const char *s = it->p, *semi = strchr(s, ';');
+        const char *e = semi ? semi : s + strlen(s);
+        it->p = semi ? semi + 1 : NULL;
+        while(s < e && genre_space((unsigned char)*s)) s++;
+        while(e > s && genre_space((unsigned char)e[-1])) e--;
+        if(e > s){ *tok = s; *len = (int)(e - s); return 1; }
+    }
+    return 0;
+}
+/* Does the field carry the genre `key` (case-insensitive, like the Genres list's case merge)? An empty key matches nothing. */
+static int genre_has(const char *field, const char *key){
+    size_t kl = key ? strlen(key) : 0;
+    if(!kl || !field) return 0;
+    mdb_genre_iter it = { field }; const char *t; int n;
+    while(mdb_genre_next(&it, &t, &n)) if((size_t)n == kl && !strncasecmp(t, key, kl)) return 1;
+    return 0;
+}
+/* The in-memory genre (MDB_STR bytes) of a stored GENRE value, trimmed of ASCII whitespace like each token. Returns 1
+ * when it is the whole stored field (no ';' and it fitted), which is when the field's stored GENRE_CODE belongs to it. A
+ * longer multi-genre value keeps only the tokens that end inside the buffer (none -> empty), so no cut name is ever listed;
+ * a single over-long genre is cut on a UTF-8 character boundary. Kept beside mdb_read, its only caller. */
+static int genre_fit(char out[MDB_STR], const char *raw){
+    if(!raw) raw = "";
+    while(genre_space((unsigned char)*raw)) raw++;
+    const char *end = raw + strlen(raw), *semi = strchr(raw, ';');
+    while(end > raw && genre_space((unsigned char)end[-1])) end--;
+    size_t n = (size_t)(end - raw);
+    int whole = !semi && n < MDB_STR;
+    if(n >= MDB_STR && semi){
+        n = 0;
+        for(const char *p = semi;; p = strchr(p + 1, ';')){
+            const char *q = p ? p : end;
+            while(q > raw && genre_space((unsigned char)q[-1])) q--;
+            if(q - raw >= MDB_STR) break;
+            n = (size_t)(q - raw);
+            if(!p) break;
+        }
+    } else if(n >= MDB_STR){
+        n = MDB_STR - 1;
+        while(n && ((unsigned char)raw[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(out, raw, n);
+    out[n] = 0;
+    return whole;
 }
 
 static int mdb_read(int compare){
@@ -485,12 +557,12 @@ static int mdb_read(int compare){
         s->album_h = album_hash(colt(st,2));
         s->dur_ms = sqlite3_column_int(st,3);
         s->id     = sqlite3_column_int(st,4);
-        snprintf(s->genre,  MDB_STR, "%s", colt(st,5));
+        s->genre_whole = genre_fit(s->genre, colt(st,5));   /* trimmed; a long multi-genre value keeps whole tokens only */
         snprintf(s->artist_group, MDB_STR, "%s", colt(st,6));   /* NOT trimmed: compared with the player's key as stored */
         s->track  = sqlite3_column_int(st,7);
         s->code_artist = sqlite3_column_int(st,8); s->code_album = sqlite3_column_int(st,9);
         s->code_genre  = sqlite3_column_int(st,10); s->code_group = sqlite3_column_int(st,11);
-        trim(s->title); trim(s->artist); trim(s->album); trim(s->genre);   /* album_h keeps the exact (untrimmed, untruncated) identity */
+        trim(s->title); trim(s->artist); trim(s->album);   /* album_h keeps the exact (untrimmed, untruncated) identity */
         if(compare && (row >= g_n ||
            memcmp(&g_songs[row], s, sizeof *s) ||
            strcmp(g_catalog_paths[row], colt(st,12)))){
@@ -536,6 +608,8 @@ int mdb_load(void){
         g_catalog_paths = old_paths;
         free(g_songs); g_songs = old; g_n = n; g_cap = cap;
     } else {
+        if(g_before_catalog_replace) g_before_catalog_replace();
+        g_catalog_generation++;
         mdb_sort_free(old_keys,old_kn); g_sort_keys=new_keys; g_sort_n=new_kn; g_sort_ready=new_ready;
         groups_free();
         catalog_paths_free(old_paths, n);
@@ -546,6 +620,7 @@ int mdb_load(void){
     return g_n;
 }
 int mdb_catalog_changed(void){ return g_catalog_changed; }
+uint64_t mdb_catalog_generation(void){ return g_catalog_generation; }
 static int mdb_check_external(void){
     sqlite3_int64 v = mdb_data_version();
     if(!g_load_err && v >= 0 && v == g_catalog_version) return 0;
@@ -615,15 +690,83 @@ int mdb_song_path(int id, char *out, int cap){
     return found;
 }
 
-/* On-demand SONG.ID: 0 if not indexed, -1 if the read failed. */
+/* A plain Files tap has no subtrack selector. Require one plain row at the
+ * exact path: a rescan can convert the same SONG.ID to a CUE subtrack. */
 int mdb_song_id_by_path(const char *path){
     if(!path || !*path) return 0;
     sqlite3 *d = db(); if(!d) return -1;
     sqlite3_stmt *st;
-    if(sqlite3_prepare_v2(d, "SELECT ID FROM SONG WHERE PATH=? LIMIT 1;", -1, &st, NULL) != SQLITE_OK) return -1;
+    if(sqlite3_prepare_v2(d, "SELECT ID,IS_CUE,IS_ISO FROM SONG WHERE PATH=? COLLATE BINARY LIMIT 2;",
+                          -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
     int rc=sqlite3_step(st);
-    int id = rc==SQLITE_ROW ? sqlite3_column_int(st,0) : (rc==SQLITE_DONE ? 0 : -1);
+    int id = rc == SQLITE_DONE ? 0 : -1;
+    if(rc == SQLITE_ROW){
+        id = sqlite3_column_int(st,1) || sqlite3_column_int(st,2) ? 0 : sqlite3_column_int(st,0);
+        rc = sqlite3_step(st);
+        if(rc != SQLITE_DONE) id = rc == SQLITE_ROW ? 0 : -1;
+    }
+    sqlite3_finalize(st);
+    return id;
+}
+
+/* Files' worker reads backing identities with one directory query.
+ * ID order retains the legacy first indexed row for each backing path. */
+int mdb_folder_cue_backings(const char *dir,
+    void (*match)(void *, const char *, const mdb_cue_backing_t *), void *ctx){
+    char lower[TRACK_PATH_MAX], upper[TRACK_PATH_MAX];
+    int n = snprintf(lower, sizeof lower, "%s/", dir);
+    if(n < 1 || n >= (int)sizeof lower) return 0;
+    memcpy(upper, lower, n + 1);
+    upper[n - 1] = '0';   /* first byte after '/' in binary collation */
+    sqlite3 *d = db_reader();
+    if(!d) return 0;
+    sqlite3_busy_timeout(d, 0);
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(d,
+        "SELECT PATH,ID,TRACK,OFFSET FROM SONG WHERE PATH COLLATE BINARY >= ?1 "
+        "AND PATH COLLATE BINARY < ?2 AND instr(substr(PATH,length(?1)+1),'/')=0 "
+        "AND IS_CUE=1 AND COALESCE(IS_ISO,0)=0 ORDER BY PATH COLLATE BINARY,ID;",
+        -1, &st, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, lower, n, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, upper, n, SQLITE_STATIC);
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            const char *path = (const char *)sqlite3_column_text(st, 0);
+            if (!path) {
+                rc = SQLITE_NOMEM;
+                break;
+            }
+            mdb_cue_backing_t backing = {
+                .id = sqlite3_column_int(st, 1),
+                .track_null = sqlite3_column_type(st, 2) == SQLITE_NULL,
+                .offset_null = sqlite3_column_type(st, 3) == SQLITE_NULL,
+                .track = sqlite3_column_int64(st, 2),
+                .offset = sqlite3_column_int64(st, 3)
+            };
+            if (backing.id > 0) match(ctx, path + n, &backing);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(d);
+    return rc == SQLITE_DONE;
+}
+
+int mdb_cue_backing_id(const char *path, const mdb_cue_backing_t *backing){
+    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d,
+        "SELECT ID FROM SONG WHERE ID = ?1 AND PATH = ?2 COLLATE BINARY "
+        "AND IS_CUE = 1 AND COALESCE(IS_ISO, 0) = 0 AND TRACK IS ?3 AND OFFSET IS ?4;",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int(st, 1, backing->id);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_TRANSIENT);
+    if(backing->track_null) sqlite3_bind_null(st, 3);
+    else sqlite3_bind_int64(st, 3, backing->track);
+    if(backing->offset_null) sqlite3_bind_null(st, 4);
+    else sqlite3_bind_int64(st, 4, backing->offset);
+    int rc = sqlite3_step(st);
+    int id = rc == SQLITE_ROW ? sqlite3_column_int(st, 0) : rc == SQLITE_DONE ? 0 : -1;
     sqlite3_finalize(st);
     return id;
 }
@@ -948,37 +1091,47 @@ int mdb_album_plan(const mdb_album_key_t *k, mdb_plan_t *plan){
     plan->ids = a; plan->count = n;
     return 1;
 }
-/* Build a type-5 plan's queue in the reserved slot and adopt the order the player will REALLY play it in: the player
- * reads CUSTOM_PLAYLIST WHERE PLAYLIST_ID=? with no ORDER BY, so the order is whatever that query returns (with the
- * stock UNIQUE(PLAYLIST_ID,PATH,TRACK) index: path/track order). The slot is read back with the same query shape and
- * each row mapped back to its song, so plan->ids becomes the real queue order. Fails (returns 0, slot untouched on a
- * write failure) if any song can't be written or read back exactly once - never a position against a different
- * queue. */
+/* Build a type-5 plan's queue in the reserved slot and adopt the order the player will REALLY play it in. The player
+ * sorts the slot with its fixed type-5 ORDER BY (the same text in mq_player V2.57 and V2.40: class first, plain files
+ * before sheet/image tracks, then the code columns), so a plan mixing the two classes is regrouped. Every row carries its
+ * plan position as its codes (both language variants), which makes that order total; the slot is read back with the
+ * same ORDER BY and each row mapped back to its song, so plan->ids becomes the real queue order and START is the tapped
+ * song's place in it. Fails (returns 0, slot untouched on a write failure) if any song can't be written or read back
+ * exactly once - never a position against a different queue. */
 int mdb_plan_materialize(mdb_plan_t *plan){
     if(!plan || plan->list_type != 5 || !plan->ids || plan->count <= 0) return 0;
     sqlite3 *d = db(); if(!d) return 0;
     if(sqlite3_exec(d, "BEGIN IMMEDIATE;", 0, 0, 0) != SQLITE_OK) return 0;
-    int ok = sqlite3_exec(d, "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) VALUES ("
-                             XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');", 0, 0, 0) == SQLITE_OK
+    int ok = sqlite3_exec(d, table_has_col(d, "CUSTOM_PLAYLIST_INDEX", "M3U_PATH")
+                                 ? "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) "
+                                   "VALUES (" XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');"
+                                 : "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) "
+                                   "VALUES (" XSTR(DISKOS_RSV_LISTID) ",'diskos-book');", 0, 0, 0) == SQLITE_OK
           && sqlite3_exec(d, "DELETE FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=" XSTR(DISKOS_RSV_LISTID) ";", 0, 0, 0) == SQLITE_OK;
     sqlite3_stmt *ins = NULL;
     /* DURATION must be non-zero (a 0-length slot row is treated as already finished and skipped at once), and
      * IS_M3U/M3U_PATH are carried over because the player reads them and joins SONG on IS_M3U - where the slot table has
-     * them (V2.40+; a V2.09/V2.28 CUSTOM_PLAYLIST has neither, and naming them would fail every album play there). */
+     * them (V2.40+; a V2.09/V2.28 CUSTOM_PLAYLIST has neither, and naming them would fail every album play there).
+     * The player builds a type-5 queue with its own fixed ORDER BY (class first: plain files, then sheet/image tracks;
+     * then the title/name codes, the _JP pair in language 3). Each row gets its sequence number as all four codes, so
+     * within a class the player keeps the plan's order and no two rows tie; a row in neither class is refused. */
     int m3u = ok && playlist_has_m3u_cols(d);
-    if(ok && sqlite3_prepare_v2(d, m3u ?
-        "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,DURATION,"
-        "ALBUM_ARTIST,IS_M3U,M3U_PATH) "
-        "SELECT " XSTR(DISKOS_RSV_LISTID) ",PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,"
-        "(CASE WHEN DURATION>0 THEN DURATION ELSE 86400000 END),ALBUM_ARTIST,IFNULL(IS_M3U,0),IFNULL(M3U_PATH,'') "
-        "FROM SONG WHERE ID=?1;" :
-        "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,DURATION,"
-        "ALBUM_ARTIST) "
-        "SELECT " XSTR(DISKOS_RSV_LISTID) ",PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,"
-        "(CASE WHEN DURATION>0 THEN DURATION ELSE 86400000 END),ALBUM_ARTIST "
-        "FROM SONG WHERE ID=?1;", -1, &ins, NULL) != SQLITE_OK) ok = 0;
+    int jp = ok && table_has_col(d, "CUSTOM_PLAYLIST", "TITLE_CODE_JP")
+                && table_has_col(d, "CUSTOM_PLAYLIST", "NAME_CODE_JP");
+    char sql[800];
+    snprintf(sql, sizeof sql,
+        "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,"
+        "DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,DURATION,ALBUM_ARTIST,NAME_CODE,TITLE_CODE%s%s) "
+        "SELECT " XSTR(DISKOS_RSV_LISTID) ",PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,"
+        "DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,"
+        "CASE WHEN DURATION>0 THEN DURATION ELSE 86400000 END,ALBUM_ARTIST,?2,?2%s%s "
+        "FROM SONG WHERE ID=?1 AND ((IS_CUE=0 AND IS_ISO=0) OR IS_CUE=1 OR IS_ISO=1);",
+        jp ? ",NAME_CODE_JP,TITLE_CODE_JP" : "", m3u ? ",IS_M3U,M3U_PATH" : "",
+        jp ? ",?2,?2" : "", m3u ? ",IFNULL(IS_M3U,0),IFNULL(M3U_PATH,'')" : "");
+    if(ok && sqlite3_prepare_v2(d, sql, -1, &ins, NULL) != SQLITE_OK) ok = 0;
     for(int i = 0; ok && i < plan->count; i++){
         sqlite3_reset(ins); sqlite3_bind_int(ins, 1, plan->ids[i]);
+        sqlite3_bind_int(ins, 2, i + 1);
         if(sqlite3_step(ins) != SQLITE_DONE || sqlite3_changes(d) != 1) ok = 0;   /* a UNIQUE collision loses a row: fail */
     }
     if(ins) sqlite3_finalize(ins);
@@ -993,8 +1146,10 @@ int mdb_plan_materialize(mdb_plan_t *plan){
     }
     sqlite3_stmt *rd, *map;
     int n = 0; ok = 1;
-    if(sqlite3_prepare_v2(d, "SELECT PATH,TRACK,IS_CUE,IS_ISO FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=" XSTR(DISKOS_RSV_LISTID) ";",
-                          -1, &rd, NULL) != SQLITE_OK){ free(sorted); free(order); return 0; }
+    snprintf(sql, sizeof sql,
+        "SELECT PATH,TRACK,IS_CUE,IS_ISO FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID="
+        XSTR(DISKOS_RSV_LISTID) " ORDER BY %s;", MDB_ORDER_TAIL);
+    if(sqlite3_prepare_v2(d, sql, -1, &rd, NULL) != SQLITE_OK){ free(sorted); free(order); return 0; }
     if(sqlite3_prepare_v2(d, "SELECT ID FROM SONG WHERE PATH=?1 AND TRACK IS ?2 AND IS_CUE IS ?3 AND IS_ISO IS ?4;", -1, &map, NULL) != SQLITE_OK){
         sqlite3_finalize(rd); free(sorted); free(order); return 0;
     }
@@ -1264,25 +1419,26 @@ static int mdb_name_ci_exact_cmp(const void *a, const void *b){
     return c ? c : strcmp((const char*)a, (const char*)b);
 }
 /* Reorders n names (already de-duplicated) into the player's list order: stored sort code, then name. `group` picks the
- * artist or Artists-view code table; a name with no stored code (a split credit) gets the derived one. On OOM the list
- * stays in case-insensitive order. */
+ * artist or Artists-view code table; a name with no stored code (a split credit) gets the derived one. */
 typedef struct { const char *name, *sort; int code; } mdb_order_name;
 static int mdb_named_code_cmp(const void *a, const void *b){
     const mdb_order_name *x=a,*y=b;
     return mdb_sort_order(x->code,x->name,x->sort,y->code,y->name,y->sort);
 }
-static void mdb_order_names_by_code(char (*buf)[MDB_STR], int n, int group){
-    if(n < 2) return;
+static int mdb_order_names_by_code(char (*buf)[MDB_STR], int n, int group){
+    if(n < 2) return 1;
     int tn = 0; mdb_nc_t *tbl = mdb_nc_build(group, &tn);
     mdb_order_name *arr = malloc((size_t)n * sizeof *arr);
     char (*out)[MDB_STR] = malloc((size_t)n * MDB_STR);
-    if(arr && out){
+    int complete = tbl && arr && out;
+    if(complete){
         for(int i = 0; i < n; i++){ arr[i].name = buf[i]; arr[i].code = mdb_nc_code(tbl, tn, buf[i]); arr[i].sort=mdb_sort_find(group ? 1 : 0,buf[i],0,NULL,0); }
         qsort(arr, (size_t)n, sizeof *arr, mdb_named_code_cmp);
         for(int i = 0; i < n; i++) memcpy(out[i], arr[i].name, MDB_STR);
         memcpy(buf, out, (size_t)n * MDB_STR);
     }
     free(arr); free(out); free(tbl);
+    return complete;
 }
 void mdb_set_artist_mode(int album_artist){
     album_artist = album_artist ? 1 : 0;
@@ -1316,7 +1472,7 @@ int mdb_artists(char names[][MDB_STR], int cap){
         int w = 0;
         for(int i = 0; i < n; i++)                           /* exact duplicates only: "ABBA" and "Abba" are two queues */
             if(w == 0 || strcmp(buf[w-1], buf[i]) != 0){ if(w != i) memcpy(buf[w], buf[i], MDB_STR); w++; }
-        mdb_order_names_by_code(buf, w, 1);                  /* then the player's own order: ARTIST_CODE / ALBUM_ARTIST_CODE */
+        if(!mdb_order_names_by_code(buf, w, 1)){ free(buf); return 0; }
         g_cart = malloc((size_t)(w > 0 ? w : 1) * MDB_STR);
         if(g_cart){ if(w) memcpy(g_cart, buf, (size_t)w * MDB_STR); g_cart_n = w; }
         free(buf);
@@ -1346,7 +1502,7 @@ int mdb_artists(char names[][MDB_STR], int cap){
                 if(w != i) memcpy(buf[w], buf[i], MDB_STR);
                 w++;
             }
-        mdb_order_names_by_code(buf, w, 0);                  /* then the player's own order: ARTIST_CODE */
+        if(!mdb_order_names_by_code(buf, w, 0)){ free(buf); return 0; }
         g_cart = malloc((size_t)(w>0?w:1) * MDB_STR);
         if(g_cart){ if(w) memcpy(g_cart, buf, (size_t)w * MDB_STR); g_cart_n = w; }
         free(buf);
@@ -1361,31 +1517,72 @@ int mdb_artists(char names[][MDB_STR], int cap){
  * buffer so mdb_artists never has to clip. */
 int mdb_artist_count(void){
     if(g_cart_n < 0){ char dummy[MDB_STR]; mdb_artists((char (*)[MDB_STR])dummy, 0); }   /* build cache, copy nothing */
-    return g_cart_n < 0 ? 0 : g_cart_n;
+    return g_cart_n;
 }
 
-typedef struct { const char *name; int code; int count; } mdb_gn_t;   /* a genre, its stock code, its song count */
-static int mdb_gn_ci_cmp(const void *a, const void *b){ return strcasecmp(((const mdb_gn_t*)a)->name, ((const mdb_gn_t*)b)->name); }
+/* One genre token of one song: a slice of that song's genre field, its sort code and whether it is the song's whole field. */
+typedef struct { const char *name; int len; int code; int count; int whole; } mdb_gn_t;
+static int mdb_gn_ci(const mdb_gn_t *x, const mdb_gn_t *y){
+    int n = x->len < y->len ? x->len : y->len, c = strncasecmp(x->name, y->name, (size_t)n);
+    return c ? c : (x->len > y->len) - (x->len < y->len);
+}
+static int mdb_gn_ci_exact_cmp(const void *a, const void *b){   /* case-insensitive, then exact: one spelling leads each group */
+    const mdb_gn_t *x = a, *y = b;
+    int c = mdb_gn_ci(x, y);
+    if(!c) c = memcmp(x->name, y->name, (size_t)x->len);      /* equal lengths here */
+    return c;
+}
 static int mdb_gn_code_cmp(const void *a, const void *b){
     const mdb_gn_t *x = a, *y = b;
-    return mdb_code_name_cmp(x->code, x->name, y->code, y->name);
+    if(x->code != y->code) return x->code < y->code ? -1 : 1;
+    int c = mdb_gn_ci(x, y);
+    return c ? c : memcmp(x->name, y->name, (size_t)x->len);
 }
+/* The Genres list: one row per genre token (genre_has's rule), case variants merged into one row, each song counted once
+ * per row. Sort code: a row whose name is some song's whole stored GENRE takes the lowest GENRE_CODE stored for it (the
+ * player's own order, as before); a name that exists only inside multi-genre fields gets the derived code (mdb_code4, the
+ * split-artist precedent), or 0 when the database stores no codes at all. Built once per load, then cached. */
 int mdb_genres(char names[][MDB_STR], int *counts, int cap){
     if(g_cgen_n < 0){                                        /* build once, then cache */
-        mdb_gn_t *tmp = malloc((size_t)(g_n>0?g_n:1) * sizeof *tmp);
+        int total = 0, any_code = 0;
+        for(int i=0;i<g_n;i++){
+            mdb_genre_iter it = { g_songs[i].genre }; const char *t; int l;
+            while(mdb_genre_next(&it, &t, &l)){ if(total == INT_MAX) return 0; total++; }
+            if(g_songs[i].code_genre) any_code = 1;
+        }
+        mdb_gn_t *tmp = malloc((size_t)(total>0?total:1) * sizeof *tmp);
         if(!tmp) return 0;
         int m=0;
-        for(int i=0;i<g_n;i++) if(g_songs[i].genre[0]){ tmp[m].name=g_songs[i].genre; tmp[m].code=g_songs[i].code_genre; tmp[m].count=1; m++; }
-        qsort(tmp, (size_t)m, sizeof *tmp, mdb_gn_ci_cmp);
-        int n=0;                                             /* case variants merge into one row (its lowest code) */
-        for(int i=0;i<m;i++){
-            if(n>0 && !strcasecmp(tmp[i].name, tmp[n-1].name)){ tmp[n-1].count++; if(tmp[i].code < tmp[n-1].code) tmp[n-1].code = tmp[i].code; }
-            else tmp[n++] = tmp[i];
+        for(int i=0;i<g_n;i++){
+            const char *field = g_songs[i].genre;
+            int first = m, single = g_songs[i].genre_whole;   /* the whole stored field (genre_fit), not a kept token */
+            mdb_genre_iter it = { field }; const char *t; int l;
+            while(mdb_genre_next(&it, &t, &l)){
+                mdb_gn_t g = { t, l, g_songs[i].code_genre, 1, single };
+                int dup = 0;                                 /* "Rock;rock" in one song counts once */
+                for(int j=first;j<m && !dup;j++) dup = !mdb_gn_ci(&tmp[j], &g);
+                if(!dup) tmp[m++] = g;
+            }
+        }
+        qsort(tmp, (size_t)m, sizeof *tmp, mdb_gn_ci_exact_cmp);
+        int n=0;                                             /* case variants merge into one row */
+        for(int i=0;i<m;){
+            int j=i, count=0, code=0, whole=0;
+            for(; j<m && !mdb_gn_ci(&tmp[j], &tmp[i]); j++){
+                count += tmp[j].count;
+                if(tmp[j].whole && (!whole || tmp[j].code < code)){ code = tmp[j].code; whole = 1; }
+            }
+            if(!whole){                                      /* only inside multi-genre fields: no stored code of its own */
+                char nm[MDB_STR]; memcpy(nm, tmp[i].name, (size_t)tmp[i].len); nm[tmp[i].len] = 0;
+                code = any_code ? mdb_code4(nm) : 0;
+            }
+            tmp[n] = tmp[i]; tmp[n].count = count; tmp[n].code = code; tmp[n].whole = whole; n++;
+            i = j;
         }
         qsort(tmp, (size_t)n, sizeof *tmp, mdb_gn_code_cmp); /* the player's Genres order: stored GENRE_CODE, then name */
         g_cgen=malloc((size_t)(n>0?n:1)*MDB_STR); g_cgen_ct=malloc((size_t)(n>0?n:1)*sizeof(int));
         if(g_cgen && g_cgen_ct){
-            for(int i=0;i<n;i++){ snprintf(g_cgen[i],MDB_STR,"%s",tmp[i].name); g_cgen_ct[i]=tmp[i].count; }
+            for(int i=0;i<n;i++){ memcpy(g_cgen[i], tmp[i].name, (size_t)tmp[i].len); g_cgen[i][tmp[i].len] = 0; g_cgen_ct[i]=tmp[i].count; }
             g_cgen_n=n;
         }
         else { free(g_cgen); free(g_cgen_ct); g_cgen=NULL; g_cgen_ct=NULL; free(tmp); return 0; }
@@ -1398,14 +1595,73 @@ int mdb_genres(char names[][MDB_STR], int *counts, int cap){
 
 int mdb_genre_count(void){
     if(g_cgen_n < 0) mdb_genres(NULL, NULL, 0);
-    return g_cgen_n > 0 ? g_cgen_n : 0;
+    return g_cgen_n;
 }
 
 int mdb_genre_songs(const char *genre, const mdb_song_t **out, int cap){
     int n = 0;
     for(int i=0;i<g_n && n<cap;i++)
-        if(!strcasecmp(g_songs[i].genre, genre)) out[n++] = &g_songs[i];
+        if(genre_has(g_songs[i].genre, genre)) out[n++] = &g_songs[i];
     return n;
+}
+
+static int queue_language(void);
+static int order_jp(const char *order, char *out, size_t cap);
+/* The SONG.IDs of the player's own genre queue for `genre` (type 10), or for `genre` + `album` (type 8), in its build
+ * order: GENRE (and ALBUM) matched exactly (the player matches the whole stored value, case-sensitive), books included,
+ * its ORDER BY (title codes for 10, album order for 8) in the player's language variant (V2.09 and V2.28 have none: their
+ * player sorts on the plain codes whatever the language). Returns the full count (ids
+ * written up to cap); -1 when it cannot be told (DB error, language unreadable) or when two rows tie on the whole sort
+ * key (the player's order between them is then unspecified), which the caller treats as "not the same". */
+static int genre_queue_ids(const char *genre, const char *album, int *ids, int cap){
+    int fw = fw_os_ver();
+    int lang = (fw == 209 || fw == 228) ? 0 : queue_language();
+    if(lang < 0) return -1;
+    char jp[1024], sql[1400];
+    const char *order = album ? MDB_ALBUM_ORDER : MDB_ORDER_TAIL;
+    if(lang == 3){ if(!order_jp(order, jp, sizeof jp)) return -1; order = jp; }
+    snprintf(sql, sizeof sql,
+        "SELECT ID,RANK() OVER (ORDER BY %s) FROM SONG WHERE GENRE=?1%s ORDER BY 2;",
+        order, album ? " AND ALBUM=?2" : "");
+    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, genre, -1, SQLITE_STATIC);
+    if(album) sqlite3_bind_text(st, 2, album, -1, SQLITE_STATIC);
+    int n = 0, rc;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(sqlite3_column_int64(st, 1) != (sqlite3_int64)n + 1){ rc = SQLITE_MISMATCH; break; }
+        if(n < cap) ids[n] = sqlite3_column_int(st, 0);
+        n++;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? n : -1;
+}
+/* The play plan for one Genres row: exactly the songs the genre drill shows (mdb_genre_songs, library order). The player's
+ * genre queue (type 10, name = the genre) only when it builds exactly those songs in exactly that order; otherwise the
+ * exact reserved-slot queue (type 5). A multi-genre song ("Rock;Pop" under Rock), a case or spacing variant, or a book
+ * with that genre makes the player's queue differ, so those play through type 5. Type 10 is never sent for a name the
+ * player could not carry intact: one that may be cut (it filled the buffer) or holds a "'" (the player puts the name
+ * inside a quoted SQL string). 1 = built (caller frees), 0 = no songs or out of memory. */
+int mdb_genre_plan(const char *genre, mdb_plan_t *plan){
+    if(!plan) return 0;
+    memset(plan, 0, sizeof *plan);
+    if(!genre || !genre[0]) return 0;
+    int n = 0;
+    for(int i = 0; i < g_n; i++) if(genre_has(g_songs[i].genre, genre)) n++;
+    if(n <= 0) return 0;
+    int *a = malloc((size_t)n * sizeof *a), *b = malloc((size_t)(n + 1) * sizeof *b);
+    if(!a || !b){ free(a); free(b); return 0; }
+    int k = 0;
+    for(int i = 0; i < g_n && k < n; i++) if(genre_has(g_songs[i].genre, genre)) a[k++] = g_songs[i].id;
+    plan->list_type = 5;
+    if(strlen(genre) < MDB_STR - 1 && strlen(genre) < sizeof plan->name && !strchr(genre, '\'')){
+        int m = genre_queue_ids(genre, NULL, b, n + 1);
+        if(m >= 0 && same_seq(a, n, b, m)){ plan->list_type = 10; snprintf(plan->name, sizeof plan->name, "%s", genre); }
+    }
+    free(b);
+    plan->ids = a; plan->count = n;
+    return 1;
 }
 
 /* Sort key for album ordering: the player lists album tracks by disc, then track, then title.
@@ -1584,7 +1840,7 @@ int mdb_artist_plan(const char *key, mdb_plan_t *plan){
  * snprintf sites 0x44c46c / 0x44c504). The scope membership below is the same predicate the flat drills use
  * (mdb_artist_songs / mdb_genre_songs), so an album row's count matches the songs it opens. */
 static int scope_has(int kind, const mdb_song_t *s, const char *key){
-    if(kind == MDB_SCOPE_GENRE) return !strcasecmp(s->genre, key);
+    if(kind == MDB_SCOPE_GENRE) return genre_has(s->genre, key);
     return artist_has(s, key);
 }
 static int scope_song_cmp(const void *a, const void *b){        /* the player's album order (code, name; exact name = one group), then library order */
@@ -1609,7 +1865,7 @@ static int mdb_scope_group_cmp(const void *a, const void *b){
 }
 static int mdb_scope_sorted(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets){
     mdb_ai_t *rows=calloc((size_t)(g_n ? g_n : 1),sizeof *rows);
-    if(!rows) return 0;
+    if(!rows) return -1;
     int m=0;
     for(int i=0;i<g_n;i++) if(g_songs[i].album[0] && scope_has(kind,&g_songs[i],key)){
         rows[m].al=g_songs[i].album; rows[m].ar=g_songs[i].artist; rows[m].idx=i;
@@ -1645,7 +1901,7 @@ int mdb_scope_albums_buckets(int kind, const char *key, char names[][MDB_STR], c
     for(int i=0;i<g_sort_n;i++) if(g_sort_keys[i].kind==2)
         return mdb_scope_sorted(kind,key,names,artists,counts,cap,buckets);
     const mdb_song_t **tmp = malloc((size_t)(g_n > 0 ? g_n : 1) * sizeof *tmp);
-    if(!tmp) return 0;
+    if(!tmp) return -1;
     int m = 0;
     for(int i = 0; i < g_n; i++) if(g_songs[i].album[0] && scope_has(kind, &g_songs[i], key)) tmp[m++] = &g_songs[i];
     qsort(tmp, (size_t)m, sizeof *tmp, scope_song_cmp);
@@ -1710,7 +1966,8 @@ int mdb_scope_album_songs(int kind, const char *key, const char *album, const md
 /* The play plan for one album inside a scope: the stock artist+album queue (type 7) or genre+album queue (type 8) when the
  * player builds exactly these songs in exactly this order from a payload that can carry the key (no '"': the player
  * reads each value with sscanf %[^"]); else the exact reserved-slot queue (type 5, built at play time). Same rule as
- * mdb_album_plan, so a position computed from plan->ids is always a position in the queue the player really builds. */
+ * mdb_album_plan, so a position computed from plan->ids is always a position in the queue the player really builds; the
+ * genre+album queue is read in the player's language variant and refused when its order has ties (genre_queue_ids). */
 int mdb_scope_album_plan(int kind, const char *key, const char *album, mdb_plan_t *plan){
     if(!plan) return 0;
     memset(plan, 0, sizeof *plan);
@@ -1736,7 +1993,7 @@ int mdb_scope_album_plan(int kind, const char *key, const char *album, mdb_plan_
         }
     }
     if(exact && quotable && where){
-        int m = ids_ordered(where, key, 0, album, 0, b, n + 1);
+        int m = lt == 8 ? genre_queue_ids(key, album, b, n + 1) : ids_ordered(where, key, 0, album, 0, b, n + 1);
         if(m >= 0 && same_seq(a, n, b, m)){
             int w = snprintf(plan->name, sizeof plan->name, fmt, key, album);
             if(w > 0 && w < (int)sizeof plan->name) plan->list_type = lt;   /* never send a truncated key */
@@ -1776,11 +2033,11 @@ static int fav_prepare(sqlite3 *d, int stock_order, sqlite3_stmt **st){   /* sha
     return sqlite3_prepare_v2(d, sql, -1, st, NULL) == SQLITE_OK;
 }
 int mdb_favorites(mdb_song_t *out, int cap, int stock_order){
-    sqlite3 *d = db(); if(!d) return 0;
+    sqlite3 *d = db(); if(!d || !out || cap <= 0) return -1;
     sqlite3_stmt *st;
-    if(!fav_prepare(d, stock_order, &st)) return 0;
-    int n=0;
-    while(n<cap && sqlite3_step(st) == SQLITE_ROW){
+    if(!fav_prepare(d, stock_order, &st)) return -1;
+    int n=0, rc=SQLITE_DONE;
+    while(n<cap && (rc = sqlite3_step(st)) == SQLITE_ROW){
         mdb_song_t *s = &out[n++];
         snprintf(s->title,  MDB_STR, "%s", colt(st,0));
         snprintf(s->artist, MDB_STR, "%s", colt(st,1));
@@ -1792,7 +2049,8 @@ int mdb_favorites(mdb_song_t *out, int cap, int stock_order){
         s->genre[0] = 0;
         trim(s->title); trim(s->artist); trim(s->album);
     }
-    sqlite3_finalize(st); return n;
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW || rc == SQLITE_DONE ? n : -1;
 }
 
 /* Cast: the favourites that still have a library song, in the stock queue order, ids only (4 + 4 bytes each, not an 836-byte mdb_song_t). */
@@ -2004,8 +2262,11 @@ int mdb_reserved_slot_set(const char *path){
     sqlite3 *d = db(); if(!d || !path || !*path) return 0;
     if(sqlite3_exec(d, "BEGIN IMMEDIATE;", 0, 0, 0) != SQLITE_OK) return 0;
     int ok = 1;
-    if(sqlite3_exec(d, "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) VALUES ("
-                       XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(sqlite3_exec(d, table_has_col(d, "CUSTOM_PLAYLIST_INDEX", "M3U_PATH")
+                           ? "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) "
+                             "VALUES (" XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');"
+                           : "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) "
+                             "VALUES (" XSTR(DISKOS_RSV_LISTID) ",'diskos-book');", 0, 0, 0) != SQLITE_OK) ok = 0;
     if(ok && sqlite3_exec(d, "DELETE FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=" XSTR(DISKOS_RSV_LISTID) ";", 0, 0, 0) != SQLITE_OK) ok = 0;
     if(ok){
         sqlite3_stmt *st;
@@ -2041,73 +2302,89 @@ int mdb_reserved_slot_set(const char *path){
  * the reservation a playlist play hit the wrong list, and after it hit the reserved BOOK slot. This
  * copies the playlist's members INTO the reserved slot so seq 0 plays the playlist isolated (and also
  * finally makes diskOS playlist playback work). Non-zero DURATION per row (0 -> placeholder) so the
- * player doesn't instant-skip a 0-length CUSTOM_PLAYLIST member. Returns the member count, 0 on fail/empty. */
-int mdb_reserved_slot_set_playlist(long pid){
+ * player doesn't instant-skip a 0-length CUSTOM_PLAYLIST member. Each row's codes (both language variants) are its
+ * place in the playlist, so the player's class-first type-5 ORDER BY keeps the playlist's own order inside each class
+ * (plain files, then sheet/image tracks) instead of leaving the rows tied. Returns the member count, 0 on fail/empty.
+ * With `occurrence` (a tapped row's membership ID) the same transaction also finds that row and returns its 1-based place
+ * in the player's order of the slot (mdb_reserved_slot_player_pos), so an edit can never land between the copy and the
+ * lookup; 0 (rolled back) when the row is gone or its place can't be told. */
+static int prepare_playlist(long pid, const long long *occurrence){
     sqlite3 *d = db(); if(!d) return 0;
     if(sqlite3_exec(d, "BEGIN IMMEDIATE;", 0, 0, 0) != SQLITE_OK) return 0;
     int ok = 1, n = 0;
-    if(sqlite3_exec(d, "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) VALUES ("
-                       XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(sqlite3_exec(d, table_has_col(d, "CUSTOM_PLAYLIST_INDEX", "M3U_PATH")
+                           ? "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME,M3U_PATH) "
+                             "VALUES (" XSTR(DISKOS_RSV_LISTID) ",'diskos-book','');"
+                           : "INSERT OR IGNORE INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) "
+                             "VALUES (" XSTR(DISKOS_RSV_LISTID) ",'diskos-book');", 0, 0, 0) != SQLITE_OK) ok = 0;
     if(ok && sqlite3_exec(d, "DELETE FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=" XSTR(DISKOS_RSV_LISTID) ";", 0, 0, 0) != SQLITE_OK) ok = 0;
     if(ok){
         sqlite3_stmt *st;
-        /* IS_M3U/M3U_PATH carried over as in mdb_plan_materialize, where the table has them (V2.40+) */
-        const char *sql = playlist_has_m3u_cols(d) ?
-            "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,DURATION,ALBUM_ARTIST,"
-            "IS_M3U,M3U_PATH) "
+        /* IS_M3U/M3U_PATH carried over as in mdb_plan_materialize, where the table has them (V2.40+); the _JP codes
+         * where the table has them. Copied in the playlist's own order (mdb_playlist_songs: the order its songs were
+         * added - an M3U's file order). */
+        int m3u = playlist_has_m3u_cols(d);
+        int jp = table_has_col(d, "CUSTOM_PLAYLIST", "TITLE_CODE_JP") && table_has_col(d, "CUSTOM_PLAYLIST", "NAME_CODE_JP");
+        char sql[900];
+        snprintf(sql, sizeof sql,
+            "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,"
+            "DURATION,ALBUM_ARTIST,NAME_CODE,TITLE_CODE%s%s) "
             "SELECT " XSTR(DISKOS_RSV_LISTID) ",PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,"
-            "(CASE WHEN DURATION>0 THEN DURATION ELSE 86400000 END),ALBUM_ARTIST,IFNULL(IS_M3U,0),IFNULL(M3U_PATH,'') "
-            "FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=?1 ORDER BY ID;" :
-            "INSERT INTO CUSTOM_PLAYLIST (PLAYLIST_ID,PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,DURATION,ALBUM_ARTIST) "
-            "SELECT " XSTR(DISKOS_RSV_LISTID) ",PATH,NAME,TITLE,ALBUM,ARTIST,GENRE,DISC,TRACK,IS_CUE,IS_ISO,IS_DSD,OFFSET,"
-            "(CASE WHEN DURATION>0 THEN DURATION ELSE 86400000 END),ALBUM_ARTIST "
-            "FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=?1 "
-            /* copied in the playlist's own order (mdb_playlist_songs: the order its songs were added - an M3U's file
-             * order). The player reads the slot with no ORDER BY: without a UNIQUE(PLAYLIST_ID,PATH,TRACK) index (the
-             * owner's V2.57 DB) that is rowid = this insertion order; with one it is PATH order, and
-             * mdb_reserved_slot_player_pos maps the tapped row onto it. */
-            "ORDER BY ID;";
+            "(CASE WHEN DURATION>0 THEN DURATION ELSE 86400000 END),ALBUM_ARTIST,SEQ,SEQ%s%s "
+            "FROM (SELECT *,ROW_NUMBER() OVER (ORDER BY ID) AS SEQ FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=?1) ORDER BY SEQ;",
+            jp ? ",NAME_CODE_JP,TITLE_CODE_JP" : "", m3u ? ",IS_M3U,M3U_PATH" : "",
+            jp ? ",SEQ,SEQ" : "", m3u ? ",IFNULL(IS_M3U,0),IFNULL(M3U_PATH,'')" : "");
         if(sqlite3_prepare_v2(d, sql, -1, &st, NULL) == SQLITE_OK){
             sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
             if(sqlite3_step(st) != SQLITE_DONE) ok = 0; else n = sqlite3_changes(d);
             sqlite3_finalize(st);
         } else ok = 0;
     }
+    if(ok && n > 0 && occurrence){
+        int row = mdb_playlist_occurrence_pos(pid, *occurrence);
+        n = mdb_reserved_slot_player_pos(pid, row);
+    }
     if(ok && n > 0 && sqlite3_exec(d, "COMMIT;", 0, 0, 0) == SQLITE_OK) return n;
     sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
     return 0;
 }
-/* The 1-based position, in the player's own read of the reserved slot, of display row `row` (1-based, the playlist's
- * own order) of playlist `pid`; 0 if it can't be established (the caller then refuses rather than guess). The read has
- * the player's shape (no ORDER BY), so a DB with the stock UNIQUE(PLAYLIST_ID,PATH,TRACK) index - read in PATH order -
- * still starts the song that was tapped. A song listed twice (possible only without that index) is matched by
- * occurrence: the 2nd "A" on screen is the 2nd "A" in the slot. */
+
+int mdb_reserved_slot_set_playlist(long pid){
+    return prepare_playlist(pid, NULL);
+}
+
+int mdb_reserved_slot_start_playlist(long pid, long long occurrence){
+    return prepare_playlist(pid, &occurrence);
+}
+/* The 1-based position, in the player's own order of the reserved slot, of display row `row` (1-based, the playlist's
+ * own order) of playlist `pid`; 0 if it can't be established (the caller then refuses rather than guess). The slot row is
+ * found by the sequence number mdb_reserved_slot_set_playlist wrote as its NAME_CODE (= the display row), checked against
+ * the tapped row's PATH, TRACK, IS_CUE, IS_ISO and OFFSET, so a sheet row and a plain row sharing PATH and TRACK, or
+ * TRACK NULL beside 0, are never confused. Its position is its rank in the player's type-5 ORDER BY; any tie in the slot
+ * (flags in neither class) leaves the player's order unspecified, and then no position is given. */
 int mdb_reserved_slot_player_pos(long pid, int row){
-    sqlite3 *d = db(); if(!d || pid <= 0 || row < 1) return 0;
-    sqlite3_stmt *st; char *path = NULL; sqlite3_int64 track = 0; int occ = 0;
-    /* the tapped row's identity, and which occurrence of it (among rows 1..row) it is */
-    if(sqlite3_prepare_v2(d, "SELECT PATH, IFNULL(TRACK,0), (SELECT COUNT(*) FROM CUSTOM_PLAYLIST c2 WHERE c2.PLAYLIST_ID=?1 "
-                             "AND c2.PATH=c.PATH AND IFNULL(c2.TRACK,0)=IFNULL(c.TRACK,0) AND c2.ID<=c.ID) "
-                             "FROM CUSTOM_PLAYLIST c WHERE PLAYLIST_ID=?1 ORDER BY ID LIMIT 1 OFFSET ?2;", -1, &st, NULL) != SQLITE_OK) return 0;
-    sqlite3_bind_int64(st, 1, pid); sqlite3_bind_int(st, 2, row - 1);
-    if(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)){
-        path = strdup((const char *)sqlite3_column_text(st, 0));   /* full length: no truncated compare */
-        track = sqlite3_column_int64(st, 1); occ = sqlite3_column_int(st, 2);
-    }
+    sqlite3 *d = db();
+    if(!d || pid <= 0 || row < 1) return 0;
+    char sql[1400];
+    snprintf(sql, sizeof sql,
+        "WITH ranked AS (SELECT NAME_CODE AS seq,PATH,TRACK,IS_CUE,IS_ISO,OFFSET,"
+        "RANK() OVER (ORDER BY %s) AS r FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID="
+        XSTR(DISKOS_RSV_LISTID) "), tapped AS ("
+        "SELECT PATH,TRACK,IS_CUE,IS_ISO,OFFSET FROM CUSTOM_PLAYLIST "
+        "WHERE PLAYLIST_ID=?1 ORDER BY ID LIMIT 1 OFFSET (?2-1)) "
+        "SELECT q.r FROM ranked q JOIN tapped t ON q.PATH=t.PATH "
+        "AND q.TRACK IS t.TRACK AND q.IS_CUE IS t.IS_CUE "
+        "AND q.IS_ISO IS t.IS_ISO AND q.OFFSET IS t.OFFSET "
+        "WHERE q.seq=?2 AND q.r BETWEEN 1 AND 65536 "
+        "AND NOT EXISTS (SELECT 1 FROM ranked GROUP BY r HAVING COUNT(*)>1)",
+        MDB_ORDER_TAIL);
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_int64(st, 1, pid);
+    sqlite3_bind_int(st, 2, row);
+    int pos = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : 0;
     sqlite3_finalize(st);
-    if(!path || occ < 1){ free(path); return 0; }
-    int pos = 0, n = 0, rc = SQLITE_ERROR;
-    if(sqlite3_prepare_v2(d, "SELECT PATH,TRACK,IS_CUE,IS_ISO FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=" XSTR(DISKOS_RSV_LISTID) ";",
-                          -1, &st, NULL) == SQLITE_OK){
-        while((rc = sqlite3_step(st)) == SQLITE_ROW){
-            n++;
-            const unsigned char *p = sqlite3_column_text(st, 0);
-            if(p && !strcmp((const char *)p, path) && sqlite3_column_int64(st, 1) == track && --occ == 0){ pos = n; break; }
-        }
-        sqlite3_finalize(st);
-    }
-    free(path);
-    return (rc == SQLITE_ROW || rc == SQLITE_DONE) ? pos : 0;
+    return pos;
 }
 
 /* One-time migration: move any .m4b rows left in SONG (a pre-BOOKS build, or a device whose non-empty
@@ -2253,6 +2530,23 @@ static int diskos_assign_export_uid(sqlite3 *d, sqlite3_int64 pid){
  * mdb_playlist_sync_registry adopts stock-only playlists and fills the index's gaps and placeholders. Hidden diskOS
  * playlists (a leading 0x01 in the name, e.g. the book scope) and the reserved slot (LIST_ID < 0) never cross over.
  * Firmware without the index (no table) is left alone. */
+/* Playlists deleted on the stock side that diskOS still lists: remembered in both registries with songs, now without
+ * their stock row and without any song (see the sync's step -1). A row source over DISKOS_PL_SYNCED y. */
+#define PL_GONE_SOURCE "FROM DISKOS_PL_SYNCED y WHERE y.MEMBERS>0 AND NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=y.PID) AND NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST m WHERE m.PLAYLIST_ID=y.PID)"
+static int pl_prepare_visible(sqlite3 *d, const char *filtered,
+                              const char *plain, sqlite3_stmt **st){
+    int rc = sqlite3_prepare_v2(d, filtered, -1, st, NULL);
+    if(rc == SQLITE_OK) return 1;
+    if(rc != SQLITE_ERROR) return 0;
+
+    int ok;
+    sqlite3_int64 legacy = mdb_scalar_i64(d,
+        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='CUSTOM_PLAYLIST_INDEX' COLLATE NOCASE) "
+        "OR NOT EXISTS (SELECT 1 FROM pragma_table_info('DISKOS_PL_SYNCED') "
+        "WHERE name='MEMBERS' COLLATE NOCASE);", &ok);
+    return ok && legacy && sqlite3_prepare_v2(d, plain, -1, st, NULL) == SQLITE_OK;
+}
 static int stock_index_present(sqlite3 *d){
     int ok; sqlite3_int64 n = mdb_scalar_i64(d,
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='CUSTOM_PLAYLIST_INDEX' COLLATE NOCASE;", &ok);
@@ -2314,6 +2608,43 @@ int mdb_playlist_sync_registry(void){
     sqlite3 *d = db(); if(!d) return 0;
     if(!stock_index_present(d)) return 1;
     sqlite3_exec(d, "CREATE TABLE IF NOT EXISTS PLAYLIST_INFO (ID INTEGER PRIMARY KEY AUTOINCREMENT, NAME TEXT, ADD_TIME INT8);", 0, 0, 0);
+    /* The row source of each step below. The steps write exactly these rows, and the "anything to do?" check reads
+     * the same text, so the two cannot drift apart. */
+    /* -1: remembered playlists deleted on the stock side (see step -1) */
+    const char *gone = PL_GONE_SOURCE;
+    /* 0: playlists with members but no stock row */
+    const char *unnamed = "SELECT m.PLAYLIST_ID, IFNULL((SELECT NAME FROM PLAYLIST_INFO p WHERE p.ID=m.PLAYLIST_ID AND "
+        "substr(p.NAME,1,1)<>char(1)), 'custom list '||m.PLAYLIST_ID) FROM (SELECT DISTINCT PLAYLIST_ID FROM CUSTOM_PLAYLIST "
+        "WHERE PLAYLIST_ID>0) m WHERE NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=m.PLAYLIST_ID) "
+        "AND NOT EXISTS (SELECT 1 FROM PLAYLIST_INFO p WHERE p.ID=m.PLAYLIST_ID AND substr(p.NAME,1,1)=char(1))";
+    /* 1: stock-only playlists */
+    const char *stock_only = "SELECT LIST_ID, IFNULL(LIST_NAME,'') FROM CUSTOM_PLAYLIST_INDEX i WHERE LIST_ID>0 "
+        "AND NOT EXISTS (SELECT 1 FROM PLAYLIST_INFO p WHERE p.ID=i.LIST_ID)";
+    /* 2: visible diskOS playlists the stock index is missing */
+    const char *diskos_only = "SELECT ID, NAME FROM PLAYLIST_INFO p WHERE ID>0 AND substr(NAME,1,1)<>char(1) "
+        "AND NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=p.ID)";
+    /* 3: stock placeholder names (a CUSTOM_PLAYLIST_INDEX row filter) */
+    const char *placeholder = "LIST_ID>0 AND LIST_NAME='custom list '||LIST_ID AND EXISTS (SELECT 1 FROM PLAYLIST_INFO p "
+        "WHERE p.ID=LIST_ID AND p.NAME<>LIST_NAME AND substr(p.NAME,1,1)<>char(1))";
+    /* 4: playlists in both registries whose remembered member count is missing or out of date */
+    const char *unremembered = "SELECT c.ID,c.MEMBERS FROM (SELECT p.ID,COUNT(m.PLAYLIST_ID) AS MEMBERS "
+        "FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m ON m.PLAYLIST_ID=p.ID "
+        "WHERE p.ID>0 AND EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=p.ID) "
+        "GROUP BY p.ID) c WHERE NOT EXISTS (SELECT 1 FROM DISKOS_PL_SYNCED y "
+        "WHERE y.PID=c.ID AND y.MEMBERS=c.MEMBERS)";
+    char q[2048];
+    /* Anything to do? Every step only writes rows from its source, so when all sources are empty the whole sync
+     * changes nothing. One read-only statement answers it from one consistent snapshot, and no write transaction is
+     * opened: on this zero-timeout connection even a write that changes nothing fails at once while another
+     * connection (the player, a worker) holds RESERVED mid-write. Anything that cannot be read (a table or column an
+     * older build lacks, a lock) falls through to the full sync below, which creates what is missing. */
+    int n = snprintf(q, sizeof q, "SELECT EXISTS (SELECT 1 %s) OR EXISTS (%s) OR EXISTS (%s) OR EXISTS (%s) "
+                     "OR EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX WHERE %s) OR EXISTS (%s);",
+                     gone, unnamed, stock_only, diskos_only, placeholder, unremembered);
+    if(n > 0 && (size_t)n < sizeof q){
+        int read_ok; sqlite3_int64 pending = mdb_scalar_i64(d, q, &read_ok);
+        if(read_ok && !pending) return 2;
+    }
     int owns_txn = sqlite3_get_autocommit(d);
     if(sqlite3_exec(d, "SAVEPOINT plsync;", 0, 0, 0) != SQLITE_OK) return 0;
     int ok = 1, schema_ok;
@@ -2330,28 +2661,21 @@ int mdb_playlist_sync_registry(void){
     if(sqlite3_exec(d, "CREATE TABLE IF NOT EXISTS DISKOS_PL_SYNCED(PID INTEGER PRIMARY KEY, MEMBERS INTEGER NOT NULL DEFAULT 0);",
                     0, 0, 0) != SQLITE_OK) ok = 0;
     sqlite3_exec(d, "ALTER TABLE DISKOS_PL_SYNCED ADD COLUMN MEMBERS INTEGER NOT NULL DEFAULT 0;", 0, 0, 0);   /* an earlier build's table */
-    const char *gone = "FROM DISKOS_PL_SYNCED y WHERE y.MEMBERS>0 "
-        "AND NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=y.PID) "
-        "AND NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST m WHERE m.PLAYLIST_ID=y.PID)";
-    char q[600];
-    snprintf(q, sizeof q, "DELETE FROM PLAYLIST_INFO WHERE ID IN (SELECT PID %s);", gone);
-    if(ok && sqlite3_exec(d, q, 0, 0, 0) != SQLITE_OK) ok = 0;
-    snprintf(q, sizeof q, "DELETE FROM DISKOS_PL_SYNCED WHERE PID IN (SELECT PID %s);", gone);
-    if(ok && sqlite3_exec(d, q, 0, 0, 0) != SQLITE_OK) ok = 0;
+    /* each statement is built from its row source; a text that does not fit fails the sync instead of running cut */
+#define PLSYNC_SQL(...) (n = snprintf(q, sizeof q, __VA_ARGS__), n > 0 && (size_t)n < sizeof q)
+    if(ok && !(PLSYNC_SQL("DELETE FROM PLAYLIST_INFO WHERE ID IN (SELECT PID %s);", gone) &&
+               sqlite3_exec(d, q, 0, 0, 0) == SQLITE_OK)) ok = 0;
+    if(ok && !(PLSYNC_SQL("DELETE FROM DISKOS_PL_SYNCED WHERE PID IN (SELECT PID %s);", gone) &&
+               sqlite3_exec(d, q, 0, 0, 0) == SQLITE_OK)) ok = 0;
     /* 0. every playlist that has members gets a stock row (the diskOS name, else stock's own placeholder form). This is
      *    the player's own first-start migration done in full: if diskOS writes into a fresh, still-empty index before
      *    the player migrates, the player may treat it as migrated and skip - so nothing may depend on it doing so. */
-    if(sqlite3_exec(d,
-        "INSERT INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) "
-        "SELECT m.PLAYLIST_ID, IFNULL((SELECT NAME FROM PLAYLIST_INFO p WHERE p.ID=m.PLAYLIST_ID AND substr(p.NAME,1,1)<>char(1)), "
-        "'custom list '||m.PLAYLIST_ID) FROM (SELECT DISTINCT PLAYLIST_ID FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID>0) m "
-        "WHERE NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=m.PLAYLIST_ID) "
-        "AND NOT EXISTS (SELECT 1 FROM PLAYLIST_INFO p WHERE p.ID=m.PLAYLIST_ID AND substr(p.NAME,1,1)=char(1));", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(ok && !(PLSYNC_SQL("INSERT INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) %s;", unnamed) &&
+               sqlite3_exec(d, q, 0, 0, 0) == SQLITE_OK)) ok = 0;
     /* 1. adopt stock-only playlists under their stock id + name, each with its own export identity */
     sqlite3_stmt *sel = NULL;
-    if(sqlite3_prepare_v2(d, "SELECT LIST_ID, IFNULL(LIST_NAME,'') FROM CUSTOM_PLAYLIST_INDEX i WHERE LIST_ID>0 "
-                             "AND NOT EXISTS (SELECT 1 FROM PLAYLIST_INFO p WHERE p.ID=i.LIST_ID) ORDER BY LIST_ID;",
-                          -1, &sel, NULL) != SQLITE_OK) ok = 0;
+    if(ok && !(PLSYNC_SQL("%s ORDER BY LIST_ID;", stock_only) &&
+               sqlite3_prepare_v2(d, q, -1, &sel, NULL) == SQLITE_OK)) ok = 0;
     int rc = ok ? SQLITE_DONE : SQLITE_ERROR;
     while(ok && (rc = sqlite3_step(sel)) == SQLITE_ROW){
         sqlite3_int64 id = sqlite3_column_int64(sel, 0);
@@ -2369,22 +2693,16 @@ int mdb_playlist_sync_registry(void){
     if(sel) sqlite3_finalize(sel);
     /* 2. give stock every visible diskOS playlist it is missing, and 3. replace stock's migration placeholders
      *    ("custom list <id>") with the diskOS name. A name someone set on the stock side is left as it is. */
-    if(ok && sqlite3_exec(d,
-        "INSERT INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) "   /* M3U_PATH not named: only V2.57's index is confirmed */
-        "SELECT ID, NAME FROM PLAYLIST_INFO p WHERE ID>0 AND substr(NAME,1,1)<>char(1) "
-        "AND NOT EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=p.ID);", 0, 0, 0) != SQLITE_OK) ok = 0;
-    if(ok && sqlite3_exec(d,
-        "UPDATE CUSTOM_PLAYLIST_INDEX SET LIST_NAME=(SELECT NAME FROM PLAYLIST_INFO p WHERE p.ID=LIST_ID) "
-        "WHERE LIST_ID>0 AND LIST_NAME='custom list '||LIST_ID AND EXISTS (SELECT 1 FROM PLAYLIST_INFO p "
-        "WHERE p.ID=LIST_ID AND p.NAME<>LIST_NAME AND substr(p.NAME,1,1)<>char(1));", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(ok && !(PLSYNC_SQL("INSERT INTO CUSTOM_PLAYLIST_INDEX (LIST_ID,LIST_NAME) %s;", diskos_only) &&   /* M3U_PATH not named: only V2.57's index is confirmed */
+               sqlite3_exec(d, q, 0, 0, 0) == SQLITE_OK)) ok = 0;
+    if(ok && !(PLSYNC_SQL("UPDATE CUSTOM_PLAYLIST_INDEX SET LIST_NAME=(SELECT NAME FROM PLAYLIST_INFO p WHERE p.ID=LIST_ID) "
+                          "WHERE %s;", placeholder) &&
+               sqlite3_exec(d, q, 0, 0, 0) == SQLITE_OK)) ok = 0;
     /* 4. remember every playlist now in both registries (step -1's evidence for a later stock-side deletion); only a
      *    new row or a changed member count is written, so a sync of agreeing registries writes nothing */
-    if(ok && sqlite3_exec(d, "INSERT OR REPLACE INTO DISKOS_PL_SYNCED(PID, MEMBERS) "
-                             "SELECT c.ID,c.MEMBERS FROM (SELECT p.ID,COUNT(m.PLAYLIST_ID) AS MEMBERS "
-                             "FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m ON m.PLAYLIST_ID=p.ID "
-                             "WHERE p.ID>0 AND EXISTS (SELECT 1 FROM CUSTOM_PLAYLIST_INDEX i WHERE i.LIST_ID=p.ID) "
-                             "GROUP BY p.ID) c WHERE NOT EXISTS (SELECT 1 FROM DISKOS_PL_SYNCED y "
-                             "WHERE y.PID=c.ID AND y.MEMBERS=c.MEMBERS);", 0, 0, 0) != SQLITE_OK) ok = 0;
+    if(ok && !(PLSYNC_SQL("INSERT OR REPLACE INTO DISKOS_PL_SYNCED(PID, MEMBERS) %s;", unremembered) &&
+               sqlite3_exec(d, q, 0, 0, 0) == SQLITE_OK)) ok = 0;
+#undef PLSYNC_SQL
     if(ok && owns_txn && schema_ok && sqlite3_total_changes(d) == changes0){
         int same; sqlite3_int64 schema1 = mdb_scalar_i64(d, "PRAGMA schema_version;", &same);
         /* Nothing to publish: end the transaction without a commit, so no EXCLUSIVE lock is requested. */
@@ -2623,6 +2941,18 @@ long mdb_book_scope_set(const char *path){
 int mdb_playlist_add_group(long pid, const char *col, const char *val){
     if(pid<=0 || !col || !val || !val[0]) return 0;
     if(strcmp(col,"ALBUM") && strcmp(col,"ARTIST") && strcmp(col,"GENRE")) return 0;   /* whitelist */
+    if(!strcmp(col,"GENRE")){   /* a genre is a token (genre_has), not the whole stored value: add exactly the songs it shows */
+        int n = 0;
+        for(int i = 0; i < g_n; i++) if(genre_has(g_songs[i].genre, val)) n++;
+        if(!n) return 0;
+        int *ids = malloc((size_t)n * sizeof *ids);
+        if(!ids) return -1;
+        int k = 0;
+        for(int i = 0; i < g_n && k < n; i++) if(genre_has(g_songs[i].genre, val)) ids[k++] = g_songs[i].id;
+        int r = mdb_playlist_add_ids(pid, ids, k);
+        free(ids);
+        return r;
+    }
     sqlite3 *d = db(); if(!d) return -1;
     char sql[1600];
     snprintf(sql, sizeof sql,
@@ -3048,7 +3378,10 @@ int mdb_playlist_rename(long pid, const char *name){
     int owns_txn = sqlite3_get_autocommit(d);
     if(sqlite3_exec(d, "SAVEPOINT plrename;", 0, 0, 0) != SQLITE_OK) return 0;
     sqlite3_stmt *st; int ok = 0;
-    if(sqlite3_prepare_v2(d, "UPDATE PLAYLIST_INFO SET NAME=? WHERE ID=?;", -1, &st, NULL) == SQLITE_OK){
+    if(pl_prepare_visible(d,
+            "UPDATE PLAYLIST_INFO SET NAME=? WHERE ID=? "
+            "AND ID NOT IN (SELECT y.PID " PL_GONE_SOURCE ");",
+            "UPDATE PLAYLIST_INFO SET NAME=? WHERE ID=?;", &st)){
         sqlite3_bind_text(st, 1, name?name:"", -1, SQLITE_STATIC);
         sqlite3_bind_int64(st, 2, pid);
         ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(d) > 0;   /* real rename only */
@@ -3097,9 +3430,9 @@ int mdb_playlist_delete(long pid){
 }
 /* List a playlist's songs in its OWN order - the order they were added (an imported M3U keeps its file order;
  * owner decision 2026-09-27). Display, removal, export and the play slot all use this order. A play copies the
- * members into the reserved slot in this order; the player reads that slot with no ORDER BY, which is this order
- * without a UNIQUE(PLAYLIST_ID,PATH,TRACK) index (the owner's V2.57 DB) and PATH order with one - there
- * mdb_reserved_slot_player_pos still starts the tapped song (next/prev then follow PATH order). */
+ * members into the reserved slot with this order as their codes; the player plays plain files in this order, then
+ * sheet/image tracks in this order (its type-5 ORDER BY is class first), and mdb_reserved_slot_player_pos starts the
+ * tapped song in that order. */
 int mdb_playlist_songs(long pid, mdb_song_t *out, int cap){
     if(pid<=0) return 0;
     sqlite3 *d = db(); if(!d) return 0;
@@ -3159,6 +3492,34 @@ int mdb_playlist_occurrence_pos(long pid, long long occurrence){
     sqlite3_bind_int64(st,1,pid); sqlite3_bind_int64(st,2,occurrence);
     int pos=sqlite3_step(st)==SQLITE_ROW ? sqlite3_column_int(st,0) : 0;
     sqlite3_finalize(st); return pos;
+}
+int mdb_playlist_occurrence_rows(long pid, long long occurrence, int cap,
+                                 int **ids, int *pos1){
+    *ids = NULL;
+    *pos1 = 0;
+    sqlite3 *d = db();
+    if(!d || sqlite3_exec(d, "BEGIN", 0, 0, 0) != SQLITE_OK) return -1;
+
+    int n = mdb_playlist_rows(pid, NULL, 0);
+    if(n > cap) n = -1;
+    if(n > 0){
+        *pos1 = mdb_playlist_occurrence_pos(pid, occurrence);
+        if(*pos1 < 1 || *pos1 > n){
+            n = 0;
+        } else {
+            *ids = malloc((size_t)n * sizeof **ids);
+            if(!*ids || mdb_playlist_rows(pid, *ids, n) != n) n = -1;
+        }
+    }
+    if(sqlite3_exec(d, "COMMIT", 0, 0, 0) != SQLITE_OK){
+        sqlite3_exec(d, "ROLLBACK", 0, 0, 0);
+        n = -1;
+    }
+    if(n <= 0){
+        free(*ids);
+        *ids = NULL;
+    }
+    return n;
 }
 int mdb_playlist_remove_occurrence(long pid, long long occurrence){
     sqlite3 *d=db(); if(!d) return 0;
@@ -3592,7 +3953,16 @@ int mdb_playlists_counted(char names[][MDB_STR], long *ids, int *counts, int cap
         ? "SELECT p.NAME,p.ID,COUNT(m.PLAYLIST_ID) FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m "
           "ON m.PLAYLIST_ID=p.ID WHERE p.NAME<>? GROUP BY p.ID ORDER BY p.ADD_TIME,p.ID;"
         : "SELECT NAME,ID FROM PLAYLIST_INFO WHERE NAME<>? ORDER BY ADD_TIME,ID;";
-    if(sqlite3_prepare_v2(d, q, -1, &st, NULL) != SQLITE_OK) return 0;
+    /* A stock-side deletion the registry sync could not commit yet (another connection held the lock) stays hidden:
+     * picked and given a song, the playlist would no longer look deleted and the sync would bring it back. Without
+     * the tables this needs (no stock index, or before the first sync) the plain listing is used. */
+    const char *live = counts
+        ? "SELECT p.NAME,p.ID,COUNT(m.PLAYLIST_ID) FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m "
+          "ON m.PLAYLIST_ID=p.ID WHERE p.NAME<>? AND p.ID NOT IN (SELECT y.PID " PL_GONE_SOURCE ") "
+          "GROUP BY p.ID ORDER BY p.ADD_TIME,p.ID;"
+        : "SELECT p.NAME,p.ID FROM PLAYLIST_INFO p WHERE p.NAME<>? AND p.ID NOT IN (SELECT y.PID " PL_GONE_SOURCE ") "
+          "ORDER BY p.ADD_TIME,p.ID;";
+    if(!pl_prepare_visible(d, live, q, &st)) return 0;
     sqlite3_bind_text(st, 1, BOOK_SCOPE_NAME, -1, SQLITE_STATIC);   /* hide the reserved book-scope playlist */
     int n=0;
     while(n<cap && sqlite3_step(st) == SQLITE_ROW){
@@ -3641,6 +4011,95 @@ int mdb_playlist_export(long pid, const char *name, char *outname, int cap){
     return result;
 }
 
+/* Is LIST_SONG_0 a snapshot of exactly the queue a 0100 build of (list_type, name) makes? (see musicdb.h) The V2.57
+ * player builds it with INSERT ... SELECT FROM SONG (mq_player 0x6b9c2c) under the same filter and ORDER BY as
+ * play_list_clause / MDB_ALBUM_ORDER (types 7 and 8 too, by the payload the player parses with %[^"]), books included,
+ * so the comparison is against that SELECT unfiltered. The INSERT copies TRACK, IS_CUE, IS_ISO and OFFSET as they are and
+ * binds SONG_TYPE per builder: 3 album (0x438ed8), 10 genre (0x439154), 2 artist, artist+album and genre+album (0x438c1c,
+ * 0x43975c, 0x439950), 5 playlist (0x439504); all are compared. Its ORDER BY takes the _JP title/name codes when the
+ * player's language is 3 (0x4ce430-0x4ce460; the language read here is SYSCONFIG.LANGUAGE, unreadable = can't tell).
+ * Rows equal in the sort key may come out in either order: that reads as "no", never as a false "yes". */
+static int queue_language(void){                 /* SYSCONFIG.LANGUAGE, -1 when it cannot be read; never waits */
+    sqlite3 *c = NULL; int v = -1;
+    if(sqlite3_open_v2(MDB_SYSCONFIG_PATH, &c, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK){
+        sqlite3_busy_timeout(c, 0);
+        sqlite3_stmt *st;
+        if(sqlite3_prepare_v2(c, "SELECT LANGUAGE FROM SYSCONFIG WHERE ID=1;", -1, &st, NULL) == SQLITE_OK){
+            if(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) == SQLITE_INTEGER) v = sqlite3_column_int(st, 0);
+            sqlite3_finalize(st);
+        }
+    }
+    if(c) sqlite3_close(c);
+    return v;
+}
+static int order_jp(const char *order, char *out, size_t cap){   /* every TITLE_CODE / NAME_CODE -> its _JP column */
+    size_t o = 0;
+    for(const char *p = order; *p; ){
+        const char *hit = NULL; size_t hl = 0;
+        if(!strncmp(p, "TITLE_CODE", 10)){ hit = "TITLE_CODE_JP"; hl = 10; }
+        else if(!strncmp(p, "NAME_CODE", 9)){ hit = "NAME_CODE_JP"; hl = 9; }
+        if(hit){ size_t n = strlen(hit); if(o + n >= cap) return 0; memcpy(out + o, hit, n); o += n; p += hl; }
+        else { if(o + 1 >= cap) return 0; out[o++] = *p++; }
+    }
+    out[o] = 0;
+    return 1;
+}
+static int queue_match(int list_type, const char *name, int before){
+    if(!name) return -1;
+    char k1[1024], k2[1024], where[160], jp[1024];
+    const char *order = MDB_ALBUM_ORDER, *p1 = name, *p2 = NULL;
+    if(list_type == 7 || list_type == 8){
+        const char *fmt = list_type == 8 ? "{\"style\":\"%1023[^\"]\", \"album\":\"%1023[^\"]\"}"
+                                         : "{\"artist\":\"%1023[^\"]\", \"album\":\"%1023[^\"]\"}";
+        if(sscanf(name, fmt, k1, k2) != 2 || !k1[0] || !k2[0]) return -1;
+        p1 = k1; p2 = k2;
+        if(list_type == 8) snprintf(where, sizeof where, "GENRE=?1 AND ALBUM=?2");
+        else {
+            int cls = mdb_artist_class_type();          /* the player's Artist setting decides the field, as in mdb_album_plan */
+            if(cls < 0) return -1;
+            snprintf(where, sizeof where, "%s=?1 AND ALBUM=?2", cls == 1 ? "COALESCE(ALBUM_ARTIST,ARTIST)" : "ARTIST");
+        }
+    } else if(list_type == 2 || list_type == 3 || list_type == 10){
+        const char *col;
+        if(!play_list_clause(list_type, &order, &col) || !col) return -1;
+        snprintf(where, sizeof where, "%s=?1", col);
+    } else return -1;
+    int lang = queue_language();
+    if(lang < 0) return -1;
+    if(lang == 3){ if(!order_jp(order, jp, sizeof jp)) return -1; order = jp; }
+    char sql[2400];
+    int w = snprintf(sql, sizeof sql,
+        "WITH Q AS (SELECT ROW_NUMBER() OVER (ORDER BY ID) AS N,PATH,TRACK AS T,IS_CUE,IS_ISO,OFFSET,SONG_TYPE FROM LIST_SONG_0),"
+        "S AS (SELECT ROW_NUMBER() OVER (ORDER BY %s) AS N,PATH,TRACK AS T,IS_CUE,IS_ISO,OFFSET FROM SONG WHERE %s) "
+        "SELECT (SELECT COUNT(*) FROM Q),(SELECT COUNT(*) FROM S),"
+        "(SELECT COUNT(*) FROM Q JOIN S ON Q.N=S.N AND Q.PATH IS S.PATH AND Q.T IS S.T AND Q.IS_CUE IS S.IS_CUE"
+        " AND Q.IS_ISO IS S.IS_ISO AND Q.OFFSET IS S.OFFSET AND Q.SONG_TYPE IS ?3),"
+        "(SELECT COUNT(DISTINCT SONG_TYPE)=1 AND COUNT(SONG_TYPE)=COUNT(*) AND MIN(SONG_TYPE) IS NOT ?3 FROM Q);",
+        order, where);
+    if(w < 0 || w >= (int)sizeof sql) return -1;
+    sqlite3 *d = NULL; sqlite3_stmt *q = NULL; int r = -1;
+    if(sqlite3_open_v2(DB_PATH, &d, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) goto out;
+    sqlite3_busy_timeout(d, 0);                          /* the UI thread never waits on the player's write lock */
+    if(sqlite3_prepare_v2(d, sql, -1, &q, NULL) != SQLITE_OK) goto out;
+    sqlite3_bind_text(q, 1, p1, -1, SQLITE_STATIC);
+    if(p2) sqlite3_bind_text(q, 2, p2, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 3, list_type == 7 || list_type == 8 ? 2 : list_type);   /* the SONG_TYPE that build writes */
+    if(sqlite3_step(q) == SQLITE_ROW){                   /* one statement = one snapshot of both tables */
+        sqlite3_int64 nq = sqlite3_column_int64(q, 0), ns = sqlite3_column_int64(q, 1), nm = sqlite3_column_int64(q, 2);
+        r = nq > 0 && nq == ns && nm == nq;
+        if(before && !r && !sqlite3_column_int(q, 3)) r = -1;   /* "no" only from a queue with one known, other marker */
+    }
+out:
+    if(q) sqlite3_finalize(q);
+    if(d) sqlite3_close(d);
+    return r;
+}
+int mdb_queue_is_list(int list_type, const char *name){
+    return queue_match(list_type, name, 0);
+}
+int mdb_queue_before_list(int list_type, const char *name){
+    return queue_match(list_type, name, 1);
+}
 /* Up Next (see musicdb.h). A dedicated READ-ONLY connection with a short busy timeout: the queue is read on the UI
  * thread, so it must never wait seconds for the player's write lock (BUSY -> "updating", retried) nor queue behind the
  * art threads on the shared handle. Each read is ONE statement, so the current-song lookup (pos_id, else a path only

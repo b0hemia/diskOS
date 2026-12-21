@@ -7,6 +7,7 @@
 #ifndef THEME_H
 #define THEME_H
 #include <stdint.h>
+#include <time.h>     /* time_t: theme_auto_variant_at */
 #include "lvgl/lvgl.h"
 
 #include "theme_roles.h"   /* theme_color_role_t (LVGL-free) */
@@ -32,7 +33,20 @@ int theme_font_size(void);   /* 0 Small, 1 Medium (default), 2 Large: cfg "font_
 #define TF(role) theme_font(THEME_FONT_##role)
 
 void        theme_init(void);
+const uint32_t *theme_fixed_palette(void);
+void theme_preview_texture_release(void);
+bool theme_preview_texture_ok(void);
+void theme_preview_fonts_release(void);
 int         theme_variant(void);                    /* 0 dark, 1 light (the active one) */
+/* Appearance "Auto" (cfg theme_variant 2): light from THEME_AUTO_LIGHT_FROM:00 to THEME_AUTO_LIGHT_UNTIL:00 local time, dark
+ * otherwise, chosen when the UI starts (boot, after the RTC is loaded, or a theme re-launch). The palette is fixed for a
+ * run; nothing re-launches the UI on its own. Before the clock is set (earlier than 2024) the variant Auto installed last
+ * (cfg theme_auto_variant) stays. */
+#define THEME_VARIANT_AUTO 2
+#define THEME_AUTO_LIGHT_FROM 7
+#define THEME_AUTO_LIGHT_UNTIL 19
+#define THEME_AUTO_CLOCK_SET (1704067200L - 86400L)   /* allow local Jan 1, 2024 to fall on the previous UTC day */
+int         theme_auto_variant_at(time_t now, int last);   /* 0 dark / 1 light for Auto at `now`; `last` if unset */
 int         theme_outdoor(void);                    /* 1 = Outdoor mode (light variant + full backlight) this run */
 /* Built-in colour presets (cfg "theme_preset"): 0 = Default, then the generated ones (theme_presets.inc). Each has an
  * explicit dark and light palette; Appearance / Outdoor pick which of the two is active. */
@@ -53,14 +67,21 @@ typedef enum {
     THEME_TRAIT_NP_BIG_PLAY,    /* Now Playing: dot-matrix title, play/pause as a filled accent circle */
     THEME_TRAIT_COUNT
 } theme_trait_t;
+#ifdef DISKOS_HOST
 int         theme_trait(theme_trait_t t);
-/* A theme's own language beyond colour: its fonts, background texture, title case and component kit. Each unique
- * theme has one (theme_defs.c); Default and custom themes have none (Default's fonts and components). */
+#else
+int theme_grid_active(void);
+static inline int theme_trait(theme_trait_t t){
+    return t == THEME_TRAIT_DOT_GRID && theme_grid_active();
+}
+#endif
+/* Texture, title case and plain layout are shared by the engine and the host reference. */
 typedef enum { THEME_TEX_NONE, THEME_TEX_DOTS, THEME_TEX_GRID, THEME_TEX_SCANLINES, THEME_TEX_PAPER, THEME_TEX_BEZEL } theme_texture_t;
 typedef enum { THEME_CASE_KEEP, THEME_CASE_UPPER, THEME_CASE_LOWER } theme_case_t;
 /* screens a textured theme draws on plain canvas (its design says so); every other screen shows the texture */
 enum { THEME_PLAIN_HOME = 1, THEME_PLAIN_LIBRARY = 2, THEME_PLAIN_NOWPLAYING = 4 };
 struct theme_kit;
+/* Definitions in theme_defs.c are used by the host's compiled-layout reference. */
 typedef struct theme_def {
     const char *name;                         /* the preset name (theme_presets.inc) */
     struct {
@@ -77,15 +98,34 @@ typedef struct theme_def {
 const theme_def_t *theme_def(void);
 int         theme_screen_plain(unsigned which);   /* 1 = this screen is plain canvas in the active theme */
 const lv_font_t *theme_font_substitute(const lv_font_t *f);   /* Default face -> the theme's (NULL = keep) */           /* the active theme's definition, NULL for Default / custom */
-const theme_def_t *theme_def_find(const char *name);   /* theme_defs.c */
+#ifdef DISKOS_HOST
+const theme_def_t *theme_def_find(const char *name);
 /* theme d's face for font role r as a copy in caller storage (tf; ft = TTC step) with the international/CJK fallback
  * attached, whether or not d is active. NULL = d has no such face. */
 const lv_font_t *theme_font_chain(const theme_def_t *d, int r, lv_font_t *tf, lv_font_t *ft);
+#endif
 void        theme_settings_switch(lv_obj_t *sw); /* shared round Settings control, protected from kit restyling */
 void        theme_list_row(lv_obj_t *row);         /* call after a list row is filled: flat style + accent chevrons */
 char       *theme_lower(char *dst, int cap, const char *src);   /* as theme_upper, lower-cased */
 void        theme_case_text(lv_obj_t *label, const char *text);   /* text in the theme's case (not a title form) */
 const lv_font_t *theme_font_smaller(const lv_font_t *f);   /* the theme's next smaller text face, NULL = none */
+/* Show text on one line in at most maxw px: in font if it fits, else the largest smaller UI face that fits (UI_12 last),
+ * else cut with "...". Start with the original text and font when refitting. */
+void        theme_label_fit(lv_obj_t *label, const char *text, const lv_font_t *font, int maxw);
+/* Drop positive tracking if it is the only reason the full caption cannot fit. */
+void        theme_label_fit_relax_tracking(lv_obj_t *label, const char *text, const lv_font_t *font, int maxw);
+/* One line, "..." when too long, its box exactly the line height of whatever font the label has now or is given later
+ * (a theme restyle included): a fixed box shorter than the line cut descenders off, no fixed height wrapped the text
+ * onto the line below. Safe to call again on a reused row label. */
+void        theme_label_one_line(lv_obj_t *label);
+/* Set text, cut with "..." (whole UTF-8 characters) to maxw px in the label's own font and letter spacing. For text a theme
+ * has already cased. Uses an empty string when even the dots are too wide. */
+void        theme_label_cut(lv_obj_t *label, const char *text, int maxw);
+/* Where text really reaches inside a line box of font (fallback glyphs included, drawn on font's baseline as LVGL does):
+ * top = the tallest accented capital, bottom = one past the deepest descender (Latin and Cyrillic). */
+void        theme_font_ink(const lv_font_t *font, int *top, int *bottom);
+/* Position the second line at or below min_y, one pixel clear of the sampled ink. */
+int         theme_stack_y(const lv_font_t *top_font, int top_y, const lv_font_t *sub_font, int min_y);
 const lv_font_t *theme_title_smaller(const lv_font_t *f);   /* a title's next smaller face (HEADER_SM first), NULL = none */
 extern const char theme_title_tag;   /* user_data of a header title sized by title_fit (ui.c): a title to the kit */
 /* set on a screen title that stepped down from the header face to fit: still a title to the theme kit */
@@ -97,11 +137,14 @@ void        theme_title_text(lv_obj_t *label, const char *text);   /* set a scre
 char       *theme_upper(char *dst, int cap, const char *src);
 void        theme_screen_bg(lv_obj_t *root);       /* a screen root's background: canvas, plus the dot grid if any */
 void        theme_screen_solid(lv_obj_t *root);    /* this screen is plain canvas even in a dot-grid theme */
+bool        theme_screen_no_bezel(lv_obj_t *root); /* a surface with its own dial */
 const lv_font_t *theme_font_base(int px);          /* Montserrat 14/16/18/20: the symbol-carrying base of the
                                                     * international/CJK fallback chains (never themed) */
 lv_color_t  theme_color(theme_color_role_t role);
 lv_color_t  theme_color_from_rgb(uint32_t rgb);     /* runtime colours: album accent, user-picked RGB */
 lv_color_t  theme_on_color(lv_color_t bg);          /* readable text on a fill of bg (ON_ACCENT, else black/white) */
+int         theme_canvas_dark(void);              /* the canvas reads as dark: WCAG luminance below 0.1791, where white and black contrast equally */
+lv_color_t  theme_back_edge_color(int dark);      /* interactive Back edge: white on a dark canvas, black on a light one */
 lv_color_t  theme_accent_from_rgb(uint32_t rgb);    /* an album/user ACCENT made readable on this variant's surfaces */
 lv_color_t  theme_accent_from_hsv(uint16_t h, uint8_t s, uint8_t v);   /* a generated accent (no-art fallback), same fit */
 uint32_t    theme_rgb(theme_color_role_t role);     /* the role's 0xRRGGBB (for code that stores RGB ints) */

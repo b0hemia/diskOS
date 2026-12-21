@@ -1,0 +1,33 @@
+name: diskOS bug
+description: Something on the Disc does not work as expected.
+body:
+  - type: input
+    id: diskos
+    attributes:
+      label: diskOS version
+      description: The diskOS row in Settings > Device > Device Info, for example 1.2.3.
+    validations:
+      required: true
+  - type: input
+    id: fiio
+    attributes:
+      label: FiiO firmware
+      description: The Firmware row on the same screen, for example V2.57.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen
+      description: What you tapped, which screen, whether it happens every time.
+  - type: textarea
+    id: files
+    attributes:
+      label: Files involved
+      description: For library, cover or playback problems - the file format (FLAC, MP3, Opus...), folder layout and the tagger you used.

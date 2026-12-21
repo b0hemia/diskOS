@@ -47,7 +47,11 @@
 #include "fwcaps.h"
 #include "musicdb.h"
 #include "prof.h"
-#include "lvgl/src/drivers/evdev/lv_evdev.h"
+#include "disc_touch.h"
+#include "frame_trace.h"
+#include "frame_clock.h"
+#include "touch_scroll.h"
+#include "motion.h"
 #include "config.h"
 #include "lastfm.h"
 #include "scanner.h"
@@ -60,6 +64,8 @@
 #include "system.h"
 #include "cast_session.h"
 #include "sdio.h"
+#include "sd_theme_seed.h"
+#include "theme_selection.h"
 #include "custom_saver_apply.h"
 #include "custom_picker_ui.h"
 #include "art.h"
@@ -121,6 +127,16 @@ static int shutdown_input_blocked(void){
     pw_phase_t p = power_shutdown_phase();
     return p == PW_DRAIN || p == PW_SYNC || p == PW_HANDOFF || shutdown_anim_active();
 }
+static void screen_shutdown_released(int was_blocked, unsigned screen_gen,
+                                     unsigned applied_seq, int *player_off){
+    if(!was_blocked || shutdown_input_blocked() || !fw_power_key_driveable()) return;
+
+    int on;
+    unsigned seq, gen;
+    ipc_screen_snapshot(&on, &seq, NULL, &gen);
+    if(gen == screen_gen && seq != applied_seq && on >= 0)
+        *player_off = !on;
+}
 void ui_backlight_hold(void);              /* settings.c: positive levels wait for the release */
 void ui_backlight_release(int fallback);   /* settings.c: light the latest held level (else fallback) */
 void ui_np_wake(void);                     /* ui.c: visible sharp-cover demand after a wake */
@@ -134,7 +150,11 @@ static void draw_set_dark(int dark){
     lv_display_t *d = lv_display_get_default();
     if(!d) return;
     g_draw_dark = dark;
+    frame_clock_dark(dark);
     if(dark){
+        touch_scroll_cancel();
+        albumwall_drag_cancel();
+        screen_backdrag_abort();
         saver_dark();   /* a Custom lock-screen image and its overlay are deleted before the panel goes dark */
         custom_picker_dark();   /* an open GIF preview stops decoding and gives back its card lease before the panel goes dark */
         /* Discard pending redraws before disabling the queue, including a saver pop. */
@@ -148,7 +168,7 @@ static void draw_set_dark(int dark){
         lv_obj_invalidate(lv_display_get_layer_bottom(d));
         lv_obj_invalidate(lv_display_get_layer_top(d));
         lv_obj_invalidate(lv_display_get_layer_sys(d));
-        lv_refr_now(d);
+        frame_clock_refresh(true);
         ui_backlight_release(ui_effective_brightness());
     }
 }
@@ -160,10 +180,6 @@ static lv_obj_t   *g_dbgdot = NULL;
 static int         g_dbg = 0;          /* show tap dot (only if /usr/data/touch_dbg) */
 
 #define SWIPE_THRESH_DEFAULT 60
-/* The back-swipe must START on the left side of the 360px screen (and travel
- * rightwards), so a horizontal swipe on the right side never goes back. */
-#define BACK_START_MAX_X 64    /* back-swipe must START near the left edge (iOS-style) so it
-                                * doesn't fight horizontal drift during a vertical list scroll */
 /* On Now Playing the seek ring fills the screen, so a seek can start anywhere.
  * A navigation swipe (back / hub) is told apart from a seek by being a LONG,
  * STRAIGHT, horizontal slide - a seek drag follows the ring's curve, so it is
@@ -335,7 +351,7 @@ void ui_clock_text_ago(uint64_t age_ms, char *out, int cap){
     time_t now = time(NULL);
     if(now < 1704067200){
         unsigned min = (unsigned)(age_ms / 60000u);
-        if(min) snprintf(out, cap, "%u min ago", min); else snprintf(out, cap, "just now");
+        if(min) snprintf(out, cap, tr("%u min ago"), min); else snprintf(out, cap, "%s", tr("just now"));
         return;
     }
     time_t when = now - (time_t)(age_ms / 1000u);
@@ -363,6 +379,7 @@ static void status_poll_cb(lv_timer_t *t){
     int known = power_charging(&cur, &report);
     charging = known > 0;
     power_battery_observe(batt, power_battery_charging_decide(known, cur));
+    power_chargeoff_observe(batt);   /* the Charging dialog's percentage, while it is up */
     {   /* diskos_boot.log: one line whenever the answer or where it comes from changes (at most once per poll) */
         static int last_known = -2, last_source = -1;
         int source = report >= 0;
@@ -398,9 +415,7 @@ static void status_poll_cb(lv_timer_t *t){
 
     wifi=wifi_connectivity()==1; /* certified worker snapshot, including association and DHCP ownership */
 
-    /* BT icon = the ACTUAL radio state via bt_radio_on() (a cheap rfkill /sys read, no process spawn).
-     * Using the cfg "bt_on" intent alone went stale when the stock firmware brought BT up at boot out
-     * from under us (icon/tile said off while BT was really on). rfkill reflects reality either way. */
+    /* The BT icon reads controller presence and rfkill from sysfs. */
     bt = bt_radio_on();
 
     home_set_status(batt, charging, wifi, bt);
@@ -467,6 +482,9 @@ int ui_seek_to(long ms){
     /* A seek drives the player's current (card-backed) track, so it is card access like any other: never
      * before this boot's launch verdict qualified the player, and never while SD access is held. */
     if(!ui_local_playback_allowed()) return -1;
+#ifdef DISKOS_TEST_OUTPUTS
+    if(!modes_usb_playback_ready()) return -1;
+#endif
     if(ms < 0) ms = 0;
     track_state_t sought;
     ipc_get_state(&sought);
@@ -478,6 +496,12 @@ int ui_seek_to(long ms){
         local_seek_sent(&sought);
     }
     fprintf(stderr,"seek %ldms -> %s (rc=%d)\n", ms, f, rc); fflush(stderr);
+    return rc;
+}
+int ui_output_seek(long ms, unsigned gen, const track_state_t *st){
+    if(!ui_local_playback_allowed()) return -1;
+    int rc = ipc_seek_if_current(ms, gen, st->playback_token);
+    if(rc == 0) local_seek_sent(st);
     return rc;
 }
 int ui_apply_eq(int preset){
@@ -516,8 +540,9 @@ void ui_set_gain(int high){     if(high<0) return; const char *tag=fw_gain_tag()
 static void route_loss_invalidate_seek(void);
 void ui_set_output(int spdif){  if(spdif<0) return; route_loss_invalidate_seek(); modes_output_switch(spdif ? OUT_SPDIF : OUT_INTERNAL); } /* stop -> 0666 route -> 0657 -> resume, see modes.c */
 void ui_set_dac_filter(int idx){ if(idx<0||idx>5) return; char f[16]; snprintf(f,sizeof f,"0653000C%04X",idx); ipc_send_cmd(f); }
-/* ReplayGain / volume-levelling: 0718 (RE-confirmed, on-device-safe 2026-08-24). 0=Off 1=Track 2=Album. */
-void ui_set_replay_gain(int v){ if(v<0||v>2) return; char f[16]; snprintf(f,sizeof f,"0718000C%04X",(unsigned)v); ipc_send_cmd(f); }
+/* ReplayGain / volume-levelling: 0718. diskOS saves 0=Off 1=Track 2=Album; stock V2.40/V2.57 mq_player reads the
+ * album gain for 1 and the track gain for 2 (its own menu order Off/Album/Track), so 1 and 2 swap on the wire. */
+int ui_set_replay_gain(int v){ if(v<0||v>2) return -1; if(v) v = 3 - v; char f[16]; snprintf(f,sizeof f,"0718000C%04X",(unsigned)v); return ipc_send_cmd(f); }
 /* more settings decoded 2026-06-30 (RE_CATALOGUE section 5d) - config/mixer commands, applied on
  * live user change only (never blind-sent at boot). */
 void ui_set_gapless(int on){   if(on<0) return; ipc_send_cmd(on ? "0647000C0001" : "0647000C0000"); }
@@ -538,7 +563,7 @@ int ui_set_folder_jump(int on){
 }
 /* Track Numbers: diskOS draws them itself; 064d only keeps the player's saved TRACK_DISPLAY in step with it. */
 void ui_set_track_display(int on){ if(fw_track_display_settable()) ipc_send_cmd(on ? "064d000C0001" : "064d000C0000"); }
-void ui_set_memory(int mode){  if(mode<0||mode>2) return; char f[16]; snprintf(f,sizeof f,"0684000C%04X",mode); ipc_send_cmd(f); }
+int ui_set_memory(int mode){  if(mode<0||mode>2) return -1; char f[16]; snprintf(f,sizeof f,"0684000C%04X",mode); return ipc_send_cmd(f); }
 void ui_set_maxvol(int v){     if(v<0) v=0; if(v>120) v=120; char f[16]; snprintf(f,sizeof f,"0711000C%04X",v); ipc_send_cmd(f); }
 /* balance: v in -N..+N; 0=center, v>0 -> 0x00NN (one side), v<0 -> 0x01NN (other side). */
 void ui_set_balance(int v){ if(v < -10 || v > 10) return;   /* enforce UI range; avoids -INT_MIN UB */
@@ -672,7 +697,8 @@ static int g_playing = 0;   /* published each tick by the main loop's play/pause
  * g_bt_autorouted latched while the player is actually on analog (no recovery). An EXPLICIT armed flag (not
  * a bare deadline) avoids a false "settling" when lv_tick_get()'s absolute CLOCK_MONOTONIC ms sits in the
  * upper half of the 32-bit range; it disarms itself once the window passes. Set on each reconnect; the
- * automatic routes wait for a current reply before starting this window. User requests send immediately. */
+ * automatic routes wait for a current reply before starting this window. Explicit and automatic BT routes wait for the
+ * replacement player's reply and settle window. */
 static int      g_settle_armed = 0;
 static uint32_t g_settle_until = 0;
 static unsigned g_settle_gen;
@@ -694,6 +720,8 @@ const char *ui_route_mac(void){ return g_route_mac; }   /* device the player is 
 int ui_local_playback_allowed(void);
 int ui_get_source_mode(void);
 static int route_send(const char *f, int automatic, unsigned gen){
+    if(!automatic && (!strcmp(f, "0666000C0002") || !strcmp(f, "06d5000C0006") || !strncmp(f, "0715", 4)))
+        return ipc_send_bt_user(f, gen);
     return automatic ? ipc_send_automatic(f, gen) : ipc_send_cmd(f);
 }
 static int route_seek(long ms, int automatic, unsigned gen){
@@ -815,7 +843,8 @@ static bp_input bt_prepare_input(void){
     ipc_get_state(&i.current); i.transport = ipc_transport_seq();
     ipc_screen_snapshot(&on, &screen, &i.poweroff, &generation);
     const char *expected = g_bt_prepare.route_step >= 5 ? g_bt_prepare.mac : g_bt_prepare_from;
-    i.permitted = ui_get_source_mode() == 0 && modes_output_route() == OUT_INTERNAL &&
+    i.permitted = !ui_player_settling() &&
+        ui_get_source_mode() == 0 && modes_output_route() == OUT_INTERNAL &&
         !modes_output_busy() && !cfg_get_int("spdif", 0) && ui_local_playback_allowed() &&
         !ui_cast_session_active() && !bt_prepare_sleep_due() &&
         (!bp_active(&g_bt_prepare) || !strcmp(g_route_mac, expected));
@@ -871,12 +900,17 @@ static int bt_prepare_route(const char *mac, int automatic){
 #endif
 static int route_bt(const char *mac, int automatic){
     if(ui_cast_session_active()) return -1;             /* 16b: PREPARING..STOPPING: no route change, no codec upgrade; Bluetooth and its saved preference stay as they are, the auto-route poll retries after Cast ends */
+    unsigned gen = ipc_generation();
     int loss_accepted = ui_route_bt_loss_accepted();
     if(!automatic) route_loss_invalidate_seek();
-    unsigned gen = ipc_generation();
-    if(automatic && (ui_get_source_mode() != 0 || modes_output_route() != OUT_INTERNAL ||
-                     !ipc_confirmed_snapshot(&gen) || ui_player_settling())) return -1;
+    if(ui_player_settling()) return automatic ? -1 : IPC_SEND_DEFERRED;
+    if(automatic && (ui_get_source_mode() != 0 ||
+                     modes_output_route() != OUT_INTERNAL ||
+                     !ipc_confirmed_snapshot(NULL))) return -1;
     if(modes_output_busy()) return -1;                  /* an output switch is in flight or recovering: the auto-route poll retries */
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB){ ui_toast("Switch to Internal DAC first"); return -1; }
+#endif
     if(!ui_local_playback_allowed()) return -1;
     if(!mac) return -1;
     char norm[20]; route_uppercase(mac, norm, sizeof norm);
@@ -895,23 +929,42 @@ static int route_bt(const char *mac, int automatic){
     int was_playing = !loss_accepted && g_playing;   /* real play state; raw st.state is unreliable (reports 0 while playing) so
                                     * the old `st.state==1` was false during playback -> pause was SKIPPED */
     if(was_playing && route_send("0201000C0000", automatic, gen) != 0) return -1;   /* pause; abort route if it can't be sent (don't switch output unpaused) */
-    if(route_send("0666000C0006", automatic, gen) != 0) return -1;     /* stock pre-stop: normalize local output state */
-    if(route_send("0642000C0000", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;                       /* reset network/output mode */
-    if(route_send("0657000C0008", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;                       /* work-mode 8 (required orchestration, not our work_mode) */
-    if(route_send("06c1000C0000", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;                       /* initialize the player's BT subsystem */
-    /* A partial replacement may overwrite the accepted local output. Retain
-     * its tail, but normalize local again before finishing it on failure. */
-    if(loss_accepted) g_route_loss.local_dirty = 1;
-    if(route_send("0666000C0002", automatic, gen) != 0) return -1;     /* out_dev = BT source */
-    modes_output_reset();                               /* no longer on SPDIF / USB audio */
-    if(route_send("0657000C0008", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;
-    /* V2.57 owns connect-time codec application. Retain the older sequence. */
-    if(fw_os_ver() != 257){
+    int fwv = fw_os_ver();
+    if(fwv == 273){
+        /* Stock combines BT output and Local input in mode 6 (IPC.md:116). */
+        if(loss_accepted) g_route_loss.local_dirty = 1;
+        if(route_send("06d5000C0006", automatic, gen) != 0) return -1;
+        modes_output_reset();
+    } else {
+        if(route_send("0666000C0006", automatic, gen) != 0) return -1;     /* stock pre-stop: normalize local output state */
+        if(route_send("0642000C0000", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;                       /* reset network/output mode */
+        if(route_send("0657000C0008", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;                       /* work-mode 8 (required orchestration, not our work_mode) */
+        if(route_send("06c1000C0000", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;                       /* initialize the player's BT subsystem */
+        /* A partial replacement may overwrite the accepted local output. Retain
+         * its tail, but normalize local again before finishing it on failure. */
+        if(loss_accepted) g_route_loss.local_dirty = 1;
+        if(route_send("0666000C0002", automatic, gen) != 0) return -1;     /* out_dev = BT source */
+        modes_output_reset();                               /* no longer on SPDIF / USB audio */
+        if(route_send("0657000C0008", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;
+    }
+    /* V2.57 owns connect-time codec application; V2.73 06b3 closes playback (IPC.md:94); unknown fw: never. */
+    if(fwv == 209 || fwv == 228 || fwv == 240){
         char f[48];
         if(ui_bt_codec_frame(norm, f, sizeof f) != 0) return -1;
         if(route_send(f, automatic, gen) != 0) return -1;
     }
-    if(st.volume_seq){ char v[16]; snprintf(v, sizeof v, "0715000C%04X", st.volume); if(route_send(v, automatic, gen) != 0 && (automatic || loss_accepted)) return -1; }
+    if(st.volume_seq){
+        if(st.player_generation == gen){
+            char v[16];
+            snprintf(v, sizeof v, "0715000C%04X", (unsigned)st.volume);
+            int rc = route_send(v, automatic, gen);
+            if(rc == IPC_SEND_DEFERRED ||
+               (rc != 0 && (automatic || loss_accepted))) return -1;
+        } else if(automatic || loss_accepted){
+            return -1;
+        }
+    }
+    if(ipc_generation() != gen) return -1;
     /* Safe minimal resume; deterministic load/play remains a future improvement. */
     if(st.have_track && st.position_ms > 0 && (!automatic || (st.player_confirmed && !st.provisional && st.player_generation == gen))) if(route_seek(st.position_ms, automatic, gen) != 0 && (automatic || loss_accepted)) return -1;  /* resume position, not restart */
     if(was_playing && route_send("0201000C0000", automatic, gen) != 0 && (automatic || loss_accepted)) return -1;       /* play */
@@ -928,6 +981,9 @@ static int route_analog(int force){
     if(force < 2) route_loss_invalidate_seek();
     if(force == 3 && !ui_route_bt_loss_accepted()) route_loss_reset();
     if(modes_output_busy()) return -1;
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB){ ui_toast("Switch to Internal DAC first"); return -1; }
+#endif
     int automatic = force;
     int lost = force >= 2;
     unsigned gen = ipc_generation();
@@ -1012,6 +1068,7 @@ int ui_route_analog(void){
  * load/store well-defined (seq_cst) without a mutex for this single word. */
 static _Atomic int g_source_mode = 0;
 int ui_get_source_mode(void){ return g_source_mode; }
+void bt_boot_off_cancel(void);
 
 /* SD operations share an admission gate. It closes before an export is queued and
  * reopens only after that export was observed and its return mount is confirmed. */
@@ -1028,11 +1085,18 @@ static _Atomic int g_sd_hold = 0;
 static _Atomic int g_launch_verdict = -1;
 static pthread_mutex_t g_sd_mode_mu = PTHREAD_MUTEX_INITIALIZER;
 #define SD_EXPORT_MARKER "/tmp/.diskos_sd_export_intent"
+#define SD_INSERT_PENDING "/tmp/.diskos_sd_insert_pending"
 typedef enum { SD_LOCAL, SD_DRAIN, SD_WAIT_HOST, SD_HOST, SD_WAIT_LOCAL, SD_UNKNOWN } sd_phase_t;
 static sd_phase_t g_sd_phase = SD_LOCAL;
 static uint32_t g_sd_deadline;
 static int g_sd_return_mode;
 static int g_sd_reissue;
+#ifdef DISKOS_TEST_OUTPUTS
+static int g_sd_usb_return;
+static uint32_t g_sd_usb_reset_at;
+static unsigned g_sd_usb_gen;
+#define SD_USB_SETTLE_MS 1500u
+#endif
 static void storage_tick(lv_timer_t *t);
 static int storage_media_local(void);
 static int storage_host_confirmed(void);
@@ -1040,16 +1104,14 @@ static int source_sd_allowed(void){
     return atomic_load(&g_launch_verdict) == 1 && g_sd_phase == SD_LOCAL && !g_sd_hold && sd_io_healthy();
 }
 
+/* Close both SD admission gates. storage_tick cannot resume them while a power path holds them. */
+static _Atomic int g_sd_quiesce = 0;
 int ui_local_playback_allowed(void){
     ipc_source_evidence e; ipc_source_snapshot(&e);
-    return source_sd_allowed() && g_source_mode == 0 &&
+    return !g_sd_quiesce && source_sd_allowed() && g_source_mode == 0 &&
         !(receiver_available() && e.valid && e.mode == 10);
 }
 
-/* SD quiesce for a device Restart: closes BOTH admission paths (sd_io leases and sd_write_begin writers) and keeps
- * storage_tick from reopening them while set (it otherwise resumes a closed-but-local card within ~100 ms). The caller
- * polls ui_sd_quiesce_drained() and either reboots or ends the quiesce, which reopens only a still-local card. */
-static _Atomic int g_sd_quiesce = 0;
 /* RECEIVER-ENTRY-BEGIN: main-thread owner; SD access remains independent. */
 static struct { int owned, active, failed, step, paused; receiver_source target;
     unsigned gen; uint32_t started; ho_drain drain;
@@ -1072,20 +1134,20 @@ int ui_receiver_exit_needs_confirm(void){
 static int play_recent(void);
 static const char *receiver_blocked(receiver_source target){
     unsigned gen;
-    if(!receiver_available()) return "Not available on this firmware";
+    if(!receiver_available()) return N_("Not available on this firmware");
     if(target == RECEIVER_SOURCE_AIRPLAY){   /* a Cast session or a waiting picker request (ui_cast_phase != 0) blocks reception */
-        if(ui_cast_phase() != 0) return "Stop beaming to change this";
+        if(ui_cast_phase() != 0) return N_("Stop beaming to change this");
         const char *busy = receiver_entry_blocked_reason();
         if(busy) return busy;
     }
-    if(!ipc_confirmed_snapshot(&gen) || ui_player_settling()) return "Player is starting - try again";
-    if(!source_sd_allowed() || g_sd_quiesce) return "SD card is not ready";
-    if(power_shutdown_phase() != PW_OFF) return "Shutting down";
-    if(modes_output_busy() || play_recent()) return "Player is busy - try again";
+    if(!ipc_confirmed_snapshot(&gen) || ui_player_settling()) return N_("Player is starting - try again");
+    if(!source_sd_allowed() || g_sd_quiesce) return N_("SD card is not ready");
+    if(power_shutdown_phase() != PW_OFF) return N_("Shutting down");
+    if(modes_output_busy() || play_recent()) return N_("Player is busy - try again");
     int actual = ui_detect_source_mode(); /* USB can survive a UI-only restart. */
-    if(g_source_mode == 1 || g_source_mode == 3 || actual == 1 || actual == 3) return "Return to Local first";
-    if(g_route_mac[0] || modes_output_route() != OUT_INTERNAL) return "Switch to Internal DAC first";
-    if(target == RECEIVER_SOURCE_AIRPLAY && wifi_connectivity() != 1) return "Connect to Wi-Fi first (Settings > Network)";
+    if(g_source_mode == 1 || g_source_mode == 3 || actual == 1 || actual == 3) return N_("Return to Local first");
+    if(g_route_mac[0] || modes_output_route() != OUT_INTERNAL) return N_("Switch to Internal DAC first");
+    if(target == RECEIVER_SOURCE_AIRPLAY && wifi_connectivity() != 1) return N_("Connect to Wi-Fi first (Settings > Network)");
     return NULL;
 }
 /* Theme changes re-exec the UI, and a fresh process cannot prove an idle AirPlay session is still selected, so they
@@ -1108,6 +1170,7 @@ static int receiver_switch(receiver_source target){
     const char *why = receiver_blocked(target);
     if(why){ ui_toast(why); return -1; }
     if(!receiver_expect(target)) return -1;
+    bt_boot_off_cancel();
     receiver_snapshot r; receiver_get_snapshot(&r);
     g_rxsw.owned = g_rxsw.active = 1; g_rxsw.failed = g_rxsw.step = 0;
     g_rxsw.target = target; g_rxsw.gen = r.generation;
@@ -1199,14 +1262,14 @@ static void receiver_sleep_exit(uint32_t armed_at){
 /* RECEIVER-ENTRY-END */
 
 void ui_sd_quiesce_begin(void){
-    atomic_store(&g_sd_quiesce, 1);
+    if(atomic_fetch_add(&g_sd_quiesce, 1) != 0) return;   /* each owner releases only its own hold */
     sd_io_hold();
     atomic_store(&g_sd_writable, 0);
     custom_picker_dark();
 }
 int ui_sd_quiesce_drained(void){ return !aps_sender_active(&g_sender) && !g_sender_pending && sd_io_active() == 0 && atomic_load(&g_sd_writers) == 0; }
 void ui_sd_quiesce_end(void){
-    atomic_store(&g_sd_quiesce, 0);
+    if(atomic_fetch_sub(&g_sd_quiesce, 1) != 1) return;   /* another owner still holds the card closed */
     if(g_sd_phase == SD_LOCAL && !g_sd_hold){ atomic_store(&g_sd_writable, 1); sd_io_resume(); ui_library_check(); }
 }
 int sd_write_begin(void){
@@ -1262,9 +1325,15 @@ static int storage_player_guarded(void){
     closedir(d);
     return found > 0 && ok;
 }
+/* V2.73 held (refused here and at the three matching gates): stock's 06d5 defers the mode apply to the end of its
+ * sequence, standalone 0657 runs a state helper first, 0666 changes the DSD/ISO open-mode (IPC.md:83, :84, :116). */
 static int source_send(int mode){
     int v = fw_os_ver();
+#ifdef DISKOS_TEST_OUTPUTS
+    if(mode < 0 || mode > 3) return -1;
+#endif
     if(v != 209 && v != 228 && v != 240 && v != 257) return -1;
+    if(mode != 0) bt_boot_off_cancel();
     route_loss_invalidate_seek();
     if(ipc_send_cmd("0666000C0006") < 0) return -1;
     modes_output_reset();                                /* every source change starts from the internal DAC route */
@@ -1294,6 +1363,10 @@ static void storage_unknown(const char *why){
 int ui_set_source_mode(int mode){
     route_loss_invalidate_seek();
     if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB && ((mode >= 0 && mode <= 3) || mode == SOURCE_AIRPLAY))
+        return modes_usb_leave(mode);
+#endif
     if(mode == SOURCE_AIRPLAY) return receiver_switch(RECEIVER_SOURCE_AIRPLAY);
     ipc_source_evidence e; ipc_source_snapshot(&e);
     if(g_rxsw.owned || (receiver_available() && e.valid && e.mode == 10)){
@@ -1301,8 +1374,9 @@ int ui_set_source_mode(int mode){
         ui_toast("Return to Local first"); return -1;
     }
     if(mode < 0 || mode > 3) return -1;
+    if(atomic_load(&g_sd_quiesce)) return -1;
     int v = fw_os_ver();
-    if(v != 209 && v != 228 && v != 240 && v != 257){
+    if(v != 209 && v != 228 && v != 240 && v != 257){   /* V2.73 held: see fwcaps.c */
         ui_toast("Source switching unavailable on this firmware"); return -1;
     }
     if(ui_source_switch_pending()){ ui_toast("Storage is switching"); return -1; }
@@ -1319,6 +1393,7 @@ int ui_set_source_mode(int mode){
         ts.tv_nsec += 200000000L; if(ts.tv_nsec >= 1000000000L){ ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         if(pthread_mutex_timedlock(&g_sd_mode_mu, &ts) != 0){ ui_toast("SD card is busy - try again"); return -1; }
         if(!storage_mark('D', 3)){ pthread_mutex_unlock(&g_sd_mode_mu); ui_toast("Couldn't prepare USB storage"); return -1; }
+        bt_boot_off_cancel();
         sd_io_hold(); atomic_store(&g_sd_writable, 0); g_source_mode = 3;
         g_sd_phase = SD_DRAIN; g_sd_deadline = lv_tick_get() + 20000;
         art_cancel();
@@ -1344,6 +1419,9 @@ static void storage_resume_local(void){
     if(!sd_io_resume()){ storage_unknown("local mount changed during return"); return; }
     atomic_store(&g_sd_writable, 1); g_sd_phase = SD_LOCAL; g_source_mode = g_sd_return_mode;
     g_sd_reissue = 0;
+#ifdef DISKOS_TEST_OUTPUTS
+    g_sd_usb_return = 0;
+#endif
     ui_library_check();
     albumwall_prewarm_seed();
     fprintf(stderr, "storage: local mount confirmed; SD readers and artwork cache resumed\n"); fflush(stderr);
@@ -1385,6 +1463,42 @@ static void storage_tick(lv_timer_t *t){
          * is a storage TRANSITION, so it belongs behind the same gate as every other card access. */
         else if(g_sd_reissue && atomic_load(&g_launch_verdict) == 1 && source_send(3) == 0) g_sd_reissue = 0;
     } else if(g_sd_phase == SD_WAIT_LOCAL){
+#ifdef DISKOS_TEST_OUTPUTS
+        /* A legacy R 4 marker returns to Local on one confirmed peer. */
+        if(g_sd_usb_return){
+            static int expired;
+            unsigned gen;
+            if(!expired && (int32_t)(lv_tick_get() - g_sd_deadline) >= 0){
+                expired = 1;
+                ui_toast("Storage state uncertain - reboot device");
+            }
+            if(atomic_load(&g_launch_verdict) != 1) return;
+            if(!ipc_confirmed_snapshot(&gen) || !ipc_usb_peer_confirmed(gen) || ui_player_settling()){
+                g_sd_reissue = 1;
+                g_sd_usb_reset_at = lv_tick_get();
+                return;
+            }
+            if(gen != g_sd_usb_gen){
+                g_sd_usb_gen = gen;
+                g_sd_reissue = 1;
+                g_sd_usb_reset_at = lv_tick_get();
+            }
+            if(lv_tick_elaps(g_sd_usb_reset_at) < SD_USB_SETTLE_MS) return;
+            if(!g_sd_reissue && modes_usb_device_role(gen)){
+                if(expired) storage_unknown("USB return exceeded Storage deadline");
+                else if(storage_media_local() && ipc_usb_peer_confirmed(gen)) storage_resume_local();
+                return;
+            }
+            int v = fw_os_ver();
+            if(v != 209 && v != 228 && v != 240 && v != 257) return;   /* V2.73 held: see fwcaps.c */
+            g_sd_reissue = 1;
+            if(ui_usb_gadget_bound() == 0 && !ui_is_playing() && modes_receiver_quiet()){
+                if(modes_usb_local_reset(gen) == 0) g_sd_reissue = 0;
+                g_sd_usb_reset_at = lv_tick_get();
+            }
+            return;
+        }
+#endif
         if(storage_media_local()){ storage_resume_local(); return; }
         if((int32_t)(lv_tick_get() - g_sd_deadline) >= 0) storage_unknown("return mount not confirmed");
         /* same gate as the recovered export above: a recovered R marker must not drive the player before
@@ -1408,6 +1522,12 @@ static void storage_init(void){
         } else if(n == 2 && phase == 'R' && mode >= 0 && mode < 3){
             g_sd_phase = SD_WAIT_LOCAL; g_sd_return_mode = mode; g_source_mode = 3; g_sd_reissue = 1;
             g_sd_deadline = lv_tick_get() + 20000;
+#ifdef DISKOS_TEST_OUTPUTS
+        } else if(n == 2 && phase == 'R' && mode == 4){
+            g_sd_phase = SD_WAIT_LOCAL; g_sd_return_mode = 0; g_source_mode = 3; g_sd_reissue = 1;
+            g_sd_usb_return = 1;
+            g_sd_deadline = lv_tick_get() + 20000;
+#endif
         } else if(n == 2 && phase == 'D' && !sd_exported_to_host()){
             /* D is always replaced by E before any export command is sent. */
             if(unlink(SD_EXPORT_MARKER) == 0){ g_sd_phase = SD_LOCAL; atomic_store(&g_sd_writable, 1); }
@@ -1415,6 +1535,10 @@ static void storage_init(void){
         } else g_sd_phase = SD_UNKNOWN;
     } else if(errno != ENOENT || sd_exported_to_host()){
         g_sd_phase = SD_UNKNOWN; atomic_store(&g_sd_writable, 0);
+    }
+    if(sd_close_hold_present()){
+        g_sd_hold = 1;
+        ipc_sd_close_hold(1);
     }
     if(g_sd_hold){ g_sd_phase = SD_UNKNOWN; atomic_store(&g_sd_writable, 0); }
     if(g_sd_phase == SD_LOCAL && !g_sd_hold) sd_io_resume();
@@ -1445,8 +1569,11 @@ static int cast_select_list(int list_type, const char *name, int pos1, int tap_i
 static int cast_select_favorite(int love_id);
 static int cast_select_plan(const mdb_plan_t *plan, int song_id);
 static int cast_select_playlist(long pid, int pos1);
-static void cast_set_mode(int mode);
+static int cast_set_mode(int mode);
 static int local_start_refuse(void){
+#ifdef DISKOS_TEST_OUTPUTS
+    if(!modes_usb_playback_ready()) return 1;
+#endif
     if(!local_start_blocked()) return 0;
     ui_toast("Stop beaming to play this on the Disc");
     return 1;
@@ -1515,7 +1642,7 @@ static void audio_restore_tick(void){
         case 0: tag = "0812"; managed = v >= 0; v = v ? 0 : 1; break;
         case 1: tag = fw_gain_tag(); managed = v >= 0 && tag != NULL; v = !!v; break;
         case 2: tag = "0653"; managed = v >= 0 && v <= 5; break;
-        case 3: tag = "0718"; managed = v >= 0 && v <= 2; break;
+        case 3: tag = "0718"; managed = v >= 0 && v <= 2; if(managed && v) v = 3 - v; break;   /* Track/Album -> stock 2/1 */
         case 4: tag = "0102"; if(book_session_active()) v = 4; managed = v >= 0 && v <= 4; break;
         case 5: tag = "0684"; managed = v >= 0 && v <= 2; break;
         case 6: tag = "0647"; managed = v >= 0; v = !!v; break;
@@ -1541,6 +1668,11 @@ static void audio_restore_tick(void){
  * confirm via the next a2 track update (the verified oracle); g_play_pending holds
  * the start tick (0 = nothing pending). Track and stream evidence retire it. */
 /* Main loop is the controller's only owner. RX hands off copied evidence. */
+static int opus_title_log_allowed(void){
+    struct stat st;
+    return fstat(STDERR_FILENO,&st)==0 &&
+        (!S_ISREG(st.st_mode) || st.st_size<=256*1024-192);
+}
 static void opus_title_tick(void){
     static opus_title_worker *worker;
     static int attempted, active;
@@ -1548,8 +1680,9 @@ static void opus_title_tick(void){
     ipc_title_event event; ipc_get_title_event(&event);
     if(!attempted){ worker=otw_create(NULL,NULL); attempted=1; }
     if(!worker){
-        if(event.state.player_confirmed && !event.state.title_ready)
-            ipc_publish_title(&event,event.player_title,1);
+        if(event.state.player_confirmed && !event.state.title_ready &&
+           ipc_publish_title(&event,event.player_title,IPC_TITLE_FILENAME) && opus_title_log_allowed())
+            fprintf(stderr,"opus-title: outcome=error reason=worker-unavailable\n");
         return;
     }
     otw_library_commit(worker,ipc_library_epoch());
@@ -1571,8 +1704,19 @@ static void opus_title_tick(void){
         struct timespec now; clock_gettime(CLOCK_MONOTONIC,&now);
         otw_commit commit;
         if(!otw_poll(worker,(uint64_t)now.tv_sec*1000+now.tv_nsec/1000000,&commit)) return;
-        int freeze=commit.result.outcome!=OPUS_TITLE_NOT_APPLICABLE;
+        int freeze=commit.result.outcome==OPUS_TITLE_NOT_APPLICABLE ? IPC_TITLE_STOCK :
+                   commit.result.outcome==OPUS_TITLE_FOUND ? IPC_TITLE_TAG : IPC_TITLE_FILENAME;
+        int diagnostic=!event.state.title_ready && commit.result.outcome!=OPUS_TITLE_FOUND;
         if(ipc_publish_title(&event,commit.result.title,freeze)){
+            if(diagnostic && opus_title_log_allowed()){
+                static const char *const outcomes[]={"found","absent","not-applicable","error"};
+                static const char *const reasons[]={"none","io","malformed","limit","value","changed","cancelled"};
+                const char *failure=commit.failure==OTW_FAILURE_TIMEOUT ? "timeout" :
+                    commit.failure==OTW_FAILURE_WORKER ? "worker" : "none";
+                fprintf(stderr,"opus-title: outcome=%s reason=%s failure=%s kind=%s\n",
+                    outcomes[commit.result.outcome],reasons[commit.result.reason],failure,
+                    commit.key.flags==OTW_KIND_KNOWN ? "plain" : "unknown/virtual");
+            }
             if(!freeze) active=0;
             return;
         }
@@ -1958,7 +2102,7 @@ static void localplayer_workmode_cb(lv_timer_t *t){
      * the flashed boot gate). Sent past the settle window so the async mode-control thread can't
      * clobber it. If the send fails, DON'T mark this generation done - retry next tick rather than
      * leave the card exported. */
-    if(modes_local_init(1) < 0) return;   /* 0642 gadget (0 = none, 5 = USB host), 0666 local route (6 internal, 4 SPDIF, 3 USB audio: (re)inits the local device, creates g_fiio_local), 0657 8 LOCALPLAYER work-mode (fixes NO_WORK_MODE) */
+    if(modes_local_init(1) < 0) return;   /* initialise Internal/SPDIF or defer to the USB watcher */
     done_gen = gen;   /* only mark this generation initialised once ALL three commands were actually sent */
     fprintf(stderr,"v2.40 workmode: local-init sent once (gen %u)\n", gen); fflush(stderr);
 }
@@ -2005,6 +2149,8 @@ static void library_poll_changes(void){
     static uint32_t retry_at;
     if(scanner_active() || !sd_io_allowed()) return;
     if(!g_library_reload && !g_library_check && !mdb_load_failed()) return;
+    if(mdb_load_failed() && screen_current() == SCR_LIBRARY &&
+       (screen_backdrag_owned() || screen_backdrag_settling())) return;
     if(mdb_load_failed() && lv_tick_elaps(retry_at) < 2000) return;
     retry_at = lv_tick_get();
     /* Keep catalogue pointers alive until every visible list has been rebuilt. */
@@ -2027,19 +2173,22 @@ static void scanner_poll(lv_timer_t *t){
         int done=0, total=0; scanner_progress(&done, &total);
         int skipped = scanner_skipped();
         int unsup = scanner_unsupported();   /* AAC/M4A/OGG/... present but not indexable yet */
-        char b[80];
-        if(mdb_load_failed()) snprintf(b, sizeof b, "Library busy - reopen to refresh");  /* DB error on RELOAD (busy/IO): the shown list is stale/empty, so don't claim the scan's count */
-        else if(oc == SCAN_OUT_CANCELLED) snprintf(b, sizeof b, "Scan cancelled");   /* rolled back: the library is exactly as it was */
-        else if(oc == SCAN_OUT_NO_SD)  snprintf(b, sizeof b, "Insert an SD card to scan");    /* SD not mounted; library kept */
-        else if(oc == SCAN_OUT_FAILED) snprintf(b, sizeof b, "Scan failed - library kept");   /* before any count branch: a failure with 0 files counted is not "No music found" */
-        else if(total>0 && skipped>0) snprintf(b, sizeof b, "Scanned %d song%s; %d files skipped", total, total==1?"":"s", skipped);
-        else if(total>0 && unsup>0)
-                             snprintf(b, sizeof b, "Scanned %d song%s (%d unsupported)", total, total==1?"":"s", unsup);
-        else if(total>0)     snprintf(b, sizeof b, "Scanned %d song%s", total, total==1?"":"s");
-        else if(done>0)      snprintf(b, sizeof b, "Scan failed - library kept");   /* rolled back */
-        else if(skipped>0)   snprintf(b, sizeof b, "Couldn't read %d files - library kept", skipped);
-        else if(unsup>0)     snprintf(b, sizeof b, "No music found (%d unsupported file%s)", unsup, unsup==1?"":"s");
-        else                 snprintf(b, sizeof b, "No music found");
+        char b[160];   /* translated: one key per count form (a count of one has its own sentence) */
+        if(mdb_load_failed()) snprintf(b, sizeof b, "%s", tr("Library busy - reopen to refresh"));  /* DB error on RELOAD (busy/IO): the shown list is stale/empty, so don't claim the scan's count */
+        else if(oc == SCAN_OUT_CANCELLED) snprintf(b, sizeof b, "%s", tr("Scan cancelled"));   /* rolled back: the library is exactly as it was */
+        else if(oc == SCAN_OUT_NO_SD)  snprintf(b, sizeof b, "%s", tr("Insert an SD card to scan"));    /* SD not mounted; library kept */
+        else if(oc == SCAN_OUT_FAILED) snprintf(b, sizeof b, "%s", tr("Scan failed - library kept"));   /* before any count branch: a failure with 0 files counted is not "No music found" */
+        else if(total==1 && skipped>0) snprintf(b, sizeof b, tr("Scanned 1 song; skipped files: %d"), skipped);
+        else if(total>0 && skipped>0)  snprintf(b, sizeof b, tr("Scanned %d songs; skipped files: %d"), total, skipped);
+        else if(total==1 && unsup>0)   snprintf(b, sizeof b, tr("Scanned 1 song (%d unsupported)"), unsup);
+        else if(total>0 && unsup>0)    snprintf(b, sizeof b, tr("Scanned %d songs (%d unsupported)"), total, unsup);
+        else if(total==1)    snprintf(b, sizeof b, "%s", tr("Scanned 1 song"));
+        else if(total>0)     snprintf(b, sizeof b, tr("Scanned %d songs"), total);
+        else if(done>0)      snprintf(b, sizeof b, "%s", tr("Scan failed - library kept"));   /* rolled back */
+        else if(skipped>0)   snprintf(b, sizeof b, tr("Couldn't read %d files - library kept"), skipped);
+        else if(unsup==1)    snprintf(b, sizeof b, "%s", tr("No music found (1 unsupported file)"));
+        else if(unsup>0)     snprintf(b, sizeof b, tr("No music found (%d unsupported files)"), unsup);
+        else                 snprintf(b, sizeof b, "%s", tr("No music found"));
         ui_toast(b);
     } else library_poll_changes();
 }
@@ -2056,12 +2205,15 @@ int ui_view_playing(void){ const pb_snapshot *f = playback_effective(); return f
 /* Admission for an output-route switch (modes.c): NULL = go, else the toast reason. 0666 re-inits the output, so never
  * during a start-up, a book, another source, a BT route or the post-restart settle. */
 const char *ui_output_blocked(void){
-    if(!ui_local_playback_allowed()) return "SD card is not ready";
-    if(ui_get_source_mode() != 0) return "Return to local playback first";
-    if(g_route_mac[0]) return "Bluetooth output is active";
-    if(ui_player_settling()) return "Player is starting - try again";
-    if(play_recent()) return "Player is busy - try again";
-    if(book_session_active()) return "Stop the audiobook first";
+    int v = fw_os_ver();
+    if(v != 209 && v != 228 && v != 240 && v != 257)   /* V2.73 held: see fwcaps.c */
+        return N_("Source switching unavailable on this firmware");
+    if(!ui_local_playback_allowed()) return N_("SD card is not ready");
+    if(ui_get_source_mode() != 0) return N_("Return to local playback first");
+    if(g_route_mac[0]) return N_("Bluetooth output is active");
+    if(ui_player_settling()) return N_("Player is starting - try again");
+    if(play_recent()) return N_("Player is busy - try again");
+    if(book_session_active()) return N_("Stop the audiobook first");
     return NULL;
 }
 
@@ -2085,14 +2237,68 @@ int ui_pp_icon_playing(int real_playing){
 }
 /* set absolute volume 0..120 via the decoded 0715 command (class-2:
  * 0715 + LEN(000C) + <level 4hex>).  The player maps this through the same
- * cs43131 gain path as the hardware vol keys. */
+ * cs43131 gain path as the hardware vol keys. Never above Max Volume (ui_volume_clamp). */
 int ui_set_volume(int vol){
-    if(vol < 0) vol = 0;
-    if(vol > VOL_MAX) vol = VOL_MAX;
+    unsigned gen = ipc_generation();   /* read BEFORE the clamp: the level goes only to the player it was checked for */
+    vol = ui_volume_clamp(vol);
     char f[16]; snprintf(f, sizeof f, "0715000C%04X", vol);
-    int rc = ipc_send_cmd(f);
+    int rc = ipc_send_level(f, gen);
     fprintf(stderr,"set volume %d -> %s (rc=%d)\n", vol, f, rc); fflush(stderr);
     return rc;   /* 0 = queued OK, -1 = send failed (caller can retry) */
+}
+/* ---- Max Volume on the local output ----
+ * The player stores the Max Volume cap (0711) and applies it to the volume keys, but NOT to 0715, the absolute level
+ * (stock behaviour). So every level diskOS sends for the local output is clamped here first:
+ *  1. diskOS's own Max Volume setting (cfg max_vol 10..120, the rule of the startup restore's 0711, audio_restore_tick);
+ *  2. without one, the player's own cap, asked with 0710 (reply a710, see ipc_a710_cap). A missing setting is not 120:
+ *     the player may hold a cap set before diskOS (stock UI or an older diskOS);
+ *  3. while neither is known (the a710 reply normally arrives within one frame), no increase: the level THIS player last
+ *     reported is the ceiling (0 before its first report; ipc.c forgets both on a player restart). Lowering always works.
+ *     V2.09 and V2.28 do not answer 0710 (ipc_a710_cap), so there the player is not asked: without a diskOS setting
+ *     the reported level stays the ceiling.
+ * Bluetooth output keeps its own volume, which stock's dial does not cap either: no cap there, but only once
+ * a 0666 to the Bluetooth mux reached this player (ipc_output_bt). The remembered BT MAC alone is not enough: a partial
+ * return to analog keeps it (route_analog). A Cast/AirPlay receiver never reaches this path (playback_volume sends to
+ * the receiver). */
+int ui_maxvol_setting(void){
+    int v = cfg_get_int("max_vol", -1);
+    return v < 10 ? -1 : v > VOL_MAX ? VOL_MAX : v;   /* the startup restore's rule (audio_restore_tick case 7) */
+}
+int ui_volume_cap(void){
+    if(g_route_mac[0] && ipc_output_bt() == 1) return VOL_MAX;
+    int v = ui_maxvol_setting();
+    if(v >= 0) return v;
+    static unsigned asked_gen; static uint32_t asked_at; static int asked, tried;
+    unsigned gen = ipc_generation();
+    v = ipc_player_max_vol();
+    int fw = fw_os_ver();
+    /* no 0710 reply on V2.09 / V2.28; V2.73 on: 0710 sends the same a710 byte (P273@0x52f848 = P257@0x4ee45c) */
+    if(fw != 240 && fw != 257 && fw != 273) return v;
+    /* ask once per player generation, again while no reply arrived; at most one query a second */
+    if((!asked || asked_gen != gen || v < 0) && (!tried || lv_tick_elaps(asked_at) >= 1000)){
+        tried = 1; asked_at = lv_tick_get();
+        if(ipc_send_probe("07100008") == 0){ asked = 1; asked_gen = gen; }
+    }
+    return v;
+}
+int ui_volume_clamp(int vol){
+    if(vol < 0) vol = 0;
+    if(vol > VOL_MAX) vol = VOL_MAX;
+    int cap = ui_volume_cap();
+    if(cap < 0){ track_state_t st; ipc_get_state(&st); cap = st.volume_seq ? st.volume : 0; }
+    return vol > cap ? cap : vol;
+}
+/* After Max Volume is set (Settings), like stock's Max Volume page (V2.57 U 0x4601dc-0x460218, 0x45ffd8-0x460014: 0711,
+ * then 0715 with the new cap when its local level is above it): the player's 0711 only stores the cap (P 0x4ee4a8-
+ * 0x4ee4d4), so without this the level stays above the limit the user just set. Not on Bluetooth (own volume, not
+ * capped by stock: a proven BT mux, or a BT route whose mux is not yet proven) or a receiver. The edit stays
+ * armed for this player generation and output route (ipc_fit_edit): a later report above it (a key press or a level in
+ * flight) is lowered again from the main loop, and a pending reduction is not undone by an upward edit. Returns 1 when
+ * a lower level was queued (the player's a714 confirms it). */
+int ui_volume_fit_cap(int cap){
+    if(cap < 0) cap = 0;
+    return ipc_fit_edit(playback_source() == PB_SRC_LOCAL ? cap : -1,
+                        g_route_mac[0] != 0, 1);
 }
 /* Play a library list. The player builds the list itself (drop LIST_SONG_0 then
  * INSERT...SELECT FROM SONG WHERE <type filter>) then starts at the given
@@ -2101,15 +2307,84 @@ int ui_set_volume(int vol){
  * and diskOS cannot prove which list is loaded. */
 void ui_disarm_book_eoc(void);   /* fwd: defined with the sleep statics below (also in screens.h) */
 static int g_book_single_mode = 0;  /* 1 while a book has forced Single play-mode; the next music play restores the user's configured mode */
+static int g_book_music_mode = -1; /* music mode before Single, including the stock System default */
 static uint32_t g_book_noadopt_until = 0;  /* after an explicit play, don't let book_tick adopt the (possibly still-reported) old book during the transition */
-/* build_idx: the 0100 start index sent when the list is (re)built; -1 = the 0-based position (pos1-1). A jump
- * inside the already-loaded list always uses pos1. */
-/* Returns 1 if the play frame was sent, 0 if it was refused or the send failed. */
+/* The list type of the player queue diskOS started, for Up Next's Play Through Folders note. The player reports no list
+ * type, so diskOS remembers the type of its own 0100 build and trusts it only once the queue is PROVEN to be that build:
+ * after the send, on an item change with confirmed metadata, LIST_SONG_0 must hold exactly the rows that list builds, in
+ * the player's order, with the SONG_TYPE that build writes (mdb_queue_is_list; read from the DB, no extra player queries).
+ * A track change alone proves nothing: the old queue can advance under a refused build, a song's id can become valid,
+ * and an earlier build can start first (a later report is checked again). A snapshot match cannot tell two requests
+ * apart that write the same SONG_TYPE (artist, artist+album and genre+album all write 2), so every send that may still
+ * land adds its marker to `unresolved` (all bits for a builder whose marker is not verified), and a send whose marker an
+ * earlier unresolved send could also have written is left unknown. Only a proven build (the newest send; the player
+ * builds in order, so every older send has landed) clears it; a timeout proves nothing, and a receive reattach (a new
+ * player generation) drops the displayed type and the pending proof but keeps the unresolved sends, since a send may
+ * already have gone to the new /player. The pre-send read (mdb_queue_before_list) arms the proof only when the old queue
+ * holds one known marker other than the requested one, so the old queue's own next-group rebuild (same type, same
+ * marker) can never prove the request. If the queue already was that list before the send, a match proves nothing
+ * either: the type is then kept only when it was already the established one. Once proven, the type is kept through track changes and the player's own next-group
+ * moves (which keep the type), and dropped (0 = unknown) on a new player generation, any time playback is not plain local
+ * (receiver, Cast/AirPlay, another source mode), or no proof within QSCOPE_CONFIRM_MS (the start monitor's own
+ * unobserved-rebuild limit; checked before any evidence). A busy DB is tried again every QSCOPE_RETRY_MS. Types the DB
+ * cannot prove (1, 4 folder: the player sorts it itself, 5, 6, 9) stay unknown, as does a queue diskOS did not start
+ * (the player's boot resume, a fresh diskOS start). */
+#define QSCOPE_CONFIRM_MS 15000
+#define QSCOPE_RETRY_MS 500
+static struct { int type, pending, tried; unsigned generation; uint64_t token; uint32_t at, tried_at, unresolved; char name[384]; } g_qscope;
+/* The LIST_SONG_0.SONG_TYPE a V2.57 build of this list type writes (mq_player: 1 at 0x438980, 2 at 0x438c1c / 0x43975c /
+ * 0x439950, 3 at 0x438ed8, 4 folder at 0x439cac (row writer 0x439a74, ?17), 5 at 0x439504, 6 at 0x439370, 10 at
+ * 0x439154, 11 at 0x4387c0), as a bit; any other type (9, 12, 13) is not verified and may have written anything. */
+static uint32_t qscope_marker(int list_type){
+    switch(list_type){
+    case 1: case 3: case 4: case 5: case 6: case 10: case 11: return 1u << list_type;
+    case 2: case 7: case 8: return 1u << 2;
+    default: return 0xFFFFFFFFu;
+    }
+}
+static void qscope_forget(void){ g_qscope.type = 0; g_qscope.pending = 0; }
+/* was_list = mdb_queue_before_list(list_type, name) read just BEFORE the send (1 = the queue already was that list). */
+static void qscope_sent(int list_type, const char *name, int was_list, const track_state_t *pre, uint32_t now){
+    if(pre->player_generation != g_qscope.generation) qscope_forget();
+    g_qscope.generation = pre->player_generation;
+    uint32_t earlier = g_qscope.unresolved, mark = qscope_marker(list_type);
+    g_qscope.unresolved = earlier | mark;
+    g_qscope.pending = 0;
+    if(earlier & mark){ g_qscope.type = 0; return; }   /* an earlier send could still write these same rows: unknown */
+    int kept = was_list == 1 && g_qscope.type == list_type;
+    if(!kept) g_qscope.type = 0;
+    if(kept || was_list != 0 || !name || strlen(name) >= sizeof g_qscope.name) return;
+    snprintf(g_qscope.name, sizeof g_qscope.name, "%s", name);
+    g_qscope.pending = list_type; g_qscope.tried = 0;
+    g_qscope.token = pre->playback_token; g_qscope.at = now;
+}
+static void qscope_observe(const track_state_t *st, int local, uint32_t now){
+    if(st->player_generation != g_qscope.generation){
+        qscope_forget();
+        g_qscope.generation = st->player_generation;
+        return;
+    }
+    if(!local){ qscope_forget(); return; }
+    if(!g_qscope.pending) return;
+    if(now - g_qscope.at >= QSCOPE_CONFIRM_MS){ g_qscope.pending = 0; return; }
+    if(st->playback_token == g_qscope.token || !st->have_track || !st->player_confirmed) return;
+    if(g_qscope.tried && now - g_qscope.tried_at < QSCOPE_RETRY_MS) return;
+    g_qscope.tried = 1; g_qscope.tried_at = now;
+    int m = mdb_queue_is_list(g_qscope.pending, g_qscope.name);
+    if(m == 1){ g_qscope.type = g_qscope.pending; g_qscope.pending = 0; g_qscope.unresolved = 0; }   /* the newest send landed */
+    else if(m == 0){ g_qscope.token = st->playback_token; g_qscope.tried = 0; }   /* not this build (yet): wait for the next item */
+}
+int ui_queue_list_type(void){ return g_qscope.type; }
+/* build_idx: the 0100 start index sent when the list is rebuilt; -1 uses
+ * pos1 - 1, and a value below -1 requests the stock first-playable folder start. */
+/* Returns 1 if sent, 0 if refused or failed, and IPC_FOLDER_STALE for a stale folder slot. */
 static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_idx){
     if(cast_on() && build_idx < 0 && cast_list_type(list_type)) return cast_select_list(list_type, name, pos1, 0);   /* Cast 14e2 */
     if(local_start_refuse()) return 0;   /* Cast 14a: first, before any other check, write or frame */
     if(modes_output_busy()){ ui_toast("Switching output - try again"); return 0; }   /* an output switch (0666 re-init) is in flight or recovering */
     if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
+    if(!name) name = "";
+    if(strlen(name) > IPC_FOLDER_DIR_MAX){ ui_toast("Couldn't play that list"); return 0; }
     /* A music list play (not a custom playlist, type 5) makes the stock player build its queue from the
      * UNFILTERED SONG table. If a .m4b hasn't migrated out yet, it would leak into that queue - so ensure
      * migration first, and refuse the play (rather than queue a book) if it still can't complete. */
@@ -2118,12 +2393,11 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
     ui_disarm_book_eoc();      /* explicit navigation disarms any end-of-chapter sleep (so a later path change can only be an auto-rollover) */
     g_book_noadopt_until = lv_tick_get() + 4000;   /* the player may still report the OLD book while this play loads -> don't adopt it */
     if(list_type != 5 && g_book_single_mode){   /* leaving book playback for music -> restore the user's play-mode (a book forced Single) */
-        send_play_mode(cfg_get_int("work_mode", 0));
-        g_book_single_mode = 0;
+        int mode = cfg_get_int("work_mode", -1);
+        if(mode < 0 || mode > 4) mode = g_book_music_mode >= 0 ? g_book_music_mode : 0;
+        if(send_play_mode(mode) == 0) g_book_single_mode = 0;
     }
     if(pos1 < 1) pos1 = 1;
-    if(!name) name = "";
-    if(strlen(name) >= 380){ ui_toast("Couldn't play that list"); return 0; }   /* the frame must hold the WHOLE name (a type-7 artist+album name is up to ~2x160 chars) */
     char f[420];
     int sent = 0;
     ui_note_transport_sent();
@@ -2141,16 +2415,29 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
      * output under it (seen live). Only the idle / long-gap case needs the preamble. */
     int recent_play = play_recent();
     if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !recent_play){
-        modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
+        modes_local_init(0);   /* preamble for Internal/SPDIF; the USB watcher owns host entry */
     }
     {   /* always rebuild: the player's queue can change under us (Play Through Folders), so no type-0 shortcut */
         int datalen = 8 + (int)strlen(name);          /* f1(4)+f2(4)+name */
-        snprintf(f, sizeof f, "0100%04X%04X%04X%s",
-                 8 + datalen, (build_idx >= 0 ? build_idx : pos1-1) & 0xFFFF, list_type & 0xFFFF, name);
+        int folder_first = list_type == 4 && build_idx < -1;
+        if (folder_first)
+            snprintf(f, sizeof f, "0101%04X0004%s", datalen + 4, name);
+        else
+            snprintf(f, sizeof f, "0100%04X%04X%04X%s",
+                     8 + datalen, (build_idx >= 0 ? build_idx : pos1-1) & 0xFFFF, list_type & 0xFFFF, name);
         track_state_t cur; ipc_get_state(&cur);   /* snapshot BEFORE the send: the player's reply may already update the state */
-        if(ipc_send_cmd(f) == 0){
+        int was_list = mdb_queue_before_list(list_type, name);   /* the queue before the send (Up Next's Play Through Folders proof) */
+        int rc = ipc_send_cmd(f);
+        if (list_type == 4 && !folder_first && rc == IPC_FOLDER_STALE)
+            return IPC_FOLDER_STALE;
+        if(rc == IPC_FILES_STALE){
+            ui_toast("Library busy - try again");
+            return 0;
+        }
+        if (rc == 0) {
             sent = 1;
             play_note_sent();
+            qscope_sent(list_type, name, was_list, &cur, lv_tick_get());   /* the queue is being replaced: its type is unknown until the player moves */
             fprintf(stderr,"play(build) type=%d pos=%d name='%s' -> %s\n", list_type, pos1, name, f);
             /* rebuild can take seconds - acknowledge + arm completion/timeout.
              * Capture the current track path so we clear only on a REAL track change
@@ -2164,7 +2451,24 @@ static int ui_play_list_ex(int list_type, const char *name, int pos1, int build_
     fflush(stderr);
     return sent;
 }
-int ui_play_list(int list_type, const char *name, int pos1){ return ui_play_list_ex(list_type, name, pos1, -1); }
+int ui_play_list(int type, const char *name, int pos1)
+{
+    return ui_play_list_ex(type, name, pos1, -1) > 0;
+}
+
+int ui_play_folder_track(const char *dir, int id)
+{
+    return ui_play_list_ex(4, dir, id, -1);
+}
+
+int ui_play_folder_all(const char *dir)
+{
+    if (fw_os_ver() != 257 || !ipc_folder_dir_valid(dir)) {
+        ui_toast("Folder queue unavailable - try again");
+        return 0;
+    }
+    return ui_play_list_ex(4, dir, 1, -2);
+}
 /* V2.57 favourites: play stock's type-6 queue from the favourite at 1-based row pos1 of the stock-ordered list
  * (mdb_favorites stock_order), whose MY_LOVE.ID is love_id. The build starts at that ID (the player's contract);
  * a jump inside the loaded favourites queue uses the row. */
@@ -2178,6 +2482,12 @@ int ui_play_favorite(int love_id, int pos1){
     return ui_play_list_ex(6, "", pos1, love_id);
 }
 /* Play a custom playlist (list_type 5) by its id, from 1-based track pos. */
+static int ui_reserved_slot_refuse(void){
+    if(ipc_reserved_slot_ready()) return 0;
+    ui_toast("Queue is updating - try again");
+    return 1;
+}
+
 int ui_play_playlist(long pid, int pos){
     if(cast_on()) return cast_select_playlist(pid, pos);   /* Cast 14g: the playlist's own rows, no reserved slot, no 0102/0657/0666/0100 */
     if(local_start_refuse()) return 0;   /* Cast 14a: still guards a Cast session whose worker is not up: before the reserved-slot DB write, 0102 and 0657 below */
@@ -2186,6 +2496,7 @@ int ui_play_playlist(long pid, int pos){
      * playlist into the reserved slot and play seq 0 - isolated, and it finally plays the right list.
      * The caller (playlistview) has already set the music play-mode via ui_set_workmode, so this is
      * NOT Single. */
+    if(ui_reserved_slot_refuse()) return 0;
     int n = mdb_reserved_slot_set_playlist(pid);
     if(n <= 0){ ui_toast("Couldn't prepare playlist - try again"); return 0; }
     g_book_single_mode = 0;                                 /* not a book */
@@ -2197,29 +2508,46 @@ int ui_play_playlist(long pid, int pos){
     pos = ppos;
     return ui_play_list(5, "", pos);                        /* seq 0 = reserved slot, now the playlist */
 }
-/* Up Next: play the song at 1-based position ord1 of the CURRENT queue (LIST_SONG_0 ID order - the same index in
- * shuffle, device-verified). A type-0 jump: no rebuild, so the loaded scope stays valid. Refused while a rebuild is
- * pending (the list being jumped in may not be the one on screen). Same local-play preamble rule as ui_play_list. */
-int ui_queue_jump(int ord1){
+static int cast_select_playlist_occurrence(long pid, long long occurrence);
+/* Copy the playlist and resolve the tapped membership in one transaction.
+ * Refuse if the membership is gone or its slot position cannot be resolved. */
+int ui_play_playlist_occurrence(long pid, long long occurrence){
+    if(cast_on()) return cast_select_playlist_occurrence(pid, occurrence);
+    if(local_start_refuse()) return 0;   /* Cast 14a: before the reserved-slot DB write, 0102 and 0657 below */
+    if(ui_reserved_slot_refuse()) return 0;
+    int start = mdb_reserved_slot_start_playlist(pid, occurrence);
+    if(start <= 0){ ui_toast("Couldn't find that song"); return 0; }   /* never start a guessed, possibly different song */
+    g_book_single_mode = 0;                                 /* not a book */
+    send_play_mode(cfg_get_int("work_mode", 0));            /* as ui_play_playlist: a song-row tap sets no play-mode itself */
+    if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");  /* local work-mode, as ui_play_playlist */
+    return ui_play_list(5, "", start);                      /* seq 0 = reserved slot, now the playlist */
+}
+/* Up Next: play the row of the CURRENT queue whose LIST_SONG_0 ID is base_id. A type-0 jump: no rebuild, so the loaded
+ * scope stays valid. The player plays base ID START+1 in every mode (non-shuffle probes that ID; shuffle looks up the
+ * LIST_SONG_3 row whose POS_ID is that ID), so START is the row ID minus one, never the row's position: the two differ
+ * once the queue has a gap in its IDs (the player prunes an un-loved favourites row). Callers pass an ID just validated
+ * against the live queue (mdb_queue_row_valid). Refused while a rebuild is pending (the list being jumped in may not
+ * be the one on screen). Same local-play preamble rule as ui_play_list. */
+int ui_queue_jump(int base_id){
     if(local_start_refuse()) return -1;   /* Cast 14a: before modes_local_init and the 0100 jump. Up Next while casting never gets here (14f: upnext.c posts a JUMP with cw_jump); this stays the guard against local audio on top of the receiver */
     if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
     if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return -1; }
     if(g_play_pending){ ui_toast("Queue is updating - try again"); return -1; }
-    if(ord1 < 1 || ord1 > 0xFFFF) return -1;
+    if(base_id < 1 || base_id - 1 > 0xFFFF) return -ERANGE;
     ui_cancel_book_resume();
     ui_disarm_book_eoc();
     if(fw_needs_localplayer_init() && ui_get_source_mode() == 0 && !g_route_mac[0] && !g_playing && !play_recent()){
-        modes_local_init(0);   /* 0666 local route (6 internal, 4 SPDIF, 3 + 0642 5 USB audio), then 0657 8 LOCALPLAYER work-mode */
+        modes_local_init(0);   /* preamble for Internal/SPDIF; the USB watcher owns host entry */
     }
     ui_note_transport_sent();
-    char f[24]; snprintf(f, sizeof f, "0100%04X%04X0000", 16, (ord1 - 1) & 0xFFFF);
+    char f[24]; snprintf(f, sizeof f, "0100%04X%04X0000", 16, (unsigned)(base_id - 1));
     int rc = ipc_send_cmd(f);
     if(rc == 0) play_note_sent();
-    fprintf(stderr, "queue jump pos=%d -> %s (rc=%d)\n", ord1, f, rc); fflush(stderr);
+    fprintf(stderr, "queue jump id=%d -> %s (rc=%d)\n", base_id, f, rc); fflush(stderr);
     return rc;
 }
-/* Play `song_id` through a play plan (musicdb mdb_album_plan): a stock queue (type 3/7) when the plan found one that
- * holds exactly the visible songs, else the exact reserved-slot queue (type 5), whose real order is adopted before
+/* Play `song_id` through a play plan (mdb_album_plan / mdb_artist_plan / mdb_scope_album_plan / mdb_genre_plan): a stock
+ * queue (type 2/3/7/8/10) when the plan found one that holds exactly the visible songs, else the exact reserved-slot queue (type 5), whose real order is adopted before
  * the position is taken. Returns 1 if a play was sent (0 when ui_play_list_ex refused it or the send failed). Never sends a position computed against a different list. */
 int ui_play_plan(mdb_plan_t *plan, int song_id){
     /* every failure path toasts once (here or in ui_play_list_ex), so callers only return */
@@ -2227,6 +2555,7 @@ int ui_play_plan(mdb_plan_t *plan, int song_id){
     if(cast_on()) return cast_select_plan(plan, song_id);   /* Cast 14e2: the plan's own ids, no reserved slot */
     if(plan->list_type == 5){
         if(local_start_refuse()) return 0;   /* Cast 14a: before the plan DB write, 0102 and 0657 (types 2/3/7 are refused in ui_play_list_ex) */
+        if(ui_reserved_slot_refuse()) return 0;
         if(!mdb_plan_materialize(plan)){ ui_toast("Couldn't play that list"); return 0; }
         int pos = mdb_plan_pos(plan, song_id);
         if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
@@ -2235,7 +2564,7 @@ int ui_play_plan(mdb_plan_t *plan, int song_id){
         if(ui_get_source_mode() == 0 && !g_route_mac[0]) ipc_send_cmd("0657000C0008");
         return ui_play_list_ex(5, "", pos, -1);
     }
-    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
+    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 7 && plan->list_type != 8 && plan->list_type != 10){ ui_toast("Couldn't play that list"); return 0; }
     int pos = mdb_plan_pos(plan, song_id);
     if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
     return ui_play_list_ex(plan->list_type, plan->name, pos, -1);
@@ -2274,6 +2603,12 @@ static int on_song_play(int id){
         else ui_toast("Couldn't play that song");   /* never another scope: next/prev must stay in the group */
         return ok;
     }
+    if(lt == 10){                                  /* a genre drill: exactly the songs it shows (split genres), or nothing */
+        mdb_plan_t plan; int ok = 0;
+        if(mdb_genre_plan(name, &plan)){ ok = ui_play_plan(&plan, id); mdb_plan_free(&plan); }
+        else ui_toast("Couldn't play that song");
+        return ok;
+    }
     int pos = mdb_play_pos(id, lt, name);
     if(pos < 1 && lt != 1){
         /* the player's exact list (e.g. ARTIST='X') doesn't contain this song - happens
@@ -2285,16 +2620,57 @@ static int on_song_play(int id){
     if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }  /* don't fall back to track 1 */
     return ui_play_list_tap(lt, name, pos, id);
 }
-/* Folder browser -> play a track by absolute path (L24). Resolves the path to its library row and
- * plays it in the all-songs scope, so it starts on THIS track. 1 on success. */
-int ui_play_song_by_path(const char *path){
+/* Files fallback: use the same exact queue as a CUE/ISO tap, with just the selected library row. */
+static int ui_play_files_path(const char *path, const mdb_cue_backing_t *backing, uint64_t listed_epoch){
     if(!path || !*path) return 0;
-    int id = mdb_song_id_by_path(path);
+    uint64_t tap_epoch = ipc_library_epoch();
+    if (scanner_active() || !ipc_files_play_current()) {
+        ui_toast("Library busy - try again");
+        return 0;
+    }
+    if(backing && listed_epoch != tap_epoch){ ui_toast("Library busy - try again"); return 0; }
+    int id = backing ? mdb_cue_backing_id(path, backing) : mdb_song_id_by_path(path);
     if(id < 0){ ui_toast("Library busy - try again"); return 0; }
     if(id == 0){ ui_toast("Not in library"); return 0; }
-    int pos = mdb_play_pos(id, 1, "");
-    if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
-    return ui_play_list_tap(1, "", pos, id);
+    if(scanner_active() || ipc_library_epoch() != tap_epoch || !ipc_files_play_current()){
+        ui_toast("Library busy - try again");
+        return 0;
+    }
+    mdb_plan_t plan = {.list_type = 5, .count = 1, .ids = &id};
+    if(cast_on()) return cast_select_plan(&plan, id);
+    if(local_start_refuse()) return 0;
+    if(modes_output_busy()){ ui_toast("Switching output - try again"); return 0; }
+    if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
+
+    if(ui_reserved_slot_refuse()) return 0;
+    plan.ids = malloc(sizeof *plan.ids);
+    if(!plan.ids){ ui_toast("Couldn't play that list"); return 0; }
+    plan.ids[0] = id;
+    int ready = mdb_plan_materialize(&plan);
+    mdb_plan_free(&plan);
+    int current = backing ? mdb_cue_backing_id(path, backing) : mdb_song_id_by_path(path);
+    if(current < 0 || scanner_active() || ipc_library_epoch() != tap_epoch){
+        ui_toast("Library busy - try again");
+        return 0;
+    }
+    if(current != id){ ui_toast("Couldn't find that song"); return 0; }
+    if(!ready){ ui_toast("Couldn't play that list"); return 0; }
+    if(g_book_single_mode){
+        int mode = cfg_get_int("work_mode", -1);
+        if(mode < 0 || mode > 4) mode = g_book_music_mode >= 0 ? g_book_music_mode : 0;
+        if(send_play_mode(mode) == 0) g_book_single_mode = 0;
+    }
+    if(!g_playing && ui_get_source_mode() == 0 && !g_route_mac[0] && !fw_needs_localplayer_init())
+        ipc_send_cmd("0657000C0008");
+    return ui_play_list(5, "", 1);
+}
+
+int ui_play_song_by_path(const char *path){
+    return ui_play_files_path(path, NULL, 0);
+}
+
+int ui_play_backing_track(const char *path, const mdb_cue_backing_t *backing, uint64_t listed_epoch){
+    return ui_play_files_path(path, backing, listed_epoch);
 }
 
 /* ---- Audiobook playback session ---------------------------------------------------------------------
@@ -2406,6 +2782,7 @@ int ui_play_book(const char *path, long resume_ms){
      * member with no SONG row still decodes, and Single play-mode stops cleanly at the book's end without
      * rolling into the stale alternate buffer. Set the slot to this book, force Single mode (transient -
      * the next music play restores the user's mode via play_list_mode), then play seq 0. */
+    if(ui_reserved_slot_refuse()) return 0;
     if(!mdb_reserved_slot_set(path)){ ui_toast("Couldn't start book"); return 0; }
     /* A type-5 play from an idle player can leave the work-mode NULL (player logs NO_WORK_MODE and never
      * starts). Re-assert the local-play route + work-mode first - device-verified this is what a book
@@ -2416,6 +2793,7 @@ int ui_play_book(const char *path, long resume_ms){
                                                             * we're already on the local route (gated above), and a
                                                             * redundant out_dev re-init pauses the stream ~1.5s in. */
     }
+    if(!g_book_single_mode) g_book_music_mode = ui_play_mode_now();
     if(send_play_mode(4) != 0){ ui_toast("Couldn't start book"); return 0; }   /* Single play-mode is REQUIRED for clean EOF isolation; if it can't be set, don't start the book unguarded */
     g_book_single_mode = 1;                                 /* remember to restore the music mode on the next music play */
     if(!ui_play_list(5, "", 1)) return 0;                   /* frame 0100001000000005 -> reserved slot (seq 0): an isolated 1-item queue; not sent -> no session */
@@ -2583,25 +2961,36 @@ static int on_search_play(int id){
     if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
     return ui_play_list_tap(1, "", pos, id);
 }
-void ui_set_workmode(int mode){
-    if(ui_receiver_in_use()){ ui_toast("Return to Local first"); return; }
-    if(cast_on()){ cast_set_mode(mode); return; }   /* Cast 14e2: the Cast cursor only, never a 0102 */
-    /* LOCAL play-mode setter = command 0102 (class 1): 0102 000C <mode 4hex>.
-     * GROUND TRUTH captured 2026-06-25 by strace'ing the stock UI's mq_timedsend
-     * while tapping its play-mode control (see COMMAND_MAP.md). Stock cycles 5
-     * modes 0..4: 0=Sequential, 1=Shuffle, 2=Repeat One, 3=Repeat All, 4=Single.
-     * (This replaces the WRONG 0657, which is the audio SOURCE switch and could
-     * wedge the device.) */
-    if(local_start_refuse()) return;   /* Cast 14a: send nothing and keep the saved local mode; 14e routes mode changes to the Cast cursor instead */
+/* LOCAL play-mode setter = command 0102 (class 1): 0102 000C <mode 4hex>.
+ * GROUND TRUTH captured 2026-06-25 by strace'ing the stock UI's mq_timedsend
+ * while tapping its play-mode control (see COMMAND_MAP.md). Stock cycles 5
+ * modes 0..4: 0=Sequential, 1=Shuffle, 2=Repeat One, 3=Repeat All, 4=Single.
+ * (This replaces the WRONG 0657, which is the audio SOURCE switch and could
+ * wedge the device.) Casting reaches the Cast cursor only, never a 0102 (Cast 14e2); a refused local start sends
+ * nothing and keeps the saved mode (Cast 14a). The mode is saved here so cfg is the single source of truth: every
+ * play path that sets the mode (Playlist Play/Shuffle, Library long-press, NP toggle, Settings, Tune) goes through
+ * here. Settings has already saved it (already_saved) and puts the old value back when this returns nonzero. */
+static int set_workmode(int mode, int already_saved){
+    if(ui_receiver_in_use()){ ui_toast("Return to Local first"); return -1; }
     if(mode < 0 || mode > 4) mode = 0;
-    /* Persist here so cfg is the single source of truth: every play path that sets the
-     * mode (Playlist Play/Shuffle, Library long-press, NP toggle, Settings, Tune) goes
-     * through here, so the NP icon / Settings / Tune (all read cfg) can't drift from the
-     * mode the player is actually using. Redundant cfg_set_int() at other call sites are
-     * harmless. */
-    cfg_set_int("work_mode", mode);
-    int rc = send_play_mode(mode);
-    fprintf(stderr,"workmode %d -> 0102000C%04X (rc=%d)\n", mode, mode, rc); fflush(stderr);
+    if(cast_on()){
+        if(cast_set_mode(mode) != 0) return -1;
+        if(!already_saved) cfg_set_int("work_mode", mode);
+        return 0;
+    }
+    if(local_start_refuse()) return -1;
+    if(!already_saved) cfg_set_int("work_mode", mode);
+    return send_play_mode(mode);
+}
+
+void ui_set_workmode(int mode){ (void)set_workmode(mode, 0); }
+int ui_apply_saved_workmode(int mode){ return set_workmode(mode, 1); }
+/* The play mode for an in-order start (Play All, hold an album / artist / genre, the cover flow's play, a playlist's Play):
+ * the saved Play Mode, so Repeat All, Repeat One and Single stay as the user set them (stock keeps its one saved mode for
+ * every list it starts). Only Shuffle becomes Sequential, because these starts are the in-order choice next to Shuffle. */
+int ui_inorder_mode(void){
+    int m = cfg_get_int("work_mode", 0);
+    return (m < 0 || m > 4 || m == 1) ? 0 : m;
 }
 
 /* sleep timer: when armed, pause playback once the interval elapses (duration mode) or once the
@@ -2681,7 +3070,7 @@ static int volup_held(void){
 static void app_run(const char *exec){
     /* preflight: a missing/non-executable app shouldn't blank the screen for nothing */
     if(access(exec, X_OK) != 0){
-        lv_obj_invalidate(lv_screen_active()); lv_refr_now(NULL);
+        lv_obj_invalidate(lv_screen_active()); frame_clock_refresh(true);
         ui_toast("Can't launch app");
         return;
     }
@@ -2728,7 +3117,7 @@ static void app_run(const char *exec){
     }
     /* reclaim the screen: invalidate everything and force an immediate redraw */
     lv_obj_invalidate(lv_screen_active());
-    lv_refr_now(NULL);
+    frame_clock_refresh(true);
     if(killed)      ui_toast("App force-closed");
     else if(failed) ui_toast("Launch failed");
 }
@@ -2820,6 +3209,7 @@ static void ipc_health_cb(lv_timer_t *t){
 /* async-signal-safe: log the fatal signal number to the boot log so a hard crash
  * is visible after the watchdog respawns. Runs on a dedicated alt stack. */
 static void crash_log(int sig, siginfo_t *si, void *ucv){
+    theme_selection_crashed();
     const char *m = "=== diskos CAUGHT FATAL SIGNAL ";
     int fd = open("/usr/data/diskos_boot.log", O_WRONLY|O_APPEND);
     if(fd>=0){ (void)si; (void)ucv;
@@ -2827,6 +3217,12 @@ static void crash_log(int sig, siginfo_t *si, void *ucv){
         if(n>=10){ b[i++]='0'+(n/10); } b[i++]='0'+(n%10); b[i++]='\n';
         write(fd,m,30); write(fd,b,i); close(fd); }
     signal(sig, SIG_DFL); raise(sig);
+}
+
+static void healthy_stop(int sig){
+    theme_selection_healthy();
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 /* Boot-hang protection ------------------------------------------------------
@@ -2971,7 +3367,10 @@ static void polls_set_paused(int paused){
      * never freezes; pausing this poll at screen-off is what introduced the freeze). Only the visual
      * polls (art/lyrics/weather) pause - they wake nothing useful behind a dark screen. */
     if(paused){ lv_timer_pause(g_t_art); lv_timer_pause(g_t_clock); lv_timer_pause(g_t_lyr); lv_timer_pause(g_t_wx); }
-    else { lv_timer_resume(g_t_clock); lv_timer_resume(g_t_lyr); lv_timer_resume(g_t_wx); }
+    else {
+        if(lv_timer_get_paused(g_t_wx)) weather_wake();
+        lv_timer_resume(g_t_clock); lv_timer_resume(g_t_lyr); lv_timer_resume(g_t_wx);
+    }
 }
 
 /* Periodic RTC save WITHOUT blocking the UI thread. It used to run `hwclock -w` through run_bounded, which
@@ -3034,6 +3433,14 @@ void ui_rtc_save_now(void){           /* Date & Time: persist a hand-set clock r
     if(g_rtc_pid){ g_rtc_save_pending = 1; return; }
     hwclock_save_tick(NULL);
 }
+static int rtc_save_children_pending(void){
+    if(g_rtc_pid > 0) return 1;
+    /* A timed-out RTC child is tracked in the shared deferred reaper. */
+    defer_reap_sweep();
+    for(int i = 0; i < DEFER_REAP_MAX; i++)
+        if(g_defer_reap[i] > 0) return 1;
+    return 0;
+}
 
 /* Bounded external command, exposed so saver.c can decode the vinyl cover without an unbounded popen. */
 int ui_run_bounded(char *const argv[], int timeout_ms){ return run_bounded(argv, timeout_ms); }
@@ -3055,15 +3462,12 @@ int ui_run_bounded(char *const argv[], int timeout_ms){ return run_bounded(argv,
 #define RIM_COMMIT_TANG 22.0f    /* tangential travel (px) to commit */
 #define RIM_PX_PER_RAD  180.0f   /* ~quarter-turn = one screen on the ~268px list */
 #define RIM_ALB_PER_RAD 1.5f     /* cover flow: albums advanced per radian of rim travel */
-#define RIM_MAX_OVER    34       /* max elastic overscroll (px) past either end before it springs back */
 enum { RIM_IDLE, RIM_CAND, RIM_OWN };
-static int       rim_state = RIM_IDLE;
-static float     rim_last_ang = 0;
-static int       rim_sx = 0, rim_sy = 0;
-static float     rim_accum = 0;          /* fractional scroll carry, so slow drags don't quantise to 0 */
-static uint32_t  rim_last_ms = 0;
-static lv_obj_t *rim_scroller = NULL;
-static int       rim_cover = 0;          /* rim gesture is driving the cover flow (no list scroller) */
+static int rim_state, rim_sx, rim_sy;
+static bool rim_cover, rim_angle_valid;
+static double rim_angle, rim_unwrapped, rim_travel;
+static motion_track_t rim_history;
+static lv_obj_t *rim_scroller;
 
 static lv_obj_t *ui_active_scroller(void){
     switch(screen_current()){
@@ -3074,99 +3478,116 @@ static lv_obj_t *ui_active_scroller(void){
         default:          return NULL;
     }
 }
-static float rim_ang(int x, int y){ return atan2f((float)(y-180), (float)(x-180)); }
-static float rim_wrap(float d){ if(d>(float)M_PI) d-=2.0f*(float)M_PI; else if(d<-(float)M_PI) d+=2.0f*(float)M_PI; return d; }
+/* Frame trace only: the scrolled content (the list LVGL is scrolling, else the screen's own list). */
+static int32_t trace_content_position(lv_obj_t **obj){
+    if(screen_backdrag_owned() || screen_backdrag_settling()){
+        *obj = screen_backdrag_root();
+        return screen_backdrag_position();
+    }
+    if(screen_current() == SCR_ALBUMWALL){
+        *obj = screen_get_root(SCR_ALBUMWALL);
+        return albumwall_motion_position();
+    }
+    lv_obj_t *o = g_touch ? lv_indev_get_scroll_obj(g_touch) : NULL;
+    if(!o) o = touch_scroll_target();
+    if(!o) o = ui_active_scroller();
+    return ftrace_scroll_position(o, obj);
+}
+static double rim_ang(int x, int y){ return atan2(y - 180, x - 180); }
 
-static void rim_press(int x, int y){
-    rim_state = RIM_IDLE; rim_scroller = NULL; rim_cover = 0;
-    int dx=x-180, dy=y-180; float r=sqrtf((float)(dx*dx+dy*dy));
-    if(r < RIM_R_MIN || r > RIM_R_MAX) return;        /* not on the rim band */
-    if(screen_current()==SCR_ALBUMWALL){              /* cover flow: rim drives the flow, not a list */
-        rim_cover=1; rim_sx=x; rim_sy=y; rim_last_ang=rim_ang(x,y);
-        rim_accum=0; rim_last_ms=lv_tick_get(); rim_state=RIM_CAND; return;
-    }
-    lv_obj_t *sc = ui_active_scroller();
-    if(!sc) return;                                   /* screen has no long list */
-    lv_anim_delete(sc, NULL);                         /* cancel any in-flight spring-back so it won't fight the new drag */
-    rim_scroller=sc; rim_sx=x; rim_sy=y; rim_last_ang=rim_ang(x,y);
-    rim_accum=0; rim_last_ms=lv_tick_get(); rim_state=RIM_CAND;
+static void rim_cancel(void)
+{
+    rim_state = RIM_IDLE;
+    rim_scroller = NULL;
+    rim_cover = false;
 }
-/* returns 1 once OWNED so the caller skips other gestures */
-static int rim_move(int x, int y){
-    if(rim_state==RIM_IDLE) return 0;
-    int rdx=x-180, rdy=y-180; float r=sqrtf((float)(rdx*rdx+rdy*rdy)); if(r<1) r=1;
-    if(rim_state==RIM_CAND){
-        int dx=x-rim_sx, dy=y-rim_sy;
-        float radial = (dx*rdx + dy*rdy)/r;           /* + = outward/inward along radius */
-        float tang   = fabsf((float)dx*rdy - (float)dy*rdx)/r;  /* perpendicular (around-rim) travel */
-        if(tang < RIM_COMMIT_TANG || tang < fabsf(radial)) return 0;  /* not a rim drag (yet) */
-        if(r < RIM_REL_R_MIN){ rim_state=RIM_IDLE; rim_scroller=NULL; return 0; }  /* wandered off the rim before committing -> let normal handling have it */
-        lv_indev_wait_release(g_touch);               /* LVGL: drop this touch, we own it now */
-        if(rim_scroller && rim_scroller == library_scroller()) library_jump_cancel();  /* no scroll yet, so no SCROLL_BEGIN */
-        if(rim_scroller) lv_obj_scroll_to_y(rim_scroller, lv_obj_get_scroll_y(rim_scroller), LV_ANIM_OFF); /* stop any momentum */
-        rim_state=RIM_OWN; rim_last_ang=rim_ang(x,y); rim_last_ms=lv_tick_get(); rim_accum=0;
-        return 1;
-    }
-    /* OWNED */
-    if(rim_cover){                                      /* cover flow: angular travel -> continuous album scroll */
-        if(screen_current()!=SCR_ALBUMWALL) return 1;   /* screen changed under us: hold, don't scroll */
-        if(r < RIM_REL_R_MIN) return 1;                 /* drifted inward: hold, no scroll this frame */
-        float ang=rim_ang(x,y); float dAng=rim_wrap(ang-rim_last_ang); rim_last_ang=ang; rim_last_ms=lv_tick_get();
-        if(dAng > 1.2f || dAng < -1.2f) return 1;       /* clamp coalesced jumps */
-        albumwall_scroll_rel(dAng * RIM_ALB_PER_RAD);   /* clockwise (dAng>0) = next album */
-        return 1;
-    }
-    if(rim_scroller != ui_active_scroller()) return 1;  /* screen changed under us: hold gesture, don't scroll a stale list */
-    if(r < RIM_REL_R_MIN) return 1;                   /* drifted inward: hold gesture, no scroll this frame */
-    float ang=rim_ang(x,y); float dAng=rim_wrap(ang-rim_last_ang); rim_last_ang=ang;
-    uint32_t now=lv_tick_get(); uint32_t dt=now-rim_last_ms; rim_last_ms=now;
-    if(dAng > 1.2f || dAng < -1.2f) return 1;         /* clamp coalesced jumps (>~70deg/frame = noise) */
-    float omega = dt>0 ? fabsf(dAng)/((float)dt/1000.0f) : 0.0f;
-    float gain  = 1.0f + omega/4.0f; if(gain>6.0f) gain=6.0f;   /* mild acceleration for the 3000-item list */
-    rim_accum += dAng * RIM_PX_PER_RAD * gain;        /* clockwise (dAng>0) = scroll down */
-    int step=(int)rim_accum; rim_accum -= (float)step;
-    if(step){
-        int dy  = -step;
-        int top = lv_obj_get_scroll_top(rim_scroller);     /* room to scroll up (neg = already past top) */
-        int bot = lv_obj_get_scroll_bottom(rim_scroller);  /* room to scroll down (neg = past bottom) */
-        int roomUp = top>0?top:0, roomDn = bot>0?bot:0;
-        int inb = dy;                                      /* in-bounds portion of this step */
-        if(dy>0 && inb >  roomUp) inb =  roomUp;
-        if(dy<0 && inb < -roomDn) inb = -roomDn;
-        if(inb) lv_obj_scroll_by(rim_scroller, 0, inb, LV_ANIM_OFF);
-        int excess = dy - inb;                             /* travel past an edge (same sign as dy) */
-        if(excess){                                        /* elastic rubber-band, damped + capped */
-            int over = excess>0 ? (top<0?-top:0) : (bot<0?-bot:0);  /* overscroll depth this side (>=0) */
-            int remain = RIM_MAX_OVER - over;              /* rubber-band px still available */
-            if(remain > 0){
-                float damp = 1.0f - (float)over/(float)RIM_MAX_OVER;
-                int add = (int)((float)excess * 0.40f * damp);
-                if(add==0) add = excess>0?1:-1;
-                if(add >  remain) add =  remain;           /* never let one big step blow past the cap */
-                if(add < -remain) add = -remain;
-                lv_obj_scroll_by(rim_scroller, 0, add, LV_ANIM_OFF);
-            }
+
+static void rim_press(int x, int y, int64_t time)
+{
+    rim_cancel();
+    double radius = hypot(x - 180, y - 180);
+    if(radius < RIM_R_MIN || radius > RIM_R_MAX) return;
+    rim_cover = screen_current() == SCR_ALBUMWALL;
+    rim_scroller = ui_active_scroller();
+    if(!rim_cover && !rim_scroller) return;
+    rim_sx = x;
+    rim_sy = y;
+    rim_angle = rim_ang(x, y);
+    rim_angle_valid = true;
+    if(!rim_cover) touch_scroll_arm_list(rim_scroller);
+    rim_unwrapped = rim_travel = 0;
+    motion_track_reset(&rim_history);
+    motion_track_add(&rim_history, time, 0, 0);
+    rim_state = RIM_CAND;
+}
+
+static bool rim_move(lv_indev_t *in, lv_point_t point, disc_touch_sample_t sample)
+{
+    if(rim_state == RIM_IDLE) return false;
+    double rx = point.x - 180, ry = point.y - 180;
+    double r = hypot(rx, ry);
+    if(r < RIM_REL_R_MIN){
+        if(rim_state == RIM_CAND){
+            rim_cancel();
+            return false;
         }
+        rim_angle_valid = false;
+        motion_track_reset(&rim_history);
+        return true;
     }
-    if(rim_scroller == library_scroller()) library_scroll_letter_tick();  /* show A-Z position */
-    return 1;
+
+    double angle = rim_ang(point.x, point.y);
+    double step = rim_angle_valid ? remainder(angle - rim_angle, 2 * M_PI) : 0;
+    rim_angle = angle;
+    rim_angle_valid = true;
+    if(rim_state == RIM_OWN && fabs(step) > 1.2){
+        motion_track_reset(&rim_history);
+        motion_track_add(&rim_history, sample.time_us,
+                         rim_unwrapped * RIM_PX_PER_RAD, 0);
+        return true;
+    }
+    rim_unwrapped += step;
+    motion_track_add(&rim_history, sample.time_us, rim_unwrapped * RIM_PX_PER_RAD, 0);
+    if(rim_state == RIM_CAND){
+        double dx = point.x - rim_sx, dy = point.y - rim_sy;
+        double tangent = fabs((-ry * dx + rx * dy) / r);
+        double radial = fabs((rx * dx + ry * dy) / r);
+        if(tangent < RIM_COMMIT_TANG || tangent <= radial) return false;
+        if(rim_cover){
+            lv_indev_wait_release(in);
+            albumwall_drag_begin();
+        } else if(rim_scroller != ui_active_scroller() || !touch_scroll_list_armed(rim_scroller) ||
+                  !touch_scroll_begin(rim_scroller, in)){
+            rim_cancel();
+            return false;
+        }
+        rim_state = RIM_OWN;
+        return true;
+    }
+
+    double speed, unused;
+    motion_track_velocity(&rim_history, &speed, &unused);
+    if(rim_cover){
+        rim_travel += step * RIM_ALB_PER_RAD;
+        albumwall_drag_offset(rim_travel);
+    } else {
+        double gain = LV_MIN(6.0, 1.0 + fabs(speed) / RIM_PX_PER_RAD / 4.0);
+        rim_travel -= step * RIM_PX_PER_RAD * gain;
+        touch_scroll_drag(rim_travel, sample.sequence);
+    }
+    return true;
 }
-/* Animate an overscrolled list back to its bound (the "bounce") - the rim path bypasses
- * LVGL's indev release-snap, so we snap it ourselves with an ease-out scroll animation. */
-static void rim_spring_back(lv_obj_t *sc){
-    if(!sc || !lv_obj_is_valid(sc)) return;
-    int top = lv_obj_get_scroll_top(sc);
-    int bot = lv_obj_get_scroll_bottom(sc);
-    int dy = 0;
-    if(top < 0)      dy = top;    /* past the top -> scroll down to remove it */
-    else if(bot < 0) dy = -bot;   /* past the bottom -> scroll up */
-    if(dy) lv_obj_scroll_by(sc, 0, dy, LV_ANIM_ON);
-}
-static int rim_release(void){
-    int owned=(rim_state==RIM_OWN);
-    if(owned && rim_cover)          albumwall_settle();        /* cover flow: snap to the nearest album */
-    else if(owned && rim_scroller)  rim_spring_back(rim_scroller);
-    rim_state=RIM_IDLE; rim_scroller=NULL; rim_cover=0; return owned;
+
+static void rim_release(disc_touch_sample_t sample)
+{
+    if(rim_state == RIM_OWN){
+        if(rim_cover){
+            double speed, unused;
+            motion_track_velocity(&rim_history, &speed, &unused);
+            albumwall_drag_end(sample.time_us, speed / RIM_PX_PER_RAD * RIM_ALB_PER_RAD);
+        } else touch_scroll_lift(sample.time_us, 0, !screen_anim_on(), sample.sequence);
+    }
+    rim_cancel();
 }
 
 /* ---- swipe up from the bottom edge for Home; a left-edge Back at any speed (owner 2026-10-22) ----
@@ -3185,6 +3606,632 @@ static void go_home(int cur){
     if(cur == SCR_ALBUMWALL) albumwall_drag_cancel();
     fprintf(stderr,"HOME swipe from screen %d\n", cur); fflush(stderr);
     screen_home();
+}
+/* The interactive Back rechecks this when it commits after the lift (the finger is up, so nothing is latched). */
+static int backdrag_gate(void)
+{
+    return !shutdown_input_blocked() &&
+           nav_swipe_ok(screen_current(), 0, ui_screen_backlight_on());
+}
+enum { BACK_TOUCH_NONE, BACK_TOUCH_DRAG, BACK_TOUCH_RIM, BACK_TOUCH_SUPPRESSED,
+       BACK_TOUCH_LIST, BACK_TOUCH_COVER };
+
+static struct {
+    lv_point_t real, held, origin;
+    lv_obj_t *list;
+    motion_track_t history;
+    disc_touch_sample_t sample;
+    uint32_t report_ms, visual_sequence;
+    int screen, owner;
+    bool down, edge, sheet, apps, eligible, native_scroll, cancelled, undecided, control, seek_owned;
+    bool home_start, legacy_press_paired, grid_touch, coast_paused;
+    lv_point_t home_origin;
+    int claim_y;
+    bool blocked, consumed, contact_report, changed, retired;
+} back_touch;
+
+static bool discarding_touch;
+
+static void back_touch_begin_frame(int blocked)
+{
+    if(g_screen_off) ui_volume_cancel_touch(g_touch);
+    back_touch.blocked = blocked;
+    back_touch.retired = false;
+}
+
+static struct {
+    lv_indev_state_t prev_ts;
+    uint32_t last_activity, sms;
+    int sx, sy, lastx, lasty, s_press_scr;
+    int shutdown_input, shutdown_touch, woke, bl_state, player_off;
+    int nav_press_ok, edge_back, cover_tap, fsart_touch, sleep_touch, modal_touch;
+} touch_loop;
+
+static lv_point_t back_touch_point(lv_indev_t *in, lv_point_t p)
+{
+    switch(lv_display_get_rotation(lv_indev_get_display(in))){
+    case LV_DISPLAY_ROTATION_90:  return (lv_point_t){359 - p.y, p.x};
+    case LV_DISPLAY_ROTATION_180: return (lv_point_t){359 - p.x, 359 - p.y};
+    case LV_DISPLAY_ROTATION_270: return (lv_point_t){p.y, 359 - p.x};
+    default:                      return p;
+    }
+}
+
+static bool home_start_ok(lv_indev_t *in, lv_point_t p)
+{
+    if((unsigned)p.x >= 360 || p.y < HOME_SWIPE_Y || p.y >= 360) return false;
+
+    /* The first contact must be clear of the viewport, even at a scroll boundary. */
+    lv_obj_t *root = lv_display_get_screen_active(lv_indev_get_display(in));
+    if(!root) return false;
+    for(lv_obj_t *o = lv_indev_search_obj(root, &p); o; o = lv_obj_get_parent(o)){
+        if(!lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE)) continue;
+        lv_dir_t dir = lv_obj_get_scroll_dir(o);
+        if(!(dir & LV_DIR_VER)) continue;
+        if(dir == LV_DIR_VER || lv_obj_get_scroll_top(o) > 0 ||
+           lv_obj_get_scroll_bottom(o) > 0) return false;
+    }
+    return true;
+}
+
+static bool home_swipe_from_origin(int x, int y)
+{
+    if(!back_touch.home_start || !back_touch.legacy_press_paired) return false;
+    int dx = x - back_touch.home_origin.x;
+    int up = back_touch.home_origin.y - y;
+    return up >= g_swipe_thresh && up > 2 * abs(dx);
+}
+
+static bool touch_view_live(void)
+{
+    return !shutdown_input_blocked() && ui_screen_backlight_on() &&
+           screen_current() == back_touch.screen && !kbinput_active() &&
+           (!back_touch.contact_report || back_touch.screen != SCR_LIBRARY ||
+            library_grid_open() == back_touch.grid_touch) &&
+           !screen_dialog_open() && !ui_np_fsart_active() &&
+           !ui_np_overlay_active() && !g_app_pending;
+}
+
+static int qsdrag_gate(void)
+{
+    return !back_touch.blocked && touch_view_live() && !screen_modal_open();
+}
+
+static void touch_motion_cancel(void)
+{
+    touch_scroll_cancel();
+    albumwall_drag_cancel();
+    screen_backdrag_abort();
+    rim_cancel();
+    ui_np_seek_cancel();
+    back_touch.visual_sequence = 0;
+}
+
+static void back_touch_arbitrate(lv_indev_t *in, lv_point_t p, bool down)
+{
+    disc_touch_sample_t sample = back_touch.sample;
+    int dx = p.x - back_touch.origin.x, dy = p.y - back_touch.origin.y;
+    bool live = !back_touch.blocked && touch_view_live();
+    uint32_t now = back_touch.report_ms;
+
+    switch(back_touch.owner){
+    case BACK_TOUCH_SUPPRESSED:
+        return;
+    case BACK_TOUCH_DRAG:
+        if(!live || screen_modal_open()) screen_backdrag_abort();
+        else if(down) screen_backdrag_move(p.x, p.y, now, 1);
+        return;
+    case BACK_TOUCH_RIM:
+        if(live) rim_move(in, p, sample);
+        else { touch_motion_cancel(); back_touch.owner = BACK_TOUCH_SUPPRESSED; }
+        return;
+    case BACK_TOUCH_LIST:
+        if(live && touch_scroll_target()) touch_scroll_drag(p.y - back_touch.claim_y, sample.sequence);
+        else { touch_motion_cancel(); back_touch.owner = BACK_TOUCH_SUPPRESSED; }
+        return;
+    case BACK_TOUCH_COVER:
+        if(live) albumwall_drag_offset(-dx / ALBUMWALL_DRAG_PX_PER_ALBUM);
+        else { touch_motion_cancel(); back_touch.owner = BACK_TOUCH_SUPPRESSED; }
+        return;
+    default:
+        break;
+    }
+
+    if(lv_indev_get_scroll_obj(in)) back_touch.native_scroll = true;
+    if(!live || !back_touch.eligible || back_touch.native_scroll || back_touch.control){
+        if(back_touch.owner == BACK_TOUCH_NONE && back_touch.undecided && !live){
+            back_touch.owner = BACK_TOUCH_SUPPRESSED;
+            lv_indev_wait_release(in);
+        }
+        screen_backdrag_abort();
+        rim_cancel();
+        if(!live){
+            back_touch.eligible = false;
+            if(back_touch.edge || back_touch.sheet || back_touch.apps || back_touch.list || back_touch.undecided)
+                back_touch.cancelled = true;
+        }
+        return;
+    }
+    if(rim_move(in, p, sample)){
+        screen_backdrag_abort();
+        back_touch.home_start = false;
+        back_touch.coast_paused = false;
+        back_touch.owner = BACK_TOUCH_RIM;
+        return;
+    }
+    if((back_touch.edge && backdrag_gate()) ||
+       ((back_touch.sheet || back_touch.apps) && !back_touch.seek_owned && qsdrag_gate())){
+        int claimed = down ? screen_backdrag_move(p.x, p.y, now, 1) : screen_backdrag_claim(p.x, p.y);
+        if(claimed){
+            if(back_touch.coast_paused && screen_backdrag_root() == screen_get_root(SCR_QUICK))
+                touch_scroll_cancel();
+            back_touch.coast_paused = false;
+            rim_cancel();
+            if(back_touch.screen == SCR_ALBUMWALL) albumwall_drag_cancel();
+            if(back_touch.screen == SCR_NOWPLAYING) ui_np_seek_cancel();
+            touch_loop.edge_back = touch_loop.nav_press_ok = 0;
+            lv_indev_wait_release(in);
+            back_touch.owner = BACK_TOUCH_DRAG;
+            return;
+        }
+    }
+
+    if(back_touch.list && !touch_scroll_list_armed(back_touch.list)){
+        lv_indev_wait_release(in);
+        back_touch.owner = BACK_TOUCH_SUPPRESSED;
+        back_touch.home_start = false;
+        screen_backdrag_abort();
+        rim_cancel();
+        return;
+    }
+    if(back_touch.list){
+        if(touch_scroll_can_claim(dx, dy)){
+            screen_backdrag_abort();
+            rim_cancel();
+            back_touch.owner = BACK_TOUCH_LIST;
+            back_touch.coast_paused = false;
+            back_touch.claim_y = p.y;
+            if(!touch_scroll_begin(back_touch.list, in)) back_touch.owner = BACK_TOUCH_SUPPRESSED;
+            return;
+        }
+        if(touch_scroll_hold(dx, dy)){
+            back_touch.undecided = true;
+            lv_indev_wait_release(in);
+        }
+    }
+    if(back_touch.screen == SCR_ALBUMWALL && rim_state == RIM_IDLE &&
+       back_touch.origin.x >= BACK_START_MAX_X && abs(dx) >= TOUCH_SCROLL_LIMIT && abs(dx) > abs(dy)){
+        lv_indev_wait_release(in);
+        albumwall_drag_begin();
+        albumwall_drag_offset(-dx / ALBUMWALL_DRAG_PX_PER_ALBUM);
+        back_touch.owner = BACK_TOUCH_COVER;
+    }
+}
+
+static void back_touch_filter(lv_indev_t *in, lv_indev_data_t *data, bool interrupted)
+{
+    bool valid = (unsigned)data->point.x < 360 && (unsigned)data->point.y < 360;
+    lv_point_t previous = back_touch.real;
+    if(valid && !interrupted) back_touch.real = back_touch_point(in, data->point);
+    lv_point_t p = back_touch.real;
+    back_touch.changed = previous.x != p.x || previous.y != p.y;
+    bool down = data->state == LV_INDEV_STATE_PRESSED;
+    bool was_down = back_touch.down;
+    back_touch.down = down;
+    back_touch.contact_report = down || was_down || interrupted;
+    back_touch.sample = disc_touch_sample(in);
+    if(discarding_touch || g_app_pending){
+        lv_indev_wait_release(in);
+        back_touch.owner = BACK_TOUCH_SUPPRESSED;
+        back_touch.consumed = true;
+        back_touch.home_start = false;
+        back_touch.eligible = false;
+        back_touch.list = NULL;
+        data->point = back_touch.held;
+        data->enc_diff = 0;
+        return;
+    }
+    /* fb_pan supplies an LVGL tick from the same monotonic clock. */
+    back_touch.report_ms = back_touch.sample.real ? (uint32_t)(back_touch.sample.time_us / 1000) : lv_tick_get();
+
+    if(interrupted){
+        back_touch.home_start = false;
+        if(!screen_backdrag_settling()){
+            touch_motion_cancel();
+            if(back_touch.owner == BACK_TOUCH_DRAG)
+                screen_backdrag_release(p.x, p.y, back_touch.report_ms, 0);
+        }
+        motion_track_reset(&back_touch.history);
+        back_touch.retired = was_down && !down && disc_touch_release_cancelled(in);
+        back_touch.owner = back_touch.retired ? BACK_TOUCH_NONE : BACK_TOUCH_SUPPRESSED;
+        lv_indev_wait_release(in);
+    } else if(down && !was_down){
+        back_touch.retired = false;
+        if(albumwall_motion_running()) albumwall_drag_cancel();
+        touch_scroll_restore_chain();
+        if(back_touch.blocked) lv_indev_wait_release(in);
+        back_touch.screen = screen_current();
+        back_touch.grid_touch = back_touch.screen == SCR_LIBRARY && library_grid_open();
+        back_touch.origin = p;
+        lv_point_t origin;
+        back_touch.home_origin = disc_touch_press_origin(in, &origin) ? back_touch_point(in, origin) : p;
+        if(back_touch.screen == SCR_HOME || back_touch.screen == SCR_LIBRARY || back_touch.screen == SCR_LYRICS)
+            back_touch.origin = back_touch.home_origin;
+        back_touch.legacy_press_paired = false;
+        back_touch.edge = back_touch.sheet = back_touch.apps = back_touch.seek_owned = false;
+        back_touch.native_scroll = back_touch.cancelled = back_touch.undecided = false;
+        back_touch.control = screen_on_drag_control(p.x, p.y);
+        back_touch.owner = BACK_TOUCH_NONE;
+        bool eligible = valid && !back_touch.blocked && touch_view_live() &&
+                        !ui_volume_hit(p.x, p.y) && back_touch.screen != SCR_SAVER;
+        back_touch.coast_paused = false;
+        if(touch_scroll_target() && !screen_backdrag_settling()){
+            back_touch.coast_paused = eligible && !back_touch.control && back_touch.screen == SCR_LIBRARY &&
+                back_touch.origin.x < BACK_START_MAX_X && backdrag_gate() &&
+                touch_scroll_pause(library_scroller());
+            if(!back_touch.coast_paused){
+                touch_scroll_cancel();
+                lv_obj_update_layout(lv_screen_active());
+                back_touch.control = screen_on_drag_control(p.x, p.y);
+            }
+        }
+        back_touch.eligible = eligible;
+        back_touch.list = eligible && !back_touch.grid_touch ?
+            touch_scroll_candidate(touch_scroll_hit(in, p), &back_touch.control) : NULL;
+        back_touch.home_start = eligible && !back_touch.grid_touch && home_start_ok(in, back_touch.home_origin);
+        motion_track_reset(&back_touch.history);
+        motion_track_add(&back_touch.history, back_touch.sample.time_us, p.x, p.y);
+        if(screen_backdrag_settling()){
+            back_touch.owner = BACK_TOUCH_SUPPRESSED;
+            lv_indev_wait_release(in);
+        } else if(eligible && !back_touch.control){
+            lv_point_t press = back_touch.origin;
+            back_touch.edge = screen_backdrag_press(press.x, press.y, back_touch.report_ms,
+                                                   press.x < BACK_START_MAX_X && backdrag_gate());
+            back_touch.sheet = !back_touch.grid_touch &&
+                screen_qsdrag_arm(press.x, press.y, back_touch.report_ms, qsdrag_gate);
+            back_touch.apps = screen_appsdrag_arm(press.x, press.y, back_touch.report_ms, qsdrag_gate);
+            if(!back_touch.grid_touch) rim_press(p.x, p.y, back_touch.sample.time_us);
+        }
+    } else if(was_down){
+        if((!down && disc_touch_lift_timed_out(in, 700)) || lv_indev_get_scroll_obj(in))
+            back_touch.home_start = false;
+        motion_track_add(&back_touch.history, back_touch.sample.time_us, p.x, p.y);
+        back_touch_arbitrate(in, p, down);
+        if(!down && back_touch.coast_paused){
+            touch_scroll_cancel();
+            back_touch.coast_paused = false;
+        }
+    }
+
+    if(!interrupted && back_touch.changed &&
+       (back_touch.owner == BACK_TOUCH_DRAG || back_touch.owner == BACK_TOUCH_COVER ||
+        (back_touch.owner == BACK_TOUCH_RIM && rim_cover)))
+        back_touch.visual_sequence = back_touch.sample.sequence;
+
+    back_touch.consumed = back_touch.retired || back_touch.owner != BACK_TOUCH_NONE;
+    if(back_touch.consumed || back_touch.undecided){
+        data->point = back_touch.held;
+        data->enc_diff = 0;
+    } else back_touch.held = data->point;
+}
+
+static void touch_legacy_dispatch(void)
+{
+    if(g_touch){
+        lv_indev_state_t ts = lv_indev_get_state(g_touch);
+        lv_point_t p = back_touch.real;
+        int consumed = back_touch.consumed || back_touch.owner != BACK_TOUCH_NONE;
+        if(consumed) touch_loop.prev_ts = LV_INDEV_STATE_RELEASED;
+        if(touch_loop.shutdown_touch){
+            touch_loop.edge_back = 0; touch_loop.nav_press_ok = 0;
+            screen_backdrag_abort();
+            rim_cancel();
+            albumwall_drag_cancel();
+            ui_np_seek_cancel();
+            touch_loop.cover_tap = touch_loop.fsart_touch = touch_loop.sleep_touch = touch_loop.woke = 0;
+            touch_loop.modal_touch = 0;
+            touch_loop.prev_ts = LV_INDEV_STATE_RELEASED;
+            if(!touch_loop.shutdown_input && !back_touch.down) touch_loop.shutdown_touch = 0;
+        } else if(touch_loop.woke){
+            /* Includes raw-evdev wake, even if LVGL coalesced the press. */
+            touch_loop.last_activity = lv_tick_get();
+            if(ts == LV_INDEV_STATE_RELEASED) touch_loop.woke = 0;
+        } else if(kbinput_active() && touch_loop.bl_state != 2){
+            /* the modal keyboard owns all touch - don't run nav gestures */
+            touch_loop.edge_back = 0; touch_loop.nav_press_ok = 0;
+            screen_backdrag_abort();
+        } else if(consumed){
+            touch_loop.last_activity = lv_tick_get();
+            touch_loop.edge_back = 0;
+            touch_loop.nav_press_ok = 0;
+        } else if(ts==LV_INDEV_STATE_PRESSED && touch_loop.prev_ts==LV_INDEV_STATE_RELEASED){
+            /* press edge: start of a potential swipe */
+            touch_loop.last_activity = lv_tick_get();
+            if(touch_loop.bl_state == 2 || screen_current()==SCR_SAVER){
+                /* a touch on an off screen or the saver only wakes, through its release (a dimmed screen stays usable) */
+                if(touch_loop.bl_state && !touch_loop.player_off){ wake_backlight(ui_effective_brightness()); touch_loop.bl_state = 0; g_screen_off = 0; }
+                if(screen_current()==SCR_SAVER) screen_back();
+                touch_loop.woke = 1;
+            } else {
+                touch_loop.sx=p.x; touch_loop.sy=p.y; touch_loop.lastx=p.x; touch_loop.lasty=p.y; touch_loop.sms=back_touch.report_ms;
+                g_press_sx = g_press_lx = p.x; g_press_sy = g_press_ly = p.y;
+                touch_loop.s_press_scr=screen_current();   /* a gesture belongs to the screen it STARTED on */
+                back_touch.legacy_press_paired = back_touch.screen == touch_loop.s_press_scr;
+                touch_loop.cover_tap = 0;
+                touch_loop.fsart_touch = ui_np_fsart_active();   /* latch: overlay owns this whole gesture */
+                touch_loop.sleep_touch = ui_np_overlay_active(); /* latch: the sleep popover owns this whole gesture */
+                /* latch: a dialog (or a press on the volume overlay) owns this whole gesture. g_touch_modal_press keeps
+                 * a dialog LVGL saw at the press even if a timer removed it before this check */
+                touch_loop.modal_touch = g_touch_modal_press ||
+                              screen_dialog_open() || ui_volume_hit(touch_loop.sx, touch_loop.sy);
+                if(!touch_loop.fsart_touch && !touch_loop.sleep_touch && !touch_loop.modal_touch &&
+                   screen_current()==SCR_NOWPLAYING){
+                    /* A press within the album-cover square (centre 180,116; ~148px) is a
+                     * candidate to open full-screen art - DON'T arm a seek there, so the tap
+                     * can't be eaten by the ring (LVGL's cover click opens it). Presses
+                     * elsewhere on NP drive the seek. */
+                    if(ui_np_cover_hit(touch_loop.sx, touch_loop.sy)) touch_loop.cover_tap = 1;   /* wherever the theme put the cover */
+                    else ui_np_seek_press(touch_loop.sx, touch_loop.sy);   /* (it never arms in the bottom band: that is the Home swipe's) */
+                }
+                if(touch_loop.s_press_scr == SCR_HOME || touch_loop.s_press_scr == SCR_LIBRARY ||
+                   touch_loop.s_press_scr == SCR_LYRICS){
+                    touch_loop.sx = back_touch.origin.x;
+                    touch_loop.sy = back_touch.origin.y;
+                }
+                touch_loop.nav_press_ok = nav_swipe_ok(touch_loop.s_press_scr, touch_loop.fsart_touch || touch_loop.sleep_touch || touch_loop.modal_touch, touch_loop.bl_state != 2);
+                touch_loop.edge_back = touch_loop.nav_press_ok && touch_loop.sx < BACK_START_MAX_X && !screen_on_drag_control(touch_loop.sx, touch_loop.sy);   /* a slow slide from the left edge is still a Back; a slider keeps its drag */
+                fprintf(stderr,"TAP x=%d y=%d\n",touch_loop.sx,touch_loop.sy); fflush(stderr);
+                if(g_dbg && g_dbgdot){
+                    lv_obj_set_pos(g_dbgdot, touch_loop.sx-13, touch_loop.sy-13);
+                    lv_obj_clear_flag(g_dbgdot, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+        } else if(ts==LV_INDEV_STATE_PRESSED){
+            touch_loop.last_activity = lv_tick_get();
+            touch_loop.lastx=p.x; touch_loop.lasty=p.y; g_press_lx=p.x; g_press_ly=p.y;
+            if(!touch_loop.modal_touch && screen_dialog_open()){
+                /* a dialog opened under a gesture that was already running: end whatever it armed (rim scroll, cover-flow
+                 * drag, ring seek) so nothing keeps acting on the screen behind the dialog */
+                touch_loop.modal_touch = 1;
+                rim_cancel(); albumwall_drag_cancel(); ui_np_seek_cancel();
+            }
+            if(!touch_loop.modal_touch){
+                if(screen_current()==SCR_NOWPLAYING && !ui_np_fsart_active() && !touch_loop.sleep_touch &&
+                   ui_np_seek_move(p.x, p.y)) back_touch.seek_owned = true;
+            }
+            if(back_touch.cancelled || screen_current() != touch_loop.s_press_scr ||
+               !nav_swipe_ok(screen_current(), touch_loop.fsart_touch || touch_loop.sleep_touch || touch_loop.modal_touch, touch_loop.bl_state != 2))
+                touch_loop.nav_press_ok = 0;
+            if(!touch_loop.nav_press_ok || back_touch.native_scroll ||
+               (lv_indev_get_scroll_obj(g_touch) && lv_indev_get_scroll_dir(g_touch) == LV_DIR_VER))
+                touch_loop.edge_back = 0;
+        } else if(ts==LV_INDEV_STATE_RELEASED && touch_loop.prev_ts==LV_INDEV_STATE_PRESSED){
+            /* The evdev driver can fuse the final movement into the release frame, so the last PRESSED
+             * sample (lastx/lasty) may lag the true lift point. Fold the release coordinates in (bounds-
+             * guarded against a garbage frame) BEFORE classifying, so a fast flick can't read as a small
+             * tap and open/play an album (cover flow) or misfire a seek/swipe. */
+            if(!touch_loop.modal_touch && screen_dialog_open()){
+                /* a dialog first seen at the release (it opened after the last PRESSED sample): end what the
+                 * gesture armed before anything below can commit it (a seek behind the dialog) */
+                touch_loop.modal_touch = 1;
+                rim_cancel();
+                albumwall_drag_cancel();
+                ui_np_seek_cancel();
+            }
+            if(p.x >= 0 && p.x < 360 && p.y >= 0 && p.y < 360){ touch_loop.lastx = p.x; touch_loop.lasty = p.y; g_press_lx = p.x; g_press_ly = p.y; }
+            /* release edge: classify the swipe */
+            int dx=touch_loop.lastx-touch_loop.sx, dy=touch_loop.lasty-touch_loop.sy;
+            int adx=dx<0?-dx:dx, ady=dy<0?-dy:dy;
+            uint32_t dt=back_touch.report_ms - touch_loop.sms;
+            int cur=screen_current();
+            /* fsart is owned entirely by LVGL (cover click opens, overlay click closes).
+             * Swallow (never open/close/seek/nav) when the overlay is up / the press began
+             * on it (fsart_touch), or when this is a genuine TAP that began on the cover
+             * (cover_tap + small travel) - LVGL's cover click opens that one. A SWIPE that
+             * merely started on the cover is NOT LVGL's (its cover click ignores slides), so
+             * it must still fall through to nav (back/hub). Order-independent: only LVGL
+             * mutates fsart state, so there's no open/close race. */
+            int cover_tap_gesture = touch_loop.cover_tap && adx < 20 && ady < 20;
+            int lvgl_owned = touch_loop.fsart_touch || cover_tap_gesture || touch_loop.sleep_touch || touch_loop.modal_touch;
+            /* a committed seek on Now Playing consumes the gesture. Replay the (fused) final
+             * position through the move handler first so the ring commits the release point, not
+             * the last PRESSED sample. */
+            int seek_consumed = 0;
+            if(!lvgl_owned && cur==SCR_NOWPLAYING && !ui_np_fsart_active()){
+                ui_np_seek_move(touch_loop.lastx, touch_loop.lasty);
+                seek_consumed = ui_np_seek_release(touch_loop.lastx, touch_loop.lasty);
+            }
+            int vert = ady > adx*2, horiz = adx > ady*2;
+            if(lvgl_owned || ui_np_fsart_active()){
+                /* swallow - LVGL handled (or will handle) the open/close */
+            } else if(!seek_consumed && !back_touch.cancelled && !screen_modal_open()){
+            /* a left-edge Back may be slow (no time limit) when the press began where Back applies and nothing
+             * else took the gesture; the final position still has to meet the rule, so sliding back before the
+             * release is not a Back */
+            int slow = touch_loop.edge_back && cur == touch_loop.s_press_scr && nav_swipe_ok(cur, 0, touch_loop.bl_state != 2);
+            int back_swipe = horiz && dx >= g_swipe_thresh && (dt < 700 || slow) && touch_loop.sx < BACK_START_MAX_X;
+            bool grid_open = cur == SCR_LIBRARY && library_grid_open();
+            bool qs_release_ok = back_touch.legacy_press_paired && cur == touch_loop.s_press_scr &&
+                                 !back_touch.control && !back_touch.native_scroll && !back_touch.seek_owned;
+            if(qs_release_ok && !back_touch.grid_touch &&
+               cur==SCR_QUICK && vert && dy<0 && ady>=g_swipe_thresh && dt<700){
+                screen_back();                       /* swipe up closes quick settings */
+            } else if(qs_release_ok && (!back_touch.grid_touch || grid_open) &&
+                      cur!=SCR_QUICK && cur!=SCR_SAVER && touch_loop.sy<40 &&
+                      vert && dy>0 && dy>=g_swipe_thresh && dt<700){
+                screen_show(SCR_QUICK);              /* pull down from top edge */
+                quicksettings_refresh(ui_view_playing());
+            } else if(back_touch.grid_touch || grid_open){
+                /* A grid press keeps its release even if the grid has closed. */
+                if(back_touch.grid_touch && grid_open && touch_loop.s_press_scr == cur && back_swipe)
+                    library_back();
+            } else if(home_swipe_from_origin(touch_loop.lastx, touch_loop.lasty) && dt<700 &&
+                      touch_loop.nav_press_ok && cur==touch_loop.s_press_scr && nav_swipe_ok(cur, 0, touch_loop.bl_state != 2)){
+                go_home(cur);                        /* quick swipe up from the bottom edge = Home */
+            } else if(back_touch.native_scroll){
+                /* The native scroll keeps the release. */
+            } else if(cur==SCR_NOWPLAYING){
+                /* On Now Playing a nav swipe must be a LONG, STRAIGHT,
+                 * horizontal slide (so it's not confused with a seek drag
+                 * along the ring): right = hub, left = back. */
+                if(adx >= NP_NAV_DIST && adx > ady*NP_NAV_STRAIGHT && (dt<900 || (slow && dx>0))){
+                    if(dx < 0) screen_show(SCR_NPHUB);
+                    else       screen_back();
+                }
+            } else if(cur==SCR_HOME && qs_release_ok && qsdrag_gate() && !back_touch.apps &&
+                      horiz && dx<0 && adx>=g_swipe_thresh && dt<700){
+                screen_apps_open();
+            } else if(cur==SCR_ALBUMWALL && touch_loop.s_press_scr==SCR_ALBUMWALL){
+                /* gated on s_press_scr so the very tap that OPENED the cover flow (a click on the
+                 * Library "Albums" row) is never re-read here as a cover tap that plays. */
+                if(touch_loop.sx < BACK_START_MAX_X && horiz && dx>0 && adx>=g_swipe_thresh && (dt<700 || slow)){
+                    albumwall_drag_cancel();            /* left-edge right-swipe = back (drag wasn't armed here) */
+                    screen_back();
+                } else if(adx<18 && ady<18 && touch_loop.sx>=100 && touch_loop.sx<=260 && touch_loop.sy>=76 && touch_loop.sy<=214 && dt<900){
+                    albumwall_drag_cancel();            /* a still touch on the centre cover = tap */
+                    if(dt >= 500) albumwall_play();     /* long-press the cover = play the whole album */
+                    else          albumwall_open();     /* tap the cover = open the album's track list */
+                }
+            } else if(back_swipe){
+                fprintf(stderr,"BACK swipe sx=%d dx=%d dy=%d dt=%u\n",touch_loop.sx,dx,dy,dt); fflush(stderr);
+                /* inside Library, step through its sub-views first */
+                if(!(cur==SCR_LIBRARY && library_back())) screen_back();
+            }
+            }
+            touch_loop.edge_back = 0; touch_loop.nav_press_ok = 0;   /* every release ends the gesture: rim scroll, seek, overlay and wake releases too */
+        }
+        if(!touch_loop.shutdown_touch && !consumed) touch_loop.prev_ts = ts;
+    }
+}
+
+static void touch_report_finished(void)
+{
+    if(discarding_touch || g_app_pending){
+        touch_loop.prev_ts = LV_INDEV_STATE_RELEASED;
+        touch_loop.edge_back = touch_loop.nav_press_ok = 0;
+        if(!back_touch.down){
+            back_touch.owner = BACK_TOUCH_NONE;
+            back_touch.consumed = false;
+            back_touch.grid_touch = false;
+            touch_scroll_restore_chain();
+        }
+        g_touch_modal_press = 0;
+        return;
+    }
+    if(!back_touch.contact_report) return;
+    if(!back_touch.down){
+        disc_touch_sample_t sample = back_touch.sample;
+        double vx, vy;
+        motion_track_velocity(&back_touch.history, &vx, &vy);
+        switch(back_touch.retired ? BACK_TOUCH_SUPPRESSED : back_touch.owner){
+        case BACK_TOUCH_DRAG:
+            screen_backdrag_release(back_touch.real.x, back_touch.real.y, back_touch.report_ms, 0);
+            break;
+        case BACK_TOUCH_RIM:
+            rim_release(sample);
+            break;
+        case BACK_TOUCH_LIST:
+            touch_scroll_lift(sample.time_us, vy, !screen_anim_on(), sample.sequence);
+            break;
+        case BACK_TOUCH_COVER:
+            albumwall_drag_end(sample.time_us, -vx / ALBUMWALL_DRAG_PX_PER_ALBUM);
+            break;
+        case BACK_TOUCH_NONE:
+            screen_backdrag_abort();
+            rim_cancel();
+            break;
+        case BACK_TOUCH_SUPPRESSED:
+            break;
+        }
+        touch_scroll_restore_chain();
+    }
+    if(back_touch.screen == SCR_EQ){
+        if(back_touch.down && lv_indev_get_scroll_obj(g_touch)){
+            back_touch.native_scroll = true;
+            if(back_touch.changed) frame_clock_activity();
+        } else if(!back_touch.down && back_touch.native_scroll){
+            frame_clock_native_drag_released();
+        }
+    }
+    touch_legacy_dispatch();
+    g_touch_modal_press = 0;
+    if(!back_touch.down){
+        back_touch.owner = BACK_TOUCH_NONE;
+        back_touch.consumed = false;
+        back_touch.grid_touch = false;
+        back_touch.contact_report = false;
+        back_touch.list = NULL;
+    }
+}
+
+static bool touch_raw_drain(void)
+{
+    if(g_touch_raw < 0) return false;
+    char buffer[512];
+    bool any = false;
+    ssize_t count;
+    while((count = read(g_touch_raw, buffer, sizeof buffer)) > 0) any = true;
+    if(count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)){
+        close(g_touch_raw);
+        g_touch_raw = -1;
+        if(disc_touch_live(g_touch)) lv_indev_set_mode(g_touch, LV_INDEV_MODE_TIMER);
+    }
+    return any;
+}
+
+static void touch_discard_contacts(void)
+{
+    discarding_touch = true;
+    if(disc_touch_live(g_touch)){
+        if(back_touch.down){
+            lv_indev_wait_release(g_touch);
+            back_touch.owner = BACK_TOUCH_SUPPRESSED;
+            back_touch.consumed = true;
+        }
+        do {
+            disc_touch_begin_frame(g_touch);
+            disc_touch_read(g_touch);
+        } while(disc_touch_deferred_fd(g_touch) >= 0);
+    }
+    discarding_touch = false;
+}
+
+static void touch_return_from_app(void)
+{
+    touch_raw_drain();
+    touch_discard_contacts();
+}
+
+static void touch_motion_frame(int64_t now)
+{
+    lv_obj_t *list = touch_scroll_target();
+    bool rim_library = back_touch.owner == BACK_TOUCH_RIM && list && list == library_scroller();
+    int32_t previous_y = rim_library ? lv_obj_get_scroll_y(list) : 0;
+    touch_scroll_step(now);
+    if(rim_library && touch_scroll_target() == list && lv_obj_get_scroll_y(list) != previous_y)
+        library_scroll_letter_tick();
+    uint32_t sequence = back_touch.visual_sequence;
+    lv_obj_t *before = NULL;
+    int32_t position_before = sequence ? trace_content_position(&before) : INT32_MIN;
+    albumwall_motion_step(now);
+    bool was_settling = screen_backdrag_settling();
+    screen_backdrag_frame();
+    if(was_settling && !screen_backdrag_settling())
+        touch_discard_contacts();
+    if(sequence){
+        lv_obj_t *after;
+        int32_t position_after = trace_content_position(&after);
+        if(after && before == after && position_before != position_after)
+            ftrace_motion_applied(after, position_after, sequence);
+        back_touch.visual_sequence = 0;
+    }
+}
+
+static void touch_filter(lv_indev_t *in, lv_indev_data_t *data, bool interrupted){
+    if(interrupted || g_screen_off || discarding_touch || g_app_pending)
+        ui_volume_cancel_touch(in);
+    back_touch_filter(in, data, interrupted);
 }
 
 /* Last.fm: every 1s, feed the current play-state to the watcher (now-playing + scrobble
@@ -3244,7 +4291,7 @@ static int sd_exported_to_host(void){
     if(have_udc){
         FILE *f = fopen(udcp, "r");
         if(!f) return 1;                                        /* present but unreadable -> exported */
-        char b[64] = {0}; size_t n = fread(b, 1, sizeof b - 1, f); int rerr = ferror(f); fclose(f);
+        char b[64] = {0}; size_t n = fread(b, 1, sizeof b - 1, f); int rerr = ferror(f) || !feof(f); fclose(f);
         if(rerr) return 1;                                      /* read error -> exported */
         for(size_t i = 0; i < n; i++) if(b[i] > ' ') return 1;  /* UDC bound -> exported */
     }
@@ -3252,17 +4299,20 @@ static int sd_exported_to_host(void){
      * The mass-storage function name is path-dependent (RE'd player builder: mass_storage.0; stock
      * storage_config.sh: mass_storage.msg) -> check EVERY mass_storage.* function. A function directory
      * whose LUN file is missing/unreadable is a gadget mid-construction -> ambiguous -> exported. */
-    errno = 0;
     DIR *d = opendir(fndir);
-    if(!d) return (errno == ENOENT) ? 0 : 1;                    /* functions dir genuinely absent -> not exported */
-    int exported = 0; struct dirent *e;
-    while(!exported && (e = readdir(d))){
+    if(!d) return have_udc || errno != ENOENT;                    /* functions dir genuinely absent -> not exported */
+    int exported = 0;
+    while(!exported){
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if(!e){ exported = errno != 0; break; }
         if(strncmp(e->d_name, "mass_storage.", 13) != 0) continue;
         char lunp[320]; snprintf(lunp, sizeof lunp, "%s/%s/lun.0/file", fndir, e->d_name);
         FILE *g = fopen(lunp, "r");
         if(!g){ exported = 1; break; }                           /* function present, LUN unreadable -> exported */
-        char l[300] = {0}; size_t m = fread(l, 1, sizeof l - 1, g); int rerr = ferror(g); fclose(g);
-        if(rerr || (m && strstr(l, "mmcblk0"))) exported = 1;   /* read error, or LUN backs /dev/mmcblk0 -> exported */
+        char l[300] = {0}; size_t m = fread(l, 1, sizeof l - 1, g); int rerr = ferror(g) || !feof(g); fclose(g);
+        exported = rerr;
+        for(size_t i = 0; i < m; i++) if(l[i] > ' ') exported = 1;
     }
     closedir(d);
     return exported;
@@ -3273,6 +4323,26 @@ static int storage_media_local(void){
      * we must not read the card at all, because we cannot yet know the delete guard is in effect. */
     if(atomic_load(&g_launch_verdict) != 1) return 0;
     return !g_sd_hold && !sd_exported_to_host() && coldplug_mounted();
+}
+int ui_sd_close_usb_busy(void){
+    return g_source_mode == 3 || g_sd_phase != SD_LOCAL || sd_exported_to_host();
+}
+static int sd_insert_idle_locked(void){
+    return access(SD_INSERT_PENDING, F_OK) != 0 && errno == ENOENT;
+}
+int ui_sd_close_mount_idle(void){
+    if(pthread_mutex_trylock(&g_sd_mode_mu) != 0) return 0;
+    int idle = sd_insert_idle_locked();
+    pthread_mutex_unlock(&g_sd_mode_mu);
+    return idle;
+}
+pw_close_start_t ui_sd_close_reserve_mount(void){
+    if(pthread_mutex_trylock(&g_sd_mode_mu) != 0) return PW_CLOSE_BUSY;
+    pw_close_start_t result = PW_CLOSE_BUSY;
+    if(sd_insert_idle_locked())
+        result = sd_close_hold_take() ? PW_CLOSE_READY : PW_CLOSE_HELD;
+    pthread_mutex_unlock(&g_sd_mode_mu);
+    return result;
 }
 /* A conservative "possibly exported" result cannot acknowledge our request.
  * Require both a bound controller and the actual card backing file. */
@@ -3299,8 +4369,42 @@ static int storage_host_confirmed(void){
     closedir(d);
     return backed;
 }
+static int uac_bound(void);
+
+/* The paused stock player may keep its PCM. A separate ALSA client can
+ * still be playing on another substream while the player's A2 says pause. */
+static int ota_pcm_owners_quiet(const char *pattern, const char *player){
+    glob_t paths = {0};
+    int quiet = glob(pattern, GLOB_ERR, NULL, &paths) == 0;
+    for(size_t i = 0; quiet && i < paths.gl_pathc; i++){
+        FILE *f = fopen(paths.gl_pathv[i], "r");
+        if(!f){ quiet = 0; break; }
+        char line[128];
+        int have_state = fgets(line, sizeof line, f) &&
+            (!strcmp(line, "closed\n") || !strncmp(line, "state: ", 7));
+        int running = have_state && !strcmp(line, "state: RUNNING\n");
+        int draining = have_state && !strcmp(line, "state: DRAINING\n");
+        long owner = 0;
+        while(running && fgets(line, sizeof line, f)){
+            if(!strncmp(line, "owner_pid", 9)) sscanf(line + 9, " : %ld", &owner);
+        }
+        quiet = have_state && !draining && !ferror(f);
+        fclose(f);
+        if(running){
+            char exe[64];
+            struct stat client, stock;
+            snprintf(exe, sizeof exe, "/proc/%ld/exe", owner);
+            quiet = quiet && owner > 0 && stat(exe, &client) == 0 &&
+                stat(player, &stock) == 0 &&
+                client.st_dev == stock.st_dev && client.st_ino == stock.st_ino;
+        }
+    }
+    globfree(&paths);
+    return quiet;
+}
 /* UI-thread snapshot; reuse fail-closed storage ownership and overlay gates. */
 int ui_ota_idle(void){
+    if(power_chargeoff_active()) return 0;   /* the charge-off dialog owns the screen (system layer) */
     /* Restart and other modal owners use the top layer independently of system.c.
      * Toasts/cursors are noninteractive and must not hold admission closed. */
     lv_obj_t *top = lv_layer_top();
@@ -3311,33 +4415,36 @@ int ui_ota_idle(void){
     int scr = screen_current();
     return ui_screen_backlight_on() && !g_manual_sleep && !ui_is_playing() &&
         !ui_receiver_in_use() && !ui_cast_session_active() && playback_source() == PB_SRC_LOCAL &&
-        !g_play_pending && ui_get_source_mode() == 0 && ui_detect_source_mode() == 0 &&
+        !g_play_pending && ui_get_source_mode() == 0 && uac_bound() == 0 &&
         g_sd_phase == SD_LOCAL && !g_sd_hold &&
         atomic_load(&g_sd_writable) && !atomic_load(&g_sd_quiesce) &&
         atomic_load(&g_launch_verdict) == 1 && !sd_exported_to_host() &&
         !kbinput_active() && !ui_np_overlay_active() && !modes_output_busy() &&
         (!g_touch || lv_indev_get_state(g_touch) != LV_INDEV_STATE_PRESSED) &&
         !lv_anim_count_running() &&
-        (scr == SCR_HOME || scr == SCR_SETTINGS || scr == SCR_SETLIST || scr == SCR_SETTING_DETAIL);
+        (scr == SCR_HOME || scr == SCR_SETTINGS || scr == SCR_SETLIST || scr == SCR_SETTING_DETAIL) &&
+        ipc_local_playback_quiet() && ota_pcm_owners_quiet(PLAY_PCM_GLOB, "/usr/bin/mq_player");
 }
 
-/* Is the USB-DAC (uac_demo) gadget bound? Mirror of sd_exported_to_host for the audio gadget. Not a
- * corruption path (no SD block access), so a read failure is treated as "not bound" (fail-open). */
+/* 1 bound, 0 absent/unbound, -1 unreadable. OTA needs a definite answer. */
 static int uac_bound(void){
     const char *udc = "/sys/kernel/config/usb_gadget/uac_demo/UDC";
     FILE *f = fopen(udc, "r");
-    if(!f) return 0;                                            /* absent/unreadable -> not bound */
-    char b[64] = {0}; size_t n = fread(b, 1, sizeof b - 1, f); int rerr = ferror(f); fclose(f);
-    if(rerr) return 0;
+    if(!f) return errno == ENOENT ? 0 : -1;
+    char b[64] = {0}; size_t n = fread(b, 1, sizeof b - 1, f); int rerr = ferror(f) || !feof(f); fclose(f);
+    if(rerr) return -1;
     for(size_t i = 0; i < n; i++) if(b[i] > ' ') return 1;      /* non-blank UDC -> bound */
     return 0;
 }
+#ifdef DISKOS_TEST_OUTPUTS
+int ui_usb_gadget_bound(void){ return uac_bound(); }
+#endif
 /* M17: detect the source mode from the REAL USB gadget state, not our intent mirror: Storage =
  * storage_demo exported, USB-DAC = uac_demo bound, else no USB gadget (Local; BT sink is
  * gadget-invisible so it reads as Local here). */
 int ui_detect_source_mode(void){
     if(sd_exported_to_host()) return 3;
-    if(uac_bound())           return 1;
+    if(uac_bound() > 0)       return 1;
     return 0;
 }
 /* May the V2.40 worker direct-mount the card RIGHT NOW? Checked (under g_sd_mode_mu) immediately before
@@ -3387,19 +4494,33 @@ static void *coldplug_thread(void *arg){
      * event handled". So on direct-mount firmware the worker has two ONE-WAY phases: direct-mount attempts
      * first (no event); only if those fail does it fall back to the event, and once an event has been
      * emitted it NEVER direct-mounts again (a still-queued event could arrive after a later mount). */
-    int nudged = 0;
+    int nudged = 0, events = 0;
     for(int i = 0; i < 120; i++){                  /* ~6 min cap (120 x 3s) covers the ~100s listener */
-        if(coldplug_mounted()){ coldplug_log("SD mounted - done"); return NULL; }
+        if(coldplug_mounted()){
+            if(events == 1) unlink(SD_INSERT_PENDING);
+            coldplug_log("SD mounted - done");
+            return NULL;
+        }
+        if(g_sd_hold || atomic_load(&g_sd_quiesce)) return NULL;
         pthread_mutex_lock(&g_sd_mode_mu);
-        if(ui_get_source_mode() == 0 && !sd_exported_to_host() && !coldplug_mounted() && atomic_load(&g_sd_writable)){
+        if(!sd_close_hold_present() && ui_get_source_mode() == 0 && !sd_exported_to_host() &&
+           !coldplug_mounted() && atomic_load(&g_sd_writable)){
             if(!direct_sd_mount || nudged || i >= 10){
                 /* V2.09/V2.28: the player's uevent listener mounts the card (bound ~100s in) - bounded retries,
                  * each only while genuinely unmounted (checked above). V2.40/V2.57: fallback only, after ~30s
                  * of failed direct mounts, and one-way. */
                 if(direct_sd_mount && !nudged) coldplug_log("direct mount failed -> falling back to the player's uevent listener (one-way: no more direct mounts)");
                 nudged = 1;
-                int fd = open("/sys/block/mmcblk0/uevent", O_WRONLY | O_CLOEXEC);
-                if(fd >= 0){ ssize_t w = write(fd, "add\n", 4); (void)w; close(fd); }
+                int mark = open(SD_INSERT_PENDING, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                if(mark >= 0) close(mark);
+                if(mark >= 0 || errno == EEXIST){
+                    int fd = open("/sys/block/mmcblk0/uevent", O_WRONLY | O_CLOEXEC);
+                    if(fd >= 0){
+                        ssize_t w = write(fd, "add\n", 4);
+                        close(fd);
+                        events += mark >= 0 && w == 4 ? 1 : 2;   /* a prior or uncertain event may still be queued */
+                    } else if(mark >= 0) unlink(SD_INSERT_PENDING);
+                }
             }
             else {                                 /* V2.40/V2.57: direct-mount phase (no event) */
                 /* Guard EACH mount attempt with sd_cold_mount_allowed() (absolute cold-boot window + not
@@ -3412,32 +4533,49 @@ static void *coldplug_thread(void *arg){
                  * it, so a mount can still race an export begun in the window after sd_exported_to_host().
                  * Re-check the REAL gadget state AFTER a successful mount: if the card became host-exported,
                  * unmount immediately (fail-closed) rather than dual-access; the one-shot then gives up. */
-                if(sd_cold_mount_allowed() && mount("/dev/mmcblk0p1", "/tmp/sdcard", "exfat", 0, NULL) == 0){
-                    if(sd_exported_to_host()){
-                        if(umount("/tmp/sdcard") != 0 && umount2("/tmp/sdcard", MNT_DETACH) != 0)
-                            coldplug_log("WARNING: post-mount export + unmount BOTH failed (card busy) - possible transient dual-access");
-                        else
-                            coldplug_log("post-mount export detected -> unmounted, host owns card (one-shot gives up)");
-                        pthread_mutex_unlock(&g_sd_mode_mu); return NULL;    /* explicit: don't fight the host */
-                    }
-                    coldplug_log("SD direct-mounted (V2.40 exfat)"); pthread_mutex_unlock(&g_sd_mode_mu); return NULL;
+                const char *mount_message = NULL;
+                int mount_errno = 0;
+                if(sd_cold_mount_allowed()){
+                    if(mount("/dev/mmcblk0p1", "/tmp/sdcard", "exfat", 0, NULL) == 0)
+                        mount_message = "SD direct-mounted (V2.40 exfat)";
+                    else
+                        mount_errno = errno;
                 }
-                else if(sd_cold_mount_allowed() && mount("/dev/mmcblk0p1", "/tmp/sdcard", "vfat", 0, NULL) == 0){
+                if(!mount_message && sd_cold_mount_allowed()){
+                    if(mount("/dev/mmcblk0p1", "/tmp/sdcard", "vfat", 0, "iocharset=utf8") == 0){
+                        mount_message = "SD direct-mounted (vfat, iocharset=utf8)";
+                    } else {
+                        mount_errno = errno;
+                        /* EINVAL can also mean the volume failed FAT validation. */
+                        if(mount_errno == EINVAL && sd_cold_mount_allowed()){
+                            if(mount("/dev/mmcblk0p1", "/tmp/sdcard", "vfat", 0, NULL) == 0)
+                                mount_message = "SD direct-mounted (vfat, default charset after iocharset=utf8 returned EINVAL)";
+                            else
+                                mount_errno = errno;
+                        }
+                    }
+                }
+                if(mount_message){
                     if(sd_exported_to_host()){
                         if(umount("/tmp/sdcard") != 0 && umount2("/tmp/sdcard", MNT_DETACH) != 0)
                             coldplug_log("WARNING: post-mount export + unmount BOTH failed (card busy) - possible transient dual-access");
                         else
                             coldplug_log("post-mount export detected -> unmounted, host owns card (one-shot gives up)");
-                        pthread_mutex_unlock(&g_sd_mode_mu); return NULL;
+                    } else {
+                        coldplug_log(mount_message);
                     }
-                    coldplug_log("SD direct-mounted (V2.40 vfat)"); pthread_mutex_unlock(&g_sd_mode_mu); return NULL;
+                    pthread_mutex_unlock(&g_sd_mode_mu); return NULL;
                 }
                 if(!sd_cold_mount_allowed()){      /* window elapsed / card exported -> give up (one-shot) */
                     pthread_mutex_unlock(&g_sd_mode_mu);
                     coldplug_log("V2.40 SD one-shot: window elapsed or card exported (SD not mounted)");
                     return NULL;
                 }
-                { char b[96]; snprintf(b, sizeof b, "SD direct-mount failed errno=%d(%s)", errno, strerror(errno)); coldplug_log(b); }
+                if(mount_errno){
+                    char b[96];
+                    snprintf(b, sizeof b, "SD direct-mount failed errno=%d(%s)", mount_errno, strerror(mount_errno));
+                    coldplug_log(b);
+                }
             }
         }
         pthread_mutex_unlock(&g_sd_mode_mu);
@@ -3462,7 +4600,8 @@ static int coldplug_should_run(void){
     return 1;
 }
 static void coldplug_start(void){
-    if(!coldplug_should_run()) return;
+    sd_theme_seed_start();   /* watch for mounted cards on warm starts too */
+    if(g_sd_hold || atomic_load(&g_sd_quiesce) || !coldplug_should_run()) return;
     pthread_t th;
     if(pthread_create(&th, NULL, coldplug_thread, NULL) == 0) pthread_detach(th);
 }
@@ -3484,9 +4623,10 @@ static const char RMGUARD_SCRIPT[] =
     "# The stock player prepares the card with \"umount /tmp/sdcard\" followed by \"rm -rf /tmp/sdcard\" and never\n"
     "# checks whether the umount succeeded. When the card is busy (still mounted) the delete runs on the\n"
     "# mounted card and empties it. This wrapper refuses any rm whose operand is the card mountpoint or\n"
-    "# anything under it; the exact mountpoint gets the stock's legitimate \"remove a stale empty dir\" via a\n"
-    "# NON-recursive rmdir (EBUSY while mounted, fine when empty and unmounted). Everything else is passed to\n"
-    "# the real rm unchanged. The decision is made before any logging; logging is best-effort and can never\n"
+    "# anything under it, except one exact call described below (stock's update staging folder); the exact\n"
+    "# mountpoint gets the stock's legitimate \"remove a stale empty dir\" via a NON-recursive rmdir (EBUSY\n"
+    "# while mounted, fine when empty and unmounted). Everything else is passed to the real rm unchanged.\n"
+    "# The decision is made before any logging; logging is best-effort and can never\n"
     "# fall through to the real rm. Canonical paths also cover relative paths, repeated slashes,\n"
     "# dot components and symlink aliases. This is a guard for rm, not a block-device write filter.\n"
     "# Logging is evidence, not a prerequisite: it writes to NAND, and the caller here is the stock player\n"
@@ -3496,6 +4636,29 @@ static const char RMGUARD_SCRIPT[] =
     "    { [ -f /usr/data/diskos_rmguard.log ] && [ \"$(/bin/busybox wc -c < /usr/data/diskos_rmguard.log 2>/dev/null)\" -gt 65536 ]; } \\\n"
     "        || echo \"$(/bin/busybox date '+%F %T' 2>/dev/null) $1\" >> /usr/data/diskos_rmguard.log 2>/dev/null\n"
     "}\n"
+    "\n"
+    "# One exact exception: stock's own update starts with \"rm -rf /tmp/sdcard/SNOWSKY_DISC_update_images\" to\n"
+    "# clear the staging folder it downloads or unzips into (plain stock firmware deletes it the same way). If a\n"
+    "# failed attempt left that folder behind and the delete is refused, every later update fails. Allowed only as\n"
+    "# that exact call: the -rf flag and that one operand; a real directory (not a link) whose canonical path is\n"
+    "# itself; the card mounted at /tmp/sdcard; and nothing mounted at or under the folder, so a delete cannot\n"
+    "# cross into another filesystem. Any other form, or anything else on the card, falls through to the refusal.\n"
+    "staging_ok() {\n"
+    "    card=0\n"
+    "    while read -r _dev mnt _rest || [ -n \"$mnt\" ]; do\n"
+    "        case \"$mnt\" in\n"
+    "            /tmp/sdcard) card=1 ;;\n"
+    "            /tmp/sdcard/SNOWSKY_DISC_update_images|/tmp/sdcard/SNOWSKY_DISC_update_images/*) return 1 ;;\n"
+    "        esac\n"
+    "    done < /proc/mounts\n"
+    "    [ \"$card\" = 1 ]\n"
+    "}\n"
+    "if [ \"$#\" = 2 ] && [ \"$1\" = -rf ] && [ \"$2\" = /tmp/sdcard/SNOWSKY_DISC_update_images ] && [ -d \"$2\" ] && [ ! -L \"$2\" ] \\\n"
+    "   && [ \"$(/bin/busybox readlink -f -- \"$2\" 2>/dev/null)\" = \"$2\" ] \\\n"
+    "   && cd -P /tmp/sdcard && staging_ok && [ . -ef /tmp/sdcard ]; then\n"
+    "    log_bg \"allowed: rm $*\" &\n"
+    "    exec /bin/busybox rm -rf -- \"${2##*/}\"\n"
+    "fi\n"
     "\n"
     "options=1\n"
     "for a in \"$@\"; do\n"
@@ -3686,6 +4849,15 @@ static int launch_status_get(void){
       else if(pinned != pid) return -1; }
     return (guard == 1 && local == 1) ? 1 : 0;
 }
+int ui_sd_close_player(long *pid, unsigned long long *start){
+    if(g_sd_hold || atomic_load(&g_launch_verdict) != 1 || launch_status_get() != 1 ||
+       route_player_identity(pid, start) != 0) return 0;
+    struct stat self, player;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/ns/mnt", *pid);
+    return stat("/proc/self/ns/mnt", &self) == 0 && stat(path, &player) == 0 &&
+           self.st_dev == player.st_dev && self.st_ino == player.st_ino;
+}
 /* Bounded, best-effort APPEND to the boot log. Usable before stderr is redirected (the launcher runs
  * long before that) and it never truncates, so a launcher note survives the UI opening the same file. */
 static void boot_note(const char *msg){
@@ -3865,7 +5037,7 @@ static void boot_select_enforce(const char *path){
  * `screen` (a deep-link name). The player is a separate process and keeps playing. Refused while a library scan is
  * running (its transaction must finish or roll back first), and while a receiver source is in use (see
  * receiver_theme_blocked). If the exec fails nothing is lost: every fd was only
- * marked close-on-exec, so this process keeps running and the change applies at the next start. */
+ * marked close-on-exec, so this process keeps running and can restore the saved choice. */
 static void cast_end_for_reload(void);   /* defined with the Cast block */
 static struct {
     int pending,n;uint32_t deadline;char screen[64];
@@ -3877,19 +5049,45 @@ static int theme_reload_defer(const char *screen){
     g_theme_reload.pending=1;
     return 0;
 }
-int ui_theme_reload(const char *screen){
-    if(power_shutdown_phase() != PW_OFF || shutdown_anim_active()){
-        ui_toast(power_shutdown_phase() == PW_PROTECTED ?
-                 "Shutdown didn't complete - restart the Disc to use the card" : "Shutting down");
+static int theme_reload_attempt(const char *screen){
+    pw_phase_t phase = power_shutdown_phase();
+    if(phase != PW_OFF || shutdown_anim_active()){
+        ui_toast(phase == PW_PROTECTED ? "SD access paused." : "Shutting down");
+        return -1;
+    }
+    if(power_sd_children_pending()){
+        ui_toast("Finishing SD access. Try again.");
+        return -1;
+    }
+    if(power_chargeoff_active()) return -1;   /* an exec would drop the charge-off dialog and its holds */
+    if(rtc_save_children_pending()){
+        ui_toast("Finishing background work. Try again.");
         return -1;
     }
     if(receiver_theme_blocked()){ ui_toast("Return to Local first"); return -1; }
+    /* The route mirror is per UI process (modes.c): a re-exec starts on OUT_INTERNAL while the player stays on USB audio
+     * (host + VBUS, 0642 5) or SPDIF, and the next play preamble would then send 0666 6 without 0642 0. */
+    if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
+    if(modes_output_route() != OUT_INTERNAL){ ui_toast("Switch to Internal DAC first"); return -1; }
     if(scanner_active()){ ui_toast("Library scan running - try again when it finishes"); return -1; }
+    if (!strcmp(cfg_get_str("theme_trial", ""), "armed") &&
+        ui_cast_phase() != 0) {
+        ui_toast("Stop beaming before changing theme");
+        return -1;
+    }
 #ifdef DISKOS_AIRPLAY_PROOF
     if(!ap_proof_reload_ready()){ ui_toast("Proof is stopping - try again"); return -1; }
 #endif
     if(!sender_reload_ready()){ ui_toast("Beam is stopping - try again"); return -1; }
     if(!wifi_prepare_reload() || !radio_monitor_prepare_reload())return theme_reload_defer(screen);
+    if(!sd_theme_seed_reload_begin()) return theme_reload_defer(screen);
+    if (setenv("DISKOS_THEME_RELOAD", "1", 1) != 0) {
+        sd_theme_seed_reload_end();
+        wifi_reload_cancel();
+        radio_monitor_reload_cancel();
+        ui_toast("Couldn't apply the theme now");
+        return -2;
+    }
     cast_ui_stop();   /* 17a: no discovery child or worker across the exec */
     cast_end_for_reload();   /* 16b: the receiver is told to STOP (bounded) before the exec drops the session */
     art_kill_all();
@@ -3898,20 +5096,27 @@ int ui_theme_reload(const char *screen){
     for(int fd = 3; fd < 1024; fd++){ int fl = fcntl(fd, F_GETFD); if(fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC); }
     fflush(stderr);
     handoff_signal_reset();
-    setenv("DISKOS_THEME_RELOAD", "1", 1);
     char *ua[3]; ua[0] = "mq_ui"; ua[1] = (char *)(screen ? screen : "home"); ua[2] = NULL;
     /* Re-exec the image that is RUNNING (the launcher's verified private copy, or whichever build fell back), never the
      * mutable /usr/data/mq_ui pathname: that could swap a running fallback for the unverified/trial file. /proc/self/exe
      * still works when the running file was unlinked. The boot markers (/tmp/.diskos_run, .diskos_launched) describe this
      * same build, so they are neither rewritten nor re-checked here. A failed exec keeps us running (no path fallback). */
     execv("/proc/self/exe", ua);
+    sd_theme_seed_reload_end();
     unsetenv("DISKOS_THEME_RELOAD");
     wifi_reload_cancel(); /* failed exec must release the parked workers */
     radio_monitor_reload_cancel();
     alarm(0);
-    ui_toast("Couldn't apply the theme now - it applies next start");
-    return -1;
+    ui_toast("Couldn't apply the theme now");
+    return -2;
 }
+
+int ui_theme_reload(const char *screen)
+{
+    if (g_theme_reload.pending) return theme_reload_defer(screen);
+    return theme_reload_attempt(screen);
+}
+
 /* Settings changes retain their original values until the asynchronous barrier
  * has either led to exec or failed. Repeated choices coalesce by setting key. */
 int ui_theme_reload_setting(const char *screen,const char *key,int previous){
@@ -3924,15 +5129,23 @@ int ui_theme_reload_setting(const char *screen,const char *key,int previous){
     g_theme_reload.rollback[i].previous=previous;
     return 0;
 }
+int ui_theme_setting_pending(const char *key){
+    if(!g_theme_reload.pending || !key) return 0;
+    for(int i = 0; i < g_theme_reload.n; ++i)
+        if(!strcmp(g_theme_reload.rollback[i].key, key)) return 1;
+    return 0;
+}
+bool ui_theme_reload_pending(void){ return g_theme_reload.pending != 0; }
 static void theme_reload_tick(void){
     if(!g_theme_reload.pending)return;
     int result=wifi_reload_result();
     if(result==2 && (int32_t)(lv_tick_get()-g_theme_reload.deadline)<0)return;
     if(result==1 && (int32_t)(lv_tick_get()-g_theme_reload.deadline)<0){
         char screen[64];snprintf(screen,sizeof screen,"%s",g_theme_reload.screen);
-        if(ui_theme_reload(screen)==0)return;
+        if(theme_reload_attempt(screen)==0)return;
     }else ui_toast(tr("Couldn't apply the theme now"));
     g_theme_reload.pending=0;
+    theme_selection_rollback();
     wifi_reload_cancel();radio_monitor_reload_cancel();
     for(int i=0;i<g_theme_reload.n;i++)cfg_set_int(g_theme_reload.rollback[i].key,g_theme_reload.rollback[i].previous);
     g_theme_reload.n=0;
@@ -4004,9 +5217,9 @@ int ui_beam_refuse(const char *reason){
 const char *ui_beam_error(void){ return g_beam_error; }
 void ui_beam_clear_error(void){ g_beam_error[0] = 0; }
 static void ho_x_msg(void *c, ho_msg m){
-    static const char *const T[] = { "", "Choose a music track on a readable SD card first.", "Couldn't connect. Check the receiver and use the same Wi-Fi, then try again.", "SD card is not readable. Restart the Disc and check the card.", "Player restarted - try again",
-        "Track changed - try again", "Player is busy - try again", "Playback changed on receiver", "Beam connection lost", "Couldn't confirm the receiver stopped",
-        "Disc started playing - beam ended", "Source changed - beam ended" };
+    static const char *const T[] = { "", N_("Choose a music track on a readable SD card first."), N_("Couldn't connect. Check the receiver and use the same Wi-Fi, then try again."), N_("SD card is not readable. Restart the Disc and check the card."), N_("Player restarted - try again"),
+        N_("Track changed - try again"), N_("Player is busy - try again"), N_("Playback changed on receiver"), N_("Beam connection lost"), N_("Couldn't confirm the receiver stopped"),
+        N_("Disc started playing - beam ended"), N_("Source changed - beam ended") };
     (void)c; if(m > 0 && (size_t)m < sizeof T / sizeof T[0]) ui_beam_refuse(T[m]);
 }
 /* ---- Cast controller wiring (slice 14e1). The runtime under the controller; no user entry point yet (14e2), so it is reachable only once the
@@ -4029,8 +5242,8 @@ static void cast_ev(int type, const cs_snapshot *ss, long position_ms){
     if(g_cw) (void)cw_post(g_cw, &e);   /* never blocks; a refused SNAPSHOT / NEXT / PREV is a dropped periodic or a busy tap */
 }
 static const char *cast_toast_text(int id){   /* placeholders: the final strings are slices 15 and 17 */
-    static const char *const T[] = { "", "Couldn't play that list", "Queue is updating - try again", "Couldn't play this track", "Queue finished",
-                                     "This track can't be beamed", "No playable tracks left", "Queue changed" };
+    static const char *const T[] = { "", N_("Couldn't play that list"), N_("Queue is updating - try again"), N_("Couldn't play this track"), N_("Queue finished"),
+                                     N_("This track can't be beamed"), N_("No playable tracks left"), N_("Queue changed") };
     return id > 0 && (size_t)id < sizeof T / sizeof T[0] ? T[id] : NULL;
 }
 static void cast_publish(const cc_act *a){   /* REPUBLISH / STAY_PAUSED: the facade follows the controller, never resurrects a finished cast */
@@ -4124,7 +5337,7 @@ static int cast_select_favorite(int love_id){
 }
 static int cast_select_plan(const mdb_plan_t *plan, int song_id){
     int pos = mdb_plan_pos(plan, song_id);
-    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 5 && plan->list_type != 7){ ui_toast("Couldn't play that list"); return 0; }
+    if(plan->list_type != 2 && plan->list_type != 3 && plan->list_type != 5 && plan->list_type != 7 && plan->list_type != 8 && plan->list_type != 10){ ui_toast("Couldn't play that list"); return 0; }
     if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }
     return cast_post_select(plan->ids, plan->count, pos - 1);
 }
@@ -4141,10 +5354,30 @@ static int cast_select_playlist(long pid, int pos1){
     free(ids);
     return r;
 }
-static void cast_set_mode(int mode){   /* the Cast cursor and the saved mode; the local player is not told (owner decision 77) */
-    cc_ev e; memset(&e, 0, sizeof e); e.type = CC_EV_MODE; e.mode = mode < 0 || mode > 4 ? 0 : mode;
-    if((playback_source() == PB_SRC_AIRPLAY ? aps_queue_mode(g_sender.queue, e.mode) : cw_post(g_cw, &e)) < 0){ ui_toast("Queue is updating - try again"); return; }
-    cfg_set_int("work_mode", e.mode);
+static int cast_select_playlist_occurrence(long pid, long long occurrence){
+    int *ids, pos1;
+    int n = mdb_playlist_occurrence_rows(pid, occurrence, CQ_MAX_OCCURRENCES,
+                                         &ids, &pos1);
+    int r = 0;
+    if(n < 0){
+        ui_toast("Couldn't play that list");
+    } else {
+        int start = n > 0 ? cw_start_index(ids, n, pos1, 0) : -1;
+        if(start < 0) ui_toast("Couldn't find that song");
+        else r = cast_post_select_k(ids, n, start, 1);
+    }
+    free(ids);
+    return r;
+}
+/* the Cast cursor only; set_workmode saves the mode after it was accepted. The local player is not told */
+static int cast_set_mode(int mode){
+    cc_ev e = {0};
+    e.type = CC_EV_MODE;
+    e.mode = mode;
+    int rc = playback_source() == PB_SRC_AIRPLAY
+           ? aps_queue_mode(g_sender.queue, mode) : cw_post(g_cw, &e);
+    if(rc < 0) ui_toast("Queue is updating - try again");
+    return rc < 0 ? -1 : 0;
 }
 /* ---- Cast power (slice 16a). Idle hold, sleep-timer expiry and the SD gate, all derived from the machine and the session so a dead session
  * can never leave a permanent hold. */
@@ -4231,6 +5464,9 @@ static int cast_pick(const char *host, int port, int replace, const ho_local *l,
     if(aps_sender_active(&g_sender) || g_sender_pending) return ui_beam_refuse("Another output is busy. Stop beaming first.");
     if(AP_PROOF_BUSY()){ ui_beam_refuse("Proof is running - cancel it first"); return -1; }   /* one owner of the machine and of power_set_hold */
     if(modes_output_busy()){ ui_beam_refuse("Another output is busy. Wait for the output switch, then try again."); return -1; }   /* 16b carry-over: an output switch is settling */
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB) return ui_beam_refuse("Switch to Internal DAC first");
+#endif
     if(l && l->path && mdb_is_book_path(l->path)){ ui_beam_refuse("Audiobooks cannot be beamed. Choose a music track."); return -1; }   /* 15c, owner decision 77: a playing book is never handed off; before any session exists, so nothing leaks and the machine stays LOCAL */
     if(!ui_cast_keys_ok()){ ui_beam_refuse("Volume keys must use Adjust Volume to beam"); return -1; }   /* 16b: a stock key must not start local audio behind the receiver; refused before any session exists, the setting is never rewritten */
     if(!cast_sd_open()) return ui_beam_refuse("SD card is not readable. Restart the Disc and check the card.");
@@ -4311,8 +5547,10 @@ static void cast_return_tick(const track_state_t *st){
         if(ss.stop_seq != g_cast_return.stop_seq || ss.stop_state != CS_JOB_OK){ ui_beam_refuse("Receiver stop was not confirmed. Stop it before playing on Disc."); return; }
         if(!cast_sd_open() || ui_receiver_in_use() || local_start_refuse()){ ui_beam_refuse("Disc playback is unavailable. Check the card and Audio Source."); return; }
         int started = g_cast_return.id
-            ? mdb_queue_row_valid(g_cast_return.id, g_cast_return.ord, g_cast_return.view.path) == 1 && ui_queue_jump(g_cast_return.ord) == 0
-            : mdb_reserved_slot_set(g_cast_return.view.path) && ui_play_list(5, "", 1);
+            ? mdb_queue_row_valid(g_cast_return.id, g_cast_return.ord, g_cast_return.view.path) == 1 && ui_queue_jump(g_cast_return.id) == 0
+        /* cast_return_tick, final operand of the ternary */
+        : ipc_reserved_slot_ready() &&
+          mdb_reserved_slot_set(g_cast_return.view.path) && ui_play_list(5, "", 1);
         if(!started){ ui_beam_refuse("Couldn't start playback. Choose the track on the Disc."); return; }
         /* Stock handles 0100 before 0103; do not wait for an A2 poll. */
         if(ui_seek_to(g_cast_return.view.position_ms) < 0) ui_beam_refuse("Couldn't seek. Try again on the Disc.");
@@ -4383,6 +5621,9 @@ static lv_obj_t *g_ap_lbl;
 static void ap_btn_cb(lv_event_t *e){
     if(lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     if(ap_active(&g_ap)){ ap_proof_cancel(); return; }
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB){ ui_toast("Switch to Internal DAC first"); return; }
+#endif
     track_state_t st; ipc_get_state(&st);
     ho_local l = ap_local(&st, g_playing);
     if(modes_output_busy() || (l.path && mdb_is_book_path(l.path)) || !ui_cast_keys_ok()){ ui_toast("Proof can't start now"); return; }   /* the same 16b guards as cast_pick */
@@ -4449,6 +5690,9 @@ int ui_airplay_pick_request(const rd_receiver *target){
     if(!ui_cast_keys_ok()) return ui_beam_refuse("Set press, double press and long press to Adjust Volume in Settings > Controls.");
     if(ui_receiver_in_use()) return ui_beam_refuse("Receiver source is in use. Select Local in Audio Source first.");
     if(ui_cast_phase() || modes_output_busy()) return ui_beam_refuse("Another output is busy. Stop beaming or wait for the output switch.");
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB) return ui_beam_refuse("Switch to Internal DAC first");
+#endif
     if(!cast_sd_open()) return ui_beam_refuse("SD card is not readable. Restart the Disc and check the card.");
     ui_beam_clear_error(); g_sender.error = 0;
     g_sender_target = *target; g_sender_pending = 1; return 0;
@@ -4539,7 +5783,12 @@ static int sender_keys(void){
             continue;
         }
         if(ho_key_is_press(ev[i].type, ev[i].code, ev[i].value)){   /* value 0 / 2 and codes 268 / 269 never reach this */
+            folderbrowser_cancel_pending();
             ipc_note_external_transport();   /* the player toggles on its own: battery drain evidence waits QUIET */
+            modes_output_external_transport();   /* an output switch must not resume or reroute over it */
+#ifdef DISKOS_TEST_OUTPUTS
+            if(!modes_output_busy() && !modes_usb_playback_ready()) continue;
+#endif
             if(!dropped && !fence) beam_playpause_key();
             continue;
         }
@@ -4569,8 +5818,14 @@ static int sender_dispatch(const track_state_t *st, int playing){
     uint32_t now = lv_tick_get();
     if(g_sender_pending){
         g_sender_pending = 0;
+#ifdef DISKOS_TEST_OUTPUTS
+        if(modes_output_route() == OUT_USB){
+            ui_beam_refuse("Switch to Internal DAC first");
+            return 0;
+        }
+#endif
         ho_local local = { st->have_track, playing, modes_pcm_quiet(), cast_sd_open(), ipc_generation(), st->playback_token,
-            st->position_ms, st->duration_ms, st->path, st->title, st->artist, st->album, ui_get_source_mode() };
+            st->position_ms, st->duration_ms, st->path, ipc_display_title(st), st->artist, st->album, ui_get_source_mode() };
         if(ui_receiver_in_use() || modes_output_busy() || !ui_cast_keys_ok() || AP_PROOF_BUSY() ||
            ho_get(&g_ho) != HO_LOCAL || g_pickreq.pend || mdb_is_book_path(st->path) || aps_sender_begin(&g_sender, &g_sender_target, &local, now))
             ui_beam_refuse(ui_receiver_in_use() ? "Receiver source is in use. Select Local in Audio Source first." :
@@ -4583,7 +5838,7 @@ static int sender_dispatch(const track_state_t *st, int playing){
     }
     if(aps_sender_active(&g_sender)){
         ho_local local = { st->have_track, playing, modes_pcm_quiet(), cast_sd_open(), ipc_generation(), st->playback_token,
-            st->position_ms, st->duration_ms, st->path, st->title, st->artist, st->album, ui_get_source_mode() };
+            st->position_ms, st->duration_ms, st->path, ipc_display_title(st), st->artist, st->album, ui_get_source_mode() };
         if(g_sender.phase == APSS_PREPARING){
             g_sender.pos_id = st->pos_id; g_sender.mode = ui_play_mode_now();
         }
@@ -4597,7 +5852,7 @@ static int sender_dispatch(const track_state_t *st, int playing){
             last_unsupported = g_sender.unsupported_choice;
         }
         if(g_sender.skipped != last_skipped){
-            if(g_sender.skipped){ char note[96]; snprintf(note, sizeof note, "Skipped %u unsupported tracks", g_sender.skipped); ui_toast(note); }
+            if(g_sender.skipped){ char note[160]; snprintf(note, sizeof note, tr("Skipped %u unsupported tracks"), g_sender.skipped); ui_toast(note); }
             last_skipped = g_sender.skipped;
         }
     }
@@ -4613,11 +5868,13 @@ static int sender_dispatch(const track_state_t *st, int playing){
                 int started;
                 if(g_sender_return.id){
                     started = mdb_queue_row_valid(g_sender_return.id, g_sender_return.ord, g_sender_return.view.path) == 1 &&
-                              ui_queue_jump(g_sender_return.ord) == 0;
+                              ui_queue_jump(g_sender_return.id) == 0;
                 } else {
                     /* Explicit single-track choice. Stock's type-5 slot cannot
                      * preserve arbitrary order or duplicate occurrences. */
-                    started = mdb_reserved_slot_set(g_sender_return.view.path) && ui_play_list(5, "", 1);
+        /* sender_dispatch, the single-track return branch */
+        started = ipc_reserved_slot_ready() &&
+                  mdb_reserved_slot_set(g_sender_return.view.path) && ui_play_list(5, "", 1);
                 }
                 if(!started) ui_toast("Couldn't start playback");
                 else {
@@ -4664,6 +5921,9 @@ static int sender_dispatch(const track_state_t *st, int playing){
 static void beam_unlock_retry(void){
     if(!ui_local_playback_allowed() || ui_receiver_in_use() ||
        modes_output_busy() || AP_PROOF_BUSY()) return;
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB) return;
+#endif
     const ho_sink k = { &g_ho, ho_x_pause, ho_x_load, ho_x_play, ho_x_stop, ho_x_revoke, ho_x_release, ho_x_cast, ho_x_msg, ho_x_teardown,
                         fw_beam_interlock() ? ho_x_lock : NULL, fw_beam_interlock() ? ho_x_unlock : NULL };
     ho_unlock_retry(&g_ho, lv_tick_get(), &k);
@@ -4694,9 +5954,49 @@ void ui_power_beams_end(void){
     ui_cast_end_request();
     if(aps_sender_active(&g_sender)) aps_sender_cancel_reason(&g_sender, lv_tick_get(), "player power-off");
 }
+/* The player closed playback (charge-off mode): a queued beam start or Return to Disc must not start it again behind the
+ * "Playback is off" dialog once the receiver has stopped. The sender and Cast controllers keep ticking so their stop and
+ * cleanup still finish. */
+void ui_power_playback_closed(void){
+    g_pickreq.pend = 0;
+    g_sender_pending = 0;
+    g_sender.forget_next = 0;
+    g_cast_return.pending = 0;
+    g_sender_return.pending = 0;
+    route_loss_invalidate_seek();   /* no saved seek or route resume is owed to a closed player */
+    if(g_rxsw.active && g_rxsw.target == RECEIVER_SOURCE_AIRPLAY && g_rxsw.step < 2)
+        receiver_recover();         /* an unfinished receiver start would pause / switch a closed player */
+    ui_power_beams_end();
+}
+static bool theme_boot_read_begin(void)
+{
+    if (g_sd_hold || g_sd_phase != SD_LOCAL || launch_status_get() != 1)
+        return false;
+    atomic_store(&g_launch_verdict, 1);
+    if (sd_io_resume()) return true;
+    atomic_store(&g_launch_verdict, -1);
+    return false;
+}
+
+static void theme_boot_read_end(bool opened)
+{
+    if (!opened) return;
+    sd_io_hold();
+    atomic_store(&g_launch_verdict, -1);
+}
+
+static int sleep_pause_local(void){
+#ifdef DISKOS_TEST_OUTPUTS
+    return modes_usb_sleep_pause();
+#else
+    return ipc_send_cmd("0201000C0000");
+#endif
+}
+
 int main(int argc, char **argv){
     int worker_status;
     if(aps_worker_dispatch(argc, argv, &worker_status)) return worker_status;
+    if(sd_close_worker_dispatch(argc, argv, &worker_status, ui_sd_close_usb_busy)) return worker_status;
     /* Arm the boot watchdog BEFORE anything else - in particular before the argv dispatch and the
      * stock-UI selection below. Those read /usr/data and /dev/mem, so they can block; until now they
      * ran with no deadline at all, and a hang there took away the user's route to the stock firmware
@@ -4777,7 +6077,9 @@ int main(int argc, char **argv){
       struct sigaction sa; memset(&sa, 0, sizeof sa);
       sa.sa_sigaction = crash_log; sa.sa_flags = SA_SIGINFO | SA_ONSTACK; sigemptyset(&sa.sa_mask);
       sigaction(SIGSEGV,&sa,NULL); sigaction(SIGBUS,&sa,NULL);
-      sigaction(SIGABRT,&sa,NULL); sigaction(SIGFPE,&sa,NULL); }
+      sigaction(SIGABRT,&sa,NULL); sigaction(SIGFPE,&sa,NULL);
+      sa.sa_handler = healthy_stop; sa.sa_flags = 0;
+      sigaction(SIGTERM,&sa,NULL); sigaction(SIGINT,&sa,NULL); }
     /* Boot-hang backstop: if we don't reach the main loop + first paint within
      * BOOT_DEADLINE_S, SIGALRM _exit()s us so fiio_init respawns a fresh mq_ui
      * (an alive-but-hung mq_ui is invisible to its `pgrep -x` watchdog). The
@@ -4830,7 +6132,16 @@ int main(int argc, char **argv){
     cfg_load();
     (void)route_state_restore();  /* restore the live player's route before BT-off/disconnect handlers run */
     fontft_init();
-    theme_init();   /* the palette for this run: before any screen is built */
+    /* Read the RTC before choosing the palette. Retry on a theme reload if the clock is still unset. */
+    if(!getenv("DISKOS_THEME_RELOAD") || time(NULL) < THEME_AUTO_CLOCK_SET){
+        char *a[] = { "hwclock", "-s", NULL };
+        run_bounded(a, 6000);
+    }
+    bool needs_theme_card = theme_selection_get().source == THEME_CARD ||
+                            cfg_get_str("theme_trial", NULL) != NULL;
+    bool theme_read_open = needs_theme_card && theme_boot_read_begin();
+    theme_init();
+    theme_boot_read_end(theme_read_open);
     swipe_thresh_load();
     int boot_br = read_int_file("/sys/class/backlight/backlight/brightness");   /* the player's value before ours */
     int startup_deferred = powerkey_defer_startup(boot_br);
@@ -4848,8 +6159,6 @@ int main(int argc, char **argv){
     home_set_settings_click_cb(go_settings);
     library_set_song_click_cb(on_song_play);   /* tap a song -> play it */
     search_set_song_click_cb(on_search_play);   /* search result -> play in all-songs scope (no stale drill ctx) */
-    { char *a[] = { "hwclock", "-s", NULL };
-      run_bounded(a, 6000); }                    /* load system clock from RTC; bounded so a busy I2C/RTC can't wedge boot */
     lv_timer_create(hwclock_save_tick, 300000, NULL); /* write system time back to the RTC every 5 min */
     g_t_clock = lv_timer_create(clock_tick, 10000, NULL);   /* refresh wall clock every 10s */
     g_t_book=lv_timer_create(book_tick, 400, NULL);   /* drive the audiobook session: confirm load, resume, checkpoint */
@@ -4857,7 +6166,7 @@ int main(int argc, char **argv){
     g_t_status = lv_timer_create(status_poll_cb, 3000, NULL); /* charging/battery/wifi every 3s (BT every ~12s inside); runs at screen-off */
     status_poll_cb(NULL);                        /* populate immediately */
     dnui_init();
-    bt_boot_restore();                           /* re-enable BT + arm auto-route if it was on (persist like WiFi) */
+    bt_boot_restore();                           /* restore the saved Bluetooth choice */
     g_t_wx  = lv_timer_create(weather_poll, 1000, NULL);  /* apply weather + retry/refresh */
     if(cfg_get_int("weather_on", 1)) weather_fetch_async();   /* first fetch - only with Weather on (Settings off = no network use) */
     g_t_lyr = lv_timer_create(lyrics_poll, 500, NULL);    /* apply finished lyrics fetch */
@@ -4875,6 +6184,9 @@ int main(int argc, char **argv){
      * caching" setting (off/idle/charging) + a battery-temp throttle, so it's safe to
      * always spawn - it just sleeps while disabled or while the player is warm. */
     /* auto-scan + prewarm now start from sd_features_gate_cb, once the launcher verdict is known */
+    /* V2.73 builds a202 with a JSON library (see ipc.c); a later firmware is added only after its format is checked. */
+    ipc_set_a2_library(fw_os_ver() == 273);
+    ipc_set_dlna_local_guard(fw_os_ver() == 273);   /* V2.73 0100 obeys DLNA mode (ipc.c); other firmware unverified */
     /* Try to connect now; if the player's /ui queue isn't up yet (cold boot),
      * keep retrying in the background so the UI still comes up immediately. */
     if(ipc_start()!=0){
@@ -4901,19 +6213,21 @@ int main(int argc, char **argv){
      * /usr/data/touch_on marker, so opt-in gating meant a stock image booted untouchable.
      * /usr/data/touch_off is the recovery override (e.g. a wedged panel). */
     if(access("/usr/data/touch_off", 0)!=0){
-        g_touch = lv_evdev_create(LV_INDEV_TYPE_POINTER, "/dev/input/event1");
+        g_touch = disc_touch_create("/dev/input/event1");
         /* 2nd RAW fd on the same evdev (evdev fans events out to every open fd) - drained each loop
          * purely to detect ANY touch for the screen-off wake, immune to LVGL's tap-coalescing. */
         g_touch_raw = open("/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if(g_touch){
             /* panel mounted 180deg, fb does reverse-copy -> invert both axes (or the stored Screen rotation's inverse) */
             fbpan_bind_touch(g_touch);
+            disc_touch_set_filter(g_touch, touch_filter);
+            disc_touch_stream(g_touch, touch_report_finished);
             if(g_touch_raw>=0)lv_indev_set_mode(g_touch,LV_INDEV_MODE_EVENT);
             /* cst816t is noisy on a small round panel: require more travel before a
              * press becomes a scroll, so deliberate taps aren't eaten as scrolls
              * (default scroll_limit=10). NB: scroll_throw is a slowdown-%, left at its
              * default - coast feel is a user-testing call, not safe to guess blind. */
-            lv_indev_set_scroll_limit(g_touch, 18);
+            lv_indev_set_scroll_limit(g_touch, TOUCH_SCROLL_LIMIT);
             lv_indev_add_event_cb(g_touch, touch_modal_press_cb,
                                  LV_EVENT_PRESSED, NULL);
             g_dbg = (access("/usr/data/touch_dbg", 0)==0);
@@ -4921,6 +6235,12 @@ int main(int argc, char **argv){
             fprintf(stderr,"touch ENABLED indev=%p dbg=%d thresh=%d\n",(void*)g_touch,g_dbg,g_swipe_thresh);
         } else fprintf(stderr,"touch create FAILED\n");
     } else fprintf(stderr,"touch OFF (no /usr/data/touch_on)\n");
+    frame_clock_init(lv_display_get_default());
+    /* Frame trace: only with the /usr/data/frame_trace flag (as touch_dbg); without it nothing is installed. */
+    if(ftrace_init(lv_display_get_default(), g_touch, FTRACE_FLAG, FTRACE_DIR)){
+        ftrace_set_content_cb(trace_content_position);
+        ftrace_set_mode(0, 0);
+    }
     fflush(stderr);
 
     int start = SCR_HOME;   /* no-arg default = home (boot supervisor launches with no args) */
@@ -4945,29 +6265,24 @@ int main(int argc, char **argv){
         else if(!strcmp(argv[1],"datetime")) start = SCR_DATETIME;
     }
     screen_show(start);
-    if(argc > 1 && !strncmp(argv[1], "settings:", 9)) settings_open_key(argv[1] + 9);
-    /* Force ONE full-screen repaint at startup. The framebuffer may still hold the stock
-     * boot splash (switching stock->diskOS, or our own relaunch); the partial-render engine
-     * only copies widget-dirty areas, so background regions would show stale splash pixels
-     * until the next full transition. Invalidating the whole active screen marks the entire
-     * 360x360 dirty -> fb_pan copies the full frame -> clean screen from the first frame. */
+    bool open_theme_list = argc > 1 &&
+                           !strcmp(argv[1], "settings:theme_preset");
+    if (argc > 1 && !strncmp(argv[1], "settings:", 9) && !open_theme_list)
+        settings_open_key(argv[1] + 9);
+    /* Paint the splash before a lit launch can block in a deep-link probe. */
+    if(!startup_deferred && !getenv("DISKOS_THEME_RELOAD"))
+        splash_prepare_visible();
     lv_obj_invalidate(lv_screen_active());
-    lv_refr_now(NULL);
+    frame_clock_refresh(true);
     if(argc>1 && !strcmp(argv[1],"wifi")) wifi_open();   /* deep-link: open Wi-Fi + scan */
     if(argc>1 && !strcmp(argv[1],"bt"))   bt_open();     /* deep-link: open Bluetooth + scan */
     if(argc>1 && !strcmp(argv[1],"lyrics")) lyrics_open(); /* deep-link: load + show lyrics */
     printf("diskOS up (screen %d)\n", start); fflush(stdout);
 
     track_state_t st; unsigned last=~0u;
-    lv_indev_state_t prev_ts = LV_INDEV_STATE_RELEASED;
-    int shutdown_touch = 0;   /* discard a touch that overlaps shutdown, through its release */
-    int sx=0, sy=0, lastx=0, lasty=0; uint32_t sms=0; int s_press_scr=SCR_HOME;   /* swipe tracking + the screen the press began on */
-    int nav_press_ok = 0;   /* the press began where a Home swipe may apply (nav_swipe_ok at the press) */
-    int edge_back = 0;      /* a left-edge press that may finish as a Back at any speed (cleared when the gesture turns into something else) */
-    int cover_tap=0;   /* press landed on the NP cover -> LVGL's cover click opens full-screen art (not a seek) */
-    int fsart_touch=0; /* press began while full-screen art was up -> LVGL's overlay click closes it; we only swallow */
-    int sleep_touch=0; /* press began while the sleep popover was up -> swallow the whole gesture (no ring seek) */
-    int modal_touch=0; /* a dialog/menu was on the top layer at the press (or opened mid-gesture) -> LVGL alone owns the gesture, press..release */
+    touch_loop.prev_ts = LV_INDEV_STATE_RELEASED;
+    touch_loop.s_press_scr = SCR_HOME;
+    screen_backdrag_set_gate(backdrag_gate);
     int last_playing=-1;   /* play/pause inference lives beside the seek dispatch */
     char np_last_path[TRACK_PATH_MAX] = "";   /* last track whose art/backdrop was pushed - so a mere position tick doesn't re-invalidate the 360px backdrop */
     char np_last_title[sizeof st.title] = "", np_last_artist[sizeof st.artist] = "";
@@ -4985,28 +6300,27 @@ int main(int argc, char **argv){
         pk.seen = ui_backlight_written(); pk.player_off = 0;
     }
     if(startup_deferred){ ui_backlight(0); bl_state = 2; g_screen_off = 1; }
-    /* V2.57: the player's own screen frames (aa23) drive the state; aa03 = it is powering off or prompting to (never
-     * inject until the player restarts). The cursors start at 0 like the ipc counters, so frames that arrived during
-     * startup are handled on the first pass, not skipped. */
+    /* V2.57: the player's own screen frames (aa23) drive the state; aa03 = it is powering off (0000) or entered
+     * charge-off mode (0002, see ipc.c) - never inject until the player restarts. The cursors start at 0 like the ipc
+     * counters, so frames that arrived during startup are handled on the first pass, not skipped. */
     unsigned scr_seq_seen = 0, aa03_seq_seen = 0, screen_gen_seen = 0, inject_for = 0, inject_gen = 0;
     int poweroff_inhibit = 0, inject_pending = 0; uint32_t inject_due = 0;
-    unsigned last_vol_seq = 0, last_volume_key = 0;
-    /* Start the boot splash HERE - after all the blocking startup init (hwclock, bt_boot_restore,
-     * IPC connect, etc.). Created earlier, its time-based animation would elapse during that
-     * blocking init (the loop isn't ticking yet) and get skipped. Here it animates cleanly in the
-     * loop from t=0. It's on lv_layer_top so it covers whatever's already drawn, then reveals it. */
+    unsigned last_vol_seq = 0, last_volume_key = 0, last_vol_generation = 0;
+    /* Start the splash animation clock after blocking startup work so the displayed frame
+     * holds through any stall. The top layer covers the startup screen, then reveals it. */
     if(ui_source_switch_pending()) g_sd_deadline = lv_tick_get() + 20000;
     g_t_storage = lv_timer_create(storage_tick, 100, NULL);
     { void system_ota_health_init(void); system_ota_health_init();
       void system_ota_auto_init(void); system_ota_auto_init(); }   /* system.c: proves a trial OTA build healthy after 15 s */
+    { void system_ota_rollback_notice(void); system_ota_rollback_notice(); }   /* once after a rollback; the splash reveals it */
     if(getenv("DISKOS_THEME_RELOAD")) unsetenv("DISKOS_THEME_RELOAD");   /* a theme re-launch: no boot splash */
     else splash_start();
-    /* Init is complete. Force the FIRST FRAME to actually paint (lv_refr_now flushes
+    /* Init is complete. Force the final startup refresh (lv_refr_now flushes
      * synchronously on this fb), then disarm the boot watchdog - a painted frame, not
      * merely "lv_timer_handler returned", is what proves we're alive. Log BEFORE
      * disarming (a blocked write must never leave us alive-but-disarmed), and mask
      * SIGALRM across alarm(0) so an already-pending timer can't fire after we disarm. */
-    lv_refr_now(NULL);
+    frame_clock_refresh(true);
     if(bl_state == 2) draw_set_dark(1);
     if(g_sd_hold){
         sd_degraded_notice_cb(NULL);
@@ -5018,6 +6332,14 @@ int main(int argc, char **argv){
       alarm(0);
       signal(SIGALRM, SIG_IGN);
       sigprocmask(SIG_UNBLOCK, &as, NULL); }
+    theme_selection_first_frame();
+    theme_selection_painted();
+    if (open_theme_list) {
+        bool list_read_open = theme_boot_read_begin();
+        settings_open_key("theme_preset");
+        theme_boot_read_end(list_read_open);
+        frame_clock_refresh(false);
+    }
     playback_set_remote_sink(PB_SRC_AIRPLAY, sender_sink);
     playback_set_cast_sink(cast_sink);   /* Cast transport commands: toggle, next, previous (seek and volume stay unwired) */
     static const char *const watched_files[]={".diskos_launch_status",".diskos_sd_export_intent",".diskos_sd_io_fault",".diskos_sd_io_sender"};
@@ -5041,10 +6363,18 @@ int main(int argc, char **argv){
                 if(t->timer_cb==sd_features_gate_cb)lv_timer_ready(t);
         }
         {void bt_event_deliver(unsigned);bt_event_deliver(delivery);delivery&=~UI_WAKE_BT;}
+        if(delivery & UI_WAKE_IPC) ui_refresh_volume_cap();   /* a710 can arrive after the a714 that opened the dial */
         delivery&=~(UI_WAKE_FILES|UI_WAKE_WIFI|UI_WAKE_IPC);
         if(ipc_take_reconnected()) player_reconnected();
+        /* The player's power-key frames (aa03) first, before playback recovery, input, the sleep timer and power_tick: a
+         * power-off closes the card inside the player's ~3 s warning, and charge-off mode holds idle power-off before
+         * any timer of this pass can start a shutdown of its own. */
+        power_poll_player_poweroff();   /* value 0000: the player's own power-off */
+        int chargeoff_entered = power_chargeoff_poll() == PW_CHG_ENTER;   /* value 0002: charge-off mode and its dialog */
         receiver_entry_tick();
-        audio_restore_tick();
+        (void)ipc_fit_edit(playback_source() == PB_SRC_LOCAL ? 0 : -1,
+                           g_route_mac[0] != 0, 0);
+        if(!g_sd_quiesce && !g_sd_hold) audio_restore_tick();
 #ifdef DISKOS_TEST_BT_PREPARE
         bt_prepare_tick();
 #endif
@@ -5077,7 +6407,10 @@ int main(int argc, char **argv){
         }
         /* Reports update the visible bar. With a working key reader they
          * never restart either idle countdown. Neither path wakes the panel. */
-        if(st.volume_seq != last_vol_seq){
+        /* a player restart forgets the old report (volume_seq 0): count again from the new player's first a714,
+         * and never show the forgotten level as a fictitious 0 */
+        if(st.player_generation != last_vol_generation){ last_vol_generation = st.player_generation; last_vol_seq = 0; }
+        if(st.volume_seq && st.volume_seq != last_vol_seq){
             last_vol_seq = st.volume_seq;
             if(!volume_reader_open){
                 power_note_input();
@@ -5100,11 +6433,16 @@ int main(int argc, char **argv){
         beam_unlock_retry();
         if(!sender_dispatch(&st, playing) && !AP_PROOF_OWNED(&st, playing)) ho_tick(&st, playing);   /* Cast handoff: one early return while nothing is casting; the AirPlay proof build may own the loop instead */
         track_state_t vs; playback_display_state(&vs, &st);   /* 15a: what Now Playing / Home / saver draw (a copy of st while LOCAL) */
+#ifdef DISKOS_TEST_OUTPUTS
+        if(playback_source() == PB_SRC_LOCAL) modes_usb_hold_view(&vs);
+#endif
         if(!ui_receiver_in_use()) ui_record_play(&vs);
         int vplaying = ui_view_playing(), vchg = playback_view_changed();
         /* when the backlight is off (deep idle) nothing is visible - skip the whole
          * UI refresh; it catches up on wake (last/ last_playing stay stale). */
         /* playback-start timeout: retire only after a quiet, bounded wait with no stream. */
+        qscope_observe(&st, playback_source() == PB_SRC_LOCAL && ui_get_source_mode() == 0 &&
+                            !ui_receiver_in_use() && !ui_cast_session_active(), lv_tick_get());
         if(play_start_failed(&st)){
             if(g_play_pending && lv_tick_elaps(g_play_pending) > 6000){
                 g_play_pending = 0;
@@ -5116,8 +6454,8 @@ int main(int argc, char **argv){
         if(bl_state != 2 && (({ int ui_bookmeta_refresh(const track_state_t *); if(g_draw_dark) ui_bookmeta_refresh(NULL); ui_bookmeta_refresh(&vs); }) | (g_draw_dark || st.seq != last || vplaying != last_playing || vchg || ui_take_art_force()))){
             last = st.seq; last_playing = vplaying;
             ui_update(&vs);
-            home_set_now_playing(vs.have_track?ipc_display_title(&vs):(vs.path_unavailable?"Track unavailable":NULL),
-                                 vs.have_track?vs.artist:(vs.path_unavailable?"Path too long":NULL),
+            home_set_now_playing(vs.have_track?ipc_display_title(&vs):(vs.path_unavailable?tr("Track unavailable"):NULL),
+                                 vs.have_track?vs.artist:(vs.path_unavailable?tr("Path too long"):NULL),
                                  ui_current_accent(), vplaying);
             { void home_set_progress(int, int); int ui_np_progress(void);
               home_set_progress(ui_np_progress(), vs.have_track); }
@@ -5194,20 +6532,39 @@ int main(int argc, char **argv){
         albumwall_poll_sync(bl_state != 2);
         nphub_poll_sync(bl_state != 2);
         int shutdown_input = shutdown_input_blocked();
-        if(shutdown_input) shutdown_touch = 1;
+        touch_loop.shutdown_input = shutdown_input;
+        touch_loop.player_off = pk.player_off;
+        touch_loop.last_activity = last_activity;
+        touch_loop.woke = woke;
+        touch_loop.bl_state = bl_state;
+        if(shutdown_input) touch_loop.shutdown_touch = 1;
+        disc_touch_begin_frame(g_touch);
+        back_touch_begin_frame(touch_loop.shutdown_touch || woke || bl_state == 2);
         g_touch_modal_press = 0;   /* set again by touch_modal_press_cb if this frame's reads deliver a press on a dialog */
-        if(g_touch && (shutdown_touch || bl_state == 2 || woke)){
+        if(g_touch && (touch_loop.shutdown_touch || bl_state == 2 || woke)){
             lv_indev_wait_release(g_touch);
-            lv_indev_read(g_touch);   /* read the touch now: the latch must see the waking press, not an old sample */
+            disc_touch_read(g_touch);   /* read the touch now: the latch must see the waking press, not an old sample */
         }
-        if(g_touch && g_touch_raw>=0)lv_indev_read(g_touch);
+        if(g_touch && !back_touch.blocked && (g_touch_raw >= 0 || screen_backdrag_settling()))
+            disc_touch_read(g_touch);
+#ifdef DISKOS_TEST_OUTPUTS
+        modes_usb_notice();
+#endif
         uint32_t wait = lv_timer_handler();
+        if(g_touch) disc_touch_finish(g_touch);
+        if((touch_loop.shutdown_touch || touch_loop.woke) && !back_touch.down) touch_legacy_dispatch();
+        last_activity = back_touch.down && touch_loop.bl_state != 2
+                      ? lv_tick_get() : touch_loop.last_activity;
+        woke = touch_loop.woke;
+        screen_shutdown_released(shutdown_input, screen_gen_seen, scr_seq_seen,
+                                 &pk.player_off);
         if(bl_state != 2 && g_draw_dark){   /* waking: repaint everything, then light it (draw_set_dark) */
             /* Artwork completion is retained while dark and applied above. */
             draw_set_dark(0);
             saver_wake();   /* the one deferred Custom-image message, now that the panel is lit */
             ui_np_wake();   /* the sharp cover a dark Now Playing entry did not ask for */
         }
+        bl_state = touch_loop.bl_state;
 #ifdef DISKOS_PROFILE
         clock_gettime(CLOCK_MONOTONIC, &pb);
         unsigned long long prof_h = (unsigned long long)(pb.tv_sec - pa.tv_sec) * 1000000000ULL + (unsigned long long)(pb.tv_nsec - pa.tv_nsec);
@@ -5217,187 +6574,15 @@ int main(int argc, char **argv){
 
         if(g_app_pending){          /* run a launched app between frames */
             g_app_pending = 0;
-            edge_back = 0;          /* the app owns the screen: no gesture continues under it */
+            touch_loop.edge_back = 0;
+            touch_motion_cancel();
             screen_back();          /* leave the Apps screen first */
             app_run(g_app_exec);
+            touch_return_from_app();
             last = ~0u;             /* force a state refresh after returning */
             last_activity = lv_tick_get();   /* using an app counts as activity */
         }
 
-        if(g_touch){
-            lv_indev_state_t ts = lv_indev_get_state(g_touch);
-            lv_point_t p; lv_indev_get_point(g_touch, &p);
-            if(shutdown_touch){
-                edge_back = 0; nav_press_ok = 0;
-                rim_state = RIM_IDLE; rim_scroller = NULL; rim_cover = 0;
-                albumwall_drag_cancel();
-                cover_tap = fsart_touch = sleep_touch = woke = 0;
-                modal_touch = 0;
-                prev_ts = LV_INDEV_STATE_RELEASED;
-                if(!shutdown_input && ts == LV_INDEV_STATE_RELEASED) shutdown_touch = 0;
-            } else if(woke){
-                /* Includes raw-evdev wake, even if LVGL coalesced the press. */
-                last_activity = lv_tick_get();
-                if(ts == LV_INDEV_STATE_RELEASED) woke = 0;
-            } else if(kbinput_active()){
-                /* the modal keyboard owns all touch - don't run nav gestures */
-                edge_back = 0; nav_press_ok = 0;
-            } else if(ts==LV_INDEV_STATE_PRESSED && prev_ts==LV_INDEV_STATE_RELEASED){
-                /* press edge: start of a potential swipe */
-                last_activity = lv_tick_get();
-                if(bl_state == 2 || screen_current()==SCR_SAVER){
-                    /* a touch on an off screen or the saver only wakes, through its release (a dimmed screen stays usable) */
-                    if(bl_state && !pk.player_off){ wake_backlight(ui_effective_brightness()); bl_state = 0; g_screen_off = 0; }
-                    if(screen_current()==SCR_SAVER) screen_back();
-                    woke = 1;
-                } else {
-                    sx=p.x; sy=p.y; lastx=p.x; lasty=p.y; sms=lv_tick_get();
-                    g_press_sx = g_press_lx = p.x; g_press_sy = g_press_ly = p.y;
-                    s_press_scr=screen_current();   /* a gesture belongs to the screen it STARTED on */
-                    cover_tap = 0;
-                    fsart_touch = ui_np_fsart_active();   /* latch: overlay owns this whole gesture */
-                    sleep_touch = ui_np_overlay_active(); /* latch: the sleep popover owns this whole gesture */
-                    /* latch: a dialog (or a press on the volume overlay) owns this whole gesture. g_touch_modal_press keeps
-                     * a dialog LVGL saw at the press even if a timer removed it before this check */
-                    modal_touch = g_touch_modal_press ||
-                                  screen_dialog_open() || ui_volume_hit(sx, sy);
-                    if(fsart_touch || sleep_touch || modal_touch){
-                        /* a modal overlay is up -> LVGL handles it; arm no ring seek / rim scroll / cover-flow drag here */
-                    } else if(screen_current()==SCR_NOWPLAYING){
-                        /* A press within the album-cover square (centre 180,116; ~148px) is a
-                         * candidate to open full-screen art - DON'T arm a seek there, so the tap
-                         * can't be eaten by the ring (LVGL's cover click opens it). Presses
-                         * elsewhere on NP drive the seek. */
-                        if(ui_np_cover_hit(sx, sy)) cover_tap = 1;   /* wherever the theme put the cover */
-                        else ui_np_seek_press(sx, sy);   /* (it never arms in the bottom band: that is the Home swipe's) */
-                    }
-                    else {
-                        rim_press(sx, sy);    /* arm rim-scroll candidate (long lists AND the cover flow) */
-                        if(rim_state==RIM_IDLE && screen_current()==SCR_ALBUMWALL && sx >= BACK_START_MAX_X)
-                            albumwall_drag_begin(sx);   /* CENTRE press -> linear drag. Rim-band press is rim-only, and */
-                    }                                   /* the left edge is reserved for the back-swipe (not armed as a drag) */
-                    nav_press_ok = nav_swipe_ok(s_press_scr, fsart_touch || sleep_touch || modal_touch, bl_state != 2);
-                    edge_back = nav_press_ok && sx < BACK_START_MAX_X && !screen_on_drag_control(sx, sy);   /* a slow slide from the left edge is still a Back; a slider keeps its drag */
-                    fprintf(stderr,"TAP x=%d y=%d\n",sx,sy); fflush(stderr);
-                    if(g_dbg && g_dbgdot){
-                        lv_obj_set_pos(g_dbgdot, sx-13, sy-13);
-                        lv_obj_clear_flag(g_dbgdot, LV_OBJ_FLAG_HIDDEN);
-                    }
-                }
-            } else if(ts==LV_INDEV_STATE_PRESSED){
-                last_activity = lv_tick_get();
-                lastx=p.x; lasty=p.y; g_press_lx=p.x; g_press_ly=p.y;
-                int rim_own = 0;
-                if(!modal_touch && screen_dialog_open()){
-                    /* a dialog opened under a gesture that was already running: end whatever it armed (rim scroll, cover-flow
-                     * drag, ring seek) so nothing keeps acting on the screen behind the dialog */
-                    modal_touch = 1;
-                    rim_release(); albumwall_drag_cancel(); ui_np_seek_cancel();
-                }
-                if(modal_touch) rim_own = 0;   /* the dialog owns the gesture: no seek, rim scroll or drag below */
-                else if(screen_current()==SCR_NOWPLAYING && !ui_np_fsart_active() && !sleep_touch) ui_np_seek_move(p.x, p.y);
-                else if(rim_move(p.x, p.y)){ rim_own = 1; /* rim drag owns the gesture (list or cover flow) */ }
-                else if(screen_current()==SCR_ALBUMWALL && rim_state==RIM_IDLE) albumwall_drag(p.x);  /* linear drag only when no rim gesture is armed */
-                /* a gesture that turns into a rim scroll, a dialog or another screen is neither a Home swipe nor a slow Back;
-                 * one that turns into a list scroll is no slow Back */
-                if(rim_own || screen_current() != s_press_scr ||
-                   !nav_swipe_ok(screen_current(), fsart_touch || sleep_touch || modal_touch, bl_state != 2))
-                    nav_press_ok = 0;
-                if(!nav_press_ok || (lv_indev_get_scroll_obj(g_touch) && lv_indev_get_scroll_dir(g_touch) == LV_DIR_VER))
-                    edge_back = 0;
-            } else if(ts==LV_INDEV_STATE_RELEASED && prev_ts==LV_INDEV_STATE_PRESSED){
-                /* The evdev driver can fuse the final movement into the release frame, so the last PRESSED
-                 * sample (lastx/lasty) may lag the true lift point. Fold the release coordinates in (bounds-
-                 * guarded against a garbage frame) BEFORE classifying, so a fast flick can't read as a small
-                 * tap and open/play an album (cover flow) or misfire a seek/swipe. */
-                if(!modal_touch && screen_dialog_open()){
-                    /* a dialog first seen at the release (it opened after the last PRESSED sample): end what the
-                     * gesture armed before anything below can commit it (a seek behind the dialog) */
-                    modal_touch = 1;
-                    rim_release();
-                    albumwall_drag_cancel();
-                    ui_np_seek_cancel();
-                }
-                if(p.x >= 0 && p.x < 360 && p.y >= 0 && p.y < 360){ lastx = p.x; lasty = p.y; g_press_lx = p.x; g_press_ly = p.y; }
-                if(rim_release()){
-                    /* rim-scroll owned this gesture -> no nav/tap classification */
-                } else {
-                    /* release edge: classify the swipe */
-                    int dx=lastx-sx, dy=lasty-sy;
-                    int adx=dx<0?-dx:dx, ady=dy<0?-dy:dy;
-                    uint32_t dt=lv_tick_elaps(sms);
-                    int cur=screen_current();
-                    /* fsart is owned entirely by LVGL (cover click opens, overlay click closes).
-                     * Swallow (never open/close/seek/nav) when the overlay is up / the press began
-                     * on it (fsart_touch), or when this is a genuine TAP that began on the cover
-                     * (cover_tap + small travel) - LVGL's cover click opens that one. A SWIPE that
-                     * merely started on the cover is NOT LVGL's (its cover click ignores slides), so
-                     * it must still fall through to nav (back/hub). Order-independent: only LVGL
-                     * mutates fsart state, so there's no open/close race. */
-                    int cover_tap_gesture = cover_tap && adx < 20 && ady < 20;
-                    int lvgl_owned = fsart_touch || cover_tap_gesture || sleep_touch || modal_touch;
-                    /* a committed seek on Now Playing consumes the gesture. Replay the (fused) final
-                     * position through the move handler first so the ring commits the release point, not
-                     * the last PRESSED sample. */
-                    int seek_consumed = 0;
-                    if(!lvgl_owned && cur==SCR_NOWPLAYING && !ui_np_fsart_active()){
-                        ui_np_seek_move(lastx, lasty);
-                        seek_consumed = ui_np_seek_release(lastx, lasty);
-                    }
-                    int vert = ady > adx*2, horiz = adx > ady*2;
-                    if(lvgl_owned || ui_np_fsart_active()){
-                        /* swallow - LVGL handled (or will handle) the open/close */
-                    } else if(!seek_consumed && !screen_modal_open()){
-                    /* a left-edge Back may be slow (no time limit) when the press began where Back applies and nothing
-                     * else took the gesture; the final position still has to meet the rule, so sliding back before the
-                     * release is not a Back */
-                    int slow = edge_back && cur == s_press_scr && nav_swipe_ok(cur, 0, bl_state != 2);
-                    if(cur==SCR_QUICK && vert && dy<0 && ady>=g_swipe_thresh && dt<700){
-                        screen_back();                       /* swipe up closes quick settings */
-                    } else if(cur!=SCR_QUICK && cur!=SCR_SAVER && sy<40 &&
-                              vert && dy>0 && dy>=g_swipe_thresh && dt<700){
-                        screen_show(SCR_QUICK);              /* pull down from top edge */
-                        quicksettings_refresh(ui_view_playing());
-                    } else if(sy >= HOME_SWIPE_Y && vert && dy<0 && ady>=g_swipe_thresh && dt<700 &&
-                              nav_press_ok && cur==s_press_scr && nav_swipe_ok(cur, 0, bl_state != 2)){
-                        go_home(cur);                        /* quick swipe up from the bottom edge = Home */
-                    } else if(cur==SCR_NOWPLAYING){
-                        /* On Now Playing a nav swipe must be a LONG, STRAIGHT,
-                         * horizontal slide (so it's not confused with a seek drag
-                         * along the ring): right = hub, left = back. */
-                        if(adx >= NP_NAV_DIST && adx > ady*NP_NAV_STRAIGHT && (dt<900 || (slow && dx>0))){
-                            if(dx < 0) screen_show(SCR_NPHUB);
-                            else       screen_back();
-                        }
-                    } else if(cur==SCR_HOME && horiz && dx<0 && adx>=g_swipe_thresh && dt<700){
-                        apps_reload();
-                        screen_show(SCR_APPS);    /* slide in the Apps panel */
-                    } else if(cur==SCR_ALBUMWALL && s_press_scr==SCR_ALBUMWALL){
-                        /* gated on s_press_scr so the very tap that OPENED the cover flow (a click on the
-                         * Library "Albums" row) is never re-read here as a cover tap that plays. */
-                        if(sx < BACK_START_MAX_X && horiz && dx>0 && adx>=g_swipe_thresh && (dt<700 || slow)){
-                            albumwall_drag_cancel();            /* left-edge right-swipe = back (drag wasn't armed here) */
-                            screen_back();
-                        } else if(adx<18 && ady<18 && sx>=100 && sx<=260 && sy>=76 && sy<=214 && dt<900){
-                            albumwall_drag_cancel();            /* a still touch on the centre cover = tap */
-                            if(dt >= 500) albumwall_play();     /* long-press the cover = play the whole album */
-                            else          albumwall_open();     /* tap the cover = open the album's track list */
-                        } else {
-                            albumwall_drag(lastx);              /* apply the (fused) final finger position first */
-                            albumwall_drag_end();               /* then finger drag -> inertial fling + snap */
-                        }
-                    } else if(horiz && dx>0 && adx>=g_swipe_thresh && (dt<700 || slow) &&
-                              sx < BACK_START_MAX_X){
-                        fprintf(stderr,"BACK swipe sx=%d dx=%d dy=%d dt=%u\n",sx,dx,dy,dt); fflush(stderr);
-                        /* inside Library, step through its sub-views first */
-                        if(!(cur==SCR_LIBRARY && library_back())) screen_back();
-                    }
-                    }
-                }
-                edge_back = 0; nav_press_ok = 0;   /* every release ends the gesture: rim scroll, seek, overlay and wake releases too */
-            }
-            if(!shutdown_touch) prev_ts = ts;
-        }
 
         /* 0201 is a play/pause TOGGLE, so we must only ever send it while genuinely playing (sending it
          * to a paused player would START playback). Skip briefly after a seek (the play-state read can be
@@ -5425,7 +6610,7 @@ int main(int argc, char **argv){
                 receiver_sleep_exit(g_sleep_start);
                 break;
             }
-            if(ipc_send_cmd("0201000C0000") == 0){ g_sleep_ms = 0; cfg_set_int("sleep_idx", 0); }  /* paused OK -> disarm */
+            if(sleep_pause_local() == 0){ g_sleep_ms = 0; cfg_set_int("sleep_idx", 0); }  /* paused OK -> disarm */
             /* else: send failed -> keep armed, retry next loop */
             break;
         case PW_SLEEP_WAIT: break;
@@ -5442,7 +6627,7 @@ int main(int argc, char **argv){
                  * change is an unambiguous completion signal, so it overrides the post-seek guard. If the
                  * last position was NOT near the target, the user navigated away -> just disarm. */
                 int completed = (g_sleep_eoc_atend && g_sleep_eoc_lastpos >= 0 && g_sleep_eoc_lastpos >= g_sleep_eoc - 8000);
-                if(completed && playing && ipc_send_cmd("0201000C0000") != 0){
+                if(completed && playing && sleep_pause_local() != 0){
                     /* pause send failed -> keep armed, retry next loop (path still differs) */
                 } else {
                     ui_disarm_book_eoc();
@@ -5451,7 +6636,7 @@ int main(int argc, char **argv){
                 g_sleep_eoc_lastpos = sst.position_ms;
                 if(sst.position_ms >= g_sleep_eoc && !sleep_guarded){
                     if(!playing){ ui_disarm_book_eoc(); }                          /* already stopped -> disarm */
-                    else if(ipc_send_cmd("0201000C0000") == 0){ ui_disarm_book_eoc(); }  /* paused OK -> disarm */
+                    else if(sleep_pause_local() == 0){ ui_disarm_book_eoc(); }  /* paused OK -> disarm */
                     /* else: send failed -> keep armed, retry */
                 }
             }
@@ -5465,11 +6650,20 @@ int main(int argc, char **argv){
                 poweroff_inhibit = inject_pending = 0; pk.player_off = 0;
             }
             if(pq != aa03_seq_seen){ aa03_seq_seen = pq; poweroff_inhibit = 1; }
+            /* A running shutdown owns the panel: a player wake (cable out sends aa23 0001) must not light a dark
+             * requested shutdown through wake_backlight (library check while the card closes), nor dark a lit one.
+             * The frame is then left unapplied (the cursor means applied): if the shutdown fails, its latest level
+             * applies once on release. */
+            int panel_owned = shutdown_input_blocked();
+            if(panel_owned) inject_pending = 0;
             if(on >= 0 && sq != scr_seq_seen){
-                scr_seq_seen = sq;
                 inject_pending = 0;                       /* a newer frame cancels a press not yet sent */
-                power_note_input();                       /* a press is input: restarts the idle power-off countdown */
-                switch(screen_frame_step(on, bl_state, &pk.player_off, poweroff_inhibit)){
+                int step = screen_frame_step(on, bl_state, &pk.player_off, poweroff_inhibit);
+                if(!panel_owned){
+                    scr_seq_seen = sq;
+                    power_note_input();                   /* a press is input: restarts the idle power-off countdown */
+                }
+                if(!panel_owned) switch(step){
                 case SF_INJECT: inject_pending = 1; inject_for = sq; inject_gen = gen; inject_due = lv_tick_get() + 300; break;
                 case SF_OFF:      /* the player slept its panel: power the rail down to match */
                     ui_backlight(0); bl_state = 2; g_screen_off = 1;
@@ -5513,6 +6707,7 @@ int main(int argc, char **argv){
                 if(act != PK_NONE) power_note_input();   /* a press is input: restarts the idle power-off countdown */
                 switch(act){
                 case PK_OFF:      /* the player put the panel to sleep: power the rail down to match */
+                    ui_volume_cancel_touch(g_touch);
                     ui_backlight(0); bl_state = 2; g_screen_off = 1;
                     mclock_sync(0);
                     kit_cursor_sync(0);
@@ -5545,25 +6740,36 @@ int main(int argc, char **argv){
          * so we wake even when LVGL coalesced the whole tap into a no-press-edge RELEASED (the reason
          * a dark panel needed many taps to wake). Drained every loop (even awake) so it never backs
          * up; only acts when the panel is dimmed/off (bl_state != 0). */
-        if(g_touch_raw >= 0){
-            char rb[512]; int any = 0;
-            ssize_t raw;
-            while((raw=read(g_touch_raw,rb,sizeof rb))>0)any=1;
-            if(raw==0 || (raw<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)){
-                close(g_touch_raw);g_touch_raw=-1;
-                if(g_touch)lv_indev_set_mode(g_touch,LV_INDEV_MODE_TIMER);
-            }
-            if(any && bl_state && !pk.player_off && !shutdown_input_blocked()){   /* shutdown owns touch; the player owns its button */
-                last_activity = lv_tick_get();
-                if(bl_state == 2 || screen_current() == SCR_SAVER){ woke = 1; if(g_touch) lv_indev_wait_release(g_touch); }
-                wake_backlight(ui_effective_brightness()); bl_state = 0; g_screen_off = 0;
-                if(screen_current() == SCR_SAVER) screen_back();
-            }
+        bool any = touch_raw_drain();
+        if(any && bl_state && !pk.player_off && !shutdown_input_blocked()){
+            last_activity = lv_tick_get();
+            if(bl_state == 2 || screen_current() == SCR_SAVER){ woke = 1; if(g_touch) lv_indev_wait_release(g_touch); }
+            wake_backlight(ui_effective_brightness()); bl_state = 0; g_screen_off = 0;
+            if(screen_current() == SCR_SAVER) screen_back();
         }
-        if(kbinput_active()) last_activity = lv_tick_get();
-        power_poll_player_poweroff();   /* the player's own power-off (aa03 value 0): close the card inside its ~3 s warning */
+        int shutdown_before_power_tick = shutdown_input_blocked();
+        if(kbinput_active() && !power_chargeoff_active()) last_activity = lv_tick_get();   /* a keyboard hidden under the charge-off dialog keeps nothing awake */
         power_tick(last_activity, playing);   /* AFTER all input is consumed (a pending touch must win the race): SD-safe shutdown, diskOS idle power-off, temperature notice */
         power_battery_tick();   /* live empty countdown also runs while the panel is dark */
+        {
+            /* Light the panel for the player's power-key screens (after the aa23 frames above):
+             * - the player's own power-off (power key, cable out in charge-off mode) on a dark panel, for the closing
+             *   animation, as stock shows its power-off screen lit;
+             * - entering charge-off mode, for the dialog: the player wakes only a screen IT turned off (it sends aa23 0001
+             *   then, handled above), so a panel diskOS darkened itself stays dark unless lit here. A newer player-owned
+             *   screen-off (pk.player_off) and a requested shutdown already running keep theirs.
+             * Not wake_backlight: no library check while the card closes. The repaint and the light follow at the top of
+             * the next pass (draw_set_dark). */
+            int shutdown_wake = power_take_shutdown_wake();
+            int chargeoff_wake = chargeoff_entered && !pk.player_off && power_shutdown_phase() == PW_OFF;
+            if(chargeoff_wake || (shutdown_wake && bl_state == 2)){
+                if(screen_current() == SCR_SAVER) screen_back();
+                g_manual_sleep = 0;   /* a Sleep tile countdown must not dark it again */
+                last_activity = lv_tick_get();
+                bl_state = 0; g_screen_off = 0; pk.player_off = 0;
+                ui_backlight(ui_effective_brightness());
+            }
+        }
         int in_saver = (screen_current()==SCR_SAVER);
         /* a manual Sleep request ends the moment the panel is woken (we leave SCR_SAVER) */
         if(g_manual_sleep && !in_saver) g_manual_sleep = 0;
@@ -5575,7 +6781,9 @@ int main(int argc, char **argv){
         int sstyle    = cfg_get_int("saver_style", 0);
         int art_saver = (sstyle == 0 || sstyle == 4);
         int saver_ok  = (!art_saver || playing);
-        if(saver_timeout > 0 || manual){
+        if(shutdown_anim_active()){
+            /* the closing animation keeps the panel at its current level (stock's power-off screen stays lit) */
+        } else if(saver_timeout > 0 || manual){
             /* manual sleep runs its dim/off countdown from the tile tap, independent of the
              * (possibly disabled) auto-saver timer */
             uint32_t idle = manual ? lv_tick_elaps(g_manual_sleep_at) : lv_tick_elaps(last_activity);
@@ -5633,20 +6841,24 @@ int main(int argc, char **argv){
         albumwall_poll_sync(bl_state != 2);
         g_screen_off = (bl_state == 2);   /* publish for the slow polls (skip the hcitool spawn while off) */
         if(shutdown_anim_active()) shutdown_anim_update(power_shutdown_phase(), !g_screen_off);   /* observe after every panel transition */
+        screen_shutdown_released(shutdown_before_power_tick, screen_gen_seen,
+                                 scr_seq_seen, &pk.player_off);
         { void system_ota_auto_poll(void); system_ota_auto_poll(); }
         advance_probe_tick(bl_state != 2);
         g_bl_idle = (bl_state >= 1);   /* prewarm worker reads this: only work while dimmed/off */
 #ifdef DISKOS_PROFILE
-        int busy = lv_anim_count_running() > 0 || prev_ts == LV_INDEV_STATE_PRESSED;
+        int busy = lv_anim_count_running() > 0 || touch_loop.prev_ts == LV_INDEV_STATE_PRESSED;
 #endif
+        power_close_show_pending();
         uint64_t wait_origin=ui_wake_now();
         uint32_t now=lv_tick_get();
         wait=ui_deadline_min(UINT32_MAX,now,power_next_deadline());
+        if(power_close_polling()) wait=ui_deadline_min(wait,now,now+100);
         /* Legacy brightness is an independent physical input with no verified
          * universal event path. Preserve its 250-ms observation deadline. */
         wait=ui_deadline_min(wait,now,last_blpoll+250);
         if(g_draw_dark && bl_state!=2)wait=0; /* wake repaint precedes brightness without another sleep */
-        if(prev_ts==LV_INDEV_STATE_PRESSED)wait=ui_deadline_min(wait,now,now+33);
+        if(touch_loop.prev_ts==LV_INDEV_STATE_PRESSED)wait=ui_deadline_min(wait,now,now+33);
         if(inject_pending)wait=ui_deadline_min(wait,now,inject_due);
         if(g_sleep_ms){
             uint32_t due=g_sleep_start+g_sleep_ms;
@@ -5715,11 +6927,22 @@ int main(int argc, char **argv){
           unsigned long long body = (unsigned long long)(pc.tv_sec - pa.tv_sec) * 1000000000ULL + (unsigned long long)(pc.tv_nsec - pa.tv_nsec) - prof_h;
           prof_loop(busy, bl_state, lv_anim_count_running(), prof_h, body); }
 #endif
-        for(lv_timer_t *timer=lv_timer_get_next(NULL);timer;timer=lv_timer_get_next(timer)){
-            if(!timer->paused)wait=ui_deadline_min(wait,now,timer->last_run+timer->period);
+        if((touch_scroll_target() || back_touch.owner != BACK_TOUCH_NONE ||
+            albumwall_motion_running() || screen_backdrag_settling()) && !touch_view_live())
+            touch_motion_cancel();
+        if(bl_state != 2){
+            bool motion = screen_page_moving() || screen_backdrag_settling() ||
+                          touch_scroll_running() || albumwall_motion_running();
+            if(motion || frame_clock_deadline() != UINT64_MAX)
+                frame_clock_run(frame_clock_now(), motion, touch_motion_frame);
         }
-        int inputs[]={g_touch_raw,g_key_fd,file_observer_fd()};
-        ui_wake_wait(wait_origin+wait,inputs,sizeof inputs/sizeof inputs[0]);
+        for(lv_timer_t *timer=lv_timer_get_next(NULL);timer;timer=lv_timer_get_next(timer)){
+            if(!timer->paused && !frame_clock_excludes(timer))wait=ui_deadline_min(wait,now,timer->last_run+timer->period);
+        }
+        int inputs[]={g_touch_raw,g_key_fd,file_observer_fd(),disc_touch_deferred_fd(g_touch)};
+        uint64_t deadline = frame_clock_deadline();
+        if(wait_origin + wait < deadline) deadline = wait_origin + wait;
+        ui_wake_wait(deadline,inputs,sizeof inputs/sizeof inputs[0]);
     }
     return 0;
 }

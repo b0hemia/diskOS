@@ -1154,9 +1154,24 @@ static void draw_buf_flush(lv_display_t * disp)
     /*Flush the rendered content to the display*/
     lv_layer_t * layer = disp->layer_head;
 
+#if LV_USE_OS == LV_OS_NONE
+    /* diskOS: without an OS this loop is the only way a frame completes. When a layer buffer cannot be allocated the
+     * software unit reports idle and asks for another sweep, so a failure that never clears would sweep for ever with
+     * the UI frozen. A failure can clear on this thread: a layer blended in one sweep is freed in the next. So only two
+     * consecutive sweeps in which an allocation failed and nothing progressed (no task ran, became ready or queued, or
+     * was removed) end the process through the assert handler (abort: crash log, then the watchdog respawns the UI). */
+    uint32_t stalled_sweeps = 0;
+#endif
     while(layer->draw_task_head) {
         lv_draw_dispatch_wait_for_request();
+#if LV_USE_OS == LV_OS_NONE
+        lv_draw_sweep_begin();
+#endif
         lv_draw_dispatch();
+#if LV_USE_OS == LV_OS_NONE
+        stalled_sweeps = lv_draw_sweep_stalled() ? stalled_sweeps + 1 : 0;
+        LV_ASSERT_MSG(stalled_sweeps < 2, "layer buffer allocation keeps failing");
+#endif
     }
 
     /* In double buffered mode wait until the other buffer is freed

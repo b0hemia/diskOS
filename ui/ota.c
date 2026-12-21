@@ -5,6 +5,7 @@
  * cancellable, stall-guarded) -> the read-only rootfs verifier (the same sh file boot runs) -> fsync -> ONE atomic
  * rename(incoming, pending). Nothing here installs a binary or touches /usr/data/mq_ui. */
 #include "ota.h"
+#include "i18n.h"   /* N_(): the error texts are catalog keys, translated where they are shown */
 #include "system.h"
 #include "config.h"
 #include <stdio.h>
@@ -395,13 +396,13 @@ done:
     return match;
 }
 static int read_at(int dfd, const char *name, char *buf, size_t n){   /* same, relative to a directory fd (no path re-resolution) */
-    int fd = openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);   /* a FIFO must not block before fstat */
     if(fd < 0) return -1;
     struct stat st;
     if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size >= n){ close(fd); return -1; }
     ssize_t r = read(fd, buf, n - 1);
     close(fd);
-    if(r < 0) return -1;
+    if(r < 0 || r != st.st_size) return -1;                             /* a short read never stands for the whole file */
     buf[r] = 0;
     return (int)r;
 }
@@ -585,8 +586,9 @@ static int fin(int ufd, int ifd, int rc){                                  /* fa
     return rc;
 }
 
-/* updates/rejected: the mq_ui SHA256 of each build the boot script rolled back, one per line (it keeps the last 8).
- * Boot refuses to try those again, so staging one would only download it for nothing. */
+/* updates/rejected: the mq_ui SHA256 of each build the boot script rolled back after a crash loop, one per line (it keeps
+ * the last 8; older boot scripts also listed unproven and reverted builds). Boot refuses to try those again, so staging
+ * one would only download it for nothing. */
 static int sha_rejected(int ufd, const char *sha){
     char r[1024];
     if(read_at(ufd, "rejected", r, sizeof r) < 0) return 0;
@@ -799,26 +801,62 @@ int ota_revert_write(const ota_paths_t *p){
     char sha[80];
     return trial_is_me(p, sha) && write_marker(p, "revert", sha);
 }
-int ota_rollback_take(const ota_paths_t *p){
-    char path[300], t[512];
-    snprintf(path, sizeof path, "%s/rollback", p->updates);
-    if(read_file(path, t, sizeof t) < 0) return 0;              /* absent, not a regular file, or oversize: not a marker */
-    unlink(path);
-    return 1;
+int ota_rollback_take(const ota_paths_t *p, char *failed, size_t n){
+    static const char allowed[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    char text[513];
+    struct stat st;
+    if(n) failed[0] = '\0';
+
+    int dir = open(p->updates, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if(dir < 0) return OTA_RB_NONE;
+    if(fstat(dir, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 022)){
+        close(dir);
+        return OTA_RB_NONE;
+    }
+    int len = read_at(dir, "rollback", text, sizeof text);
+    if(len < 0 || unlinkat(dir, "rollback", 0) != 0){
+        close(dir);
+        return OTA_RB_NONE;
+    }
+    close(dir);
+    if(memchr(text, '\0', (size_t)len)) return OTA_RB_UNKNOWN;
+
+    char *reason = NULL, *version = NULL, *save = NULL;
+    for(char *line = strtok_r(text, "\n", &save); line;
+        line = strtok_r(NULL, "\n", &save)){
+        if(strncmp(line, "reason=", 7) == 0){
+            if(reason) return OTA_RB_UNKNOWN;
+            reason = line + 7;
+        } else if(strncmp(line, "failed=", 7) == 0){
+            version = version ? "" : line + 7;
+        }
+    }
+    if(version){
+        size_t size = strlen(version);
+        if(size && size <= 32 && size < n && strspn(version, allowed) == size)
+            memcpy(failed, version, size + 1);
+    }
+    if(!reason) return OTA_RB_UNKNOWN;
+    if(strcmp(reason, "crashloop") == 0) return OTA_RB_CRASHLOOP;
+    if(strcmp(reason, "verify") == 0) return OTA_RB_VERIFY;
+    if(strcmp(reason, "unhealthy") == 0) return OTA_RB_UNHEALTHY;
+    if(strcmp(reason, "user") == 0) return OTA_RB_USER;
+    return OTA_RB_UNKNOWN;
 }
 
 const char *ota_err_text(int code){
     switch(code){
     case OTA_OK: return NULL;
-    case OTA_E_CANCEL: return "Update cancelled";
-    case OTA_E_NET: return "Couldn't reach GitHub. Check that Wi-Fi is connected.";
-    case OTA_E_SPACE: return "Not enough space on the device";
-    case OTA_E_UNSUPPORTED: return "Updates are not supported on this install";
-    case OTA_E_OFF: return "Updates are turned off in Settings";
-    case OTA_E_SIG: return "Update rejected - not signed by diskOS";
-    case OTA_E_OLDER: return "Update refused - older than what you have";
-    case OTA_E_BAD: return "Update rejected - the download is damaged";
-    case OTA_E_REJECTED: return "Update refused - this version was rolled back on this device";
-    default: return "Couldn't save the update. Try again.";
+    case OTA_E_CANCEL: return N_("Update cancelled");
+    case OTA_E_NET: return N_("Couldn't reach GitHub. Check that Wi-Fi is connected.");
+    case OTA_E_SPACE: return N_("Not enough space on the device");
+    case OTA_E_UNSUPPORTED: return N_("Updates are not supported on this install");
+    case OTA_E_OFF: return N_("Updates are turned off in Settings");
+    case OTA_E_SIG: return N_("Update rejected - not signed by diskOS");
+    case OTA_E_OLDER: return N_("Update refused - older than what you have");
+    case OTA_E_BAD: return N_("Update rejected - the download is damaged");
+    case OTA_E_REJECTED: return N_("Update refused - this version was rolled back on this device");
+    default: return N_("Couldn't save the update. Try again.");
     }
 }

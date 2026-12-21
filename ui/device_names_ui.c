@@ -88,10 +88,12 @@ static void reset_name(lv_event_t *e){
 }
 static void action(const char *text,lv_event_cb_t cb,const char *id){
     lv_obj_t *b=lv_button_create(list); lv_obj_remove_style_all(b);
+    kit_tag_fill(b, KIT_ROW, KIT_FILL_NEUTRAL);
     lv_obj_set_size(b,248,46); lv_obj_remove_flag(b,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(b,TC(SURFACE),0); lv_obj_set_style_bg_opa(b,LV_OPA_COVER,0);
     lv_obj_set_style_radius(b,12,0);
     lv_obj_t *l=label(b,text,THEME_FONT_UI_16); lv_obj_set_width(l,224); lv_obj_center(l);
+    kit_tag(l, KIT_ROW_TEXT);
     ui_on(b,cb,LV_EVENT_CLICKED,NULL,id,UI_CORE);
     if(!view.ready || view.busy || view.reset_pending) lv_obj_add_state(b,LV_STATE_DISABLED);
 }
@@ -147,6 +149,8 @@ static void poll_names(lv_timer_t *t){
             ui_toast(tr(view.result==-1 ? "Couldn't start reset - nothing changed" : view.reset_radio ?
                 "Settings reset. Turn on Bluetooth to clear nicknames." : view.reset_pending ?
                 "Reset partly completed. Pending work will retry." : "Settings and names reset. Restart to finish."));
+            /* the prompt repeats the result in its note: the toast under it would only show faintly through the scrim */
+            if(view.result!=-1) ui_toast_dismiss();
             if(view.result!=-1) settings_restart_prompt(tr(view.reset_pending ? (view.reset_radio ?
                 "Settings reset. Turn on Bluetooth to clear nicknames." :
                 "Reset partly completed. Pending work will retry after restart. Bluetooth stays off if it was off. Network defaults apply after reboot.") :

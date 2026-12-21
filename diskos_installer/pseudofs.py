@@ -249,13 +249,38 @@ class Archive:
                 for block in self.chunks(e[6], e[5]):
                     out.write(block)
 
+    @classmethod
+    def adopt(cls, store):
+        """Use an open readable and writable serialization as the store, without the copy
+        __init__ makes. The archive owns `store` from here and closes it; edits append to it."""
+        archive = cls.__new__(cls)
+        archive._store = store
+        weakref.finalize(archive, store.close)
+        try:
+            store.seek(0, 2)
+            archive._size = store.tell()
+            store.seek(0)
+            archive._parse()
+        except BaseException:
+            archive.close()
+            raise
+        return archive
+
+    @classmethod
+    def _check(cls, store):
+        # Parse a complete serialization where it lies, without the copy __init__ makes.
+        archive = cls.__new__(cls)
+        archive._store = store
+        store.seek(0, 2)
+        archive._size = store.tell()
+        store.seek(0)
+        archive._parse()
+
     def write(self, out):
         # Validate a bounded-memory serialization before modifying caller output.
         with tempfile.TemporaryFile() as stage:
             self._write(stage)
-            stage.seek(0)
-            with Archive(stage):
-                pass
+            Archive._check(stage)
             stage.seek(0)
             while block := stage.read(CHUNK):
                 remaining = memoryview(block)

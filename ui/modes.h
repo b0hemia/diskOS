@@ -16,11 +16,25 @@ enum { OUT_INTERNAL = 0, OUT_SPDIF = 1, OUT_USB = 2 };
 
 int  modes_output_route(void);          /* the route diskOS last set THIS player generation (else OUT_INTERNAL) */
 int  modes_output_switch(int target);   /* Settings SPDIF toggle: pause -> silent -> 0666 -> 0657 8 -> resume; 0 = started, -1 = refused */
-int  modes_output_mode_switch(int target); /* Working Mode entry (adds 0642 + stock's 65 ms) */
+int  modes_output_mode_switch(int target); /* Working Mode entry (adds 0642 + stock's 100 ms) */
+void modes_output_external_transport(void); /* main.c: a physical play/pause press seen while a switch waits or recovers */
 void modes_output_reset(void);          /* another path (source change, BT route) put the player back on the internal DAC */
 int  modes_pcm_quiet(void);             /* 1 only when every playback PCM node is readable and explicitly closed */
 int  modes_output_busy(void);           /* 1 while a switch waits for silence or recovers: play/next/source/BT must refuse */
 int  modes_local_init(int with_gadget); /* route-aware local init: 0642/0666/0657 for the current route; -1 if a send failed */
+
+#ifdef DISKOS_TEST_OUTPUTS
+#include "ipc.h"
+int modes_usb_device_role(unsigned generation);
+int modes_usb_local_reset(unsigned generation);
+int ui_usb_gadget_bound(void);
+int modes_usb_leave(int next_source);
+void modes_usb_notice(void);
+void modes_usb_hold_view(track_state_t *st);
+int modes_usb_playback_ready(void);
+int modes_usb_sleep_pause(void);
+int modes_usb_resume(void); /* 1 sent a guarded Play, 0 normal transport, -1 refused */
+#endif
 
 /* main.c: NULL when an output switch may run now, else a short reason for the toast */
 const char *ui_output_blocked(void);

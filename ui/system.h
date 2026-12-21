@@ -36,7 +36,7 @@ typedef struct {
 } sys_paths_t;
 extern const sys_paths_t SYS_DEV_PATHS;
 
-typedef struct { char label[20]; char value[64]; } sys_about_row_t;
+typedef struct { char label[20]; char value[128]; } sys_about_row_t;
 /* Fills up to `max` rows; returns the count. `diskos_id` is the diskOS version+build text (settings.c read_about). */
 int  sys_about_collect(const sys_paths_t *p, const char *diskos_id, sys_about_row_t *rows, int max);
 void sys_battery_text(const sys_paths_t *p, int with_temp, char *buf, size_t n);   /* "74%, Good, 2 cycles[, 30.5 C]" */

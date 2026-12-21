@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
+#include "touch_scroll.h"
 #include "fwcaps.h"
 #include "device_names_ui.h"
 #include "i18n.h"
 #include "procrun.h"
 #include "ui_wake.h"
 #include "radio_monitor.h"
+#include "wifi.h"
+#include "ipc.h"
 #include "screens.h"
 extern int ui_screen_backlight_on(void);
 #include "theme.h"
@@ -25,6 +28,8 @@ extern int ui_screen_backlight_on(void);
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <poll.h>
 #include <signal.h>
@@ -70,10 +75,12 @@ static void bt_route_revoke(const char *mac){
 static void start_scan(void);             /* fwd */
 static void scan_timer_cb(lv_timer_t *t);  /* fwd */
 static void scan_abort(void);             /* fwd */
-static void scan_kick(void);              /* fwd - off-thread re-enumerate (no discovery window) */
+static void scan_kick(void);
+static void scan_after_action(const char *mac, int forgotten);
 static void bt_autoroute_start(void);      /* fwd */
 static void bt_autoroute_stop(void);       /* fwd */
 static void bootrestore_cancel(void);      /* fwd - every explicit enable/disable supersedes boot observation */
+void bt_boot_off_cancel(void);
 
 /* The refresh glyph INSIDE the "Scanning" message spins while a scan runs. It lives
  * in g_list, so it must be stopped before g_list is cleaned (else the anim references
@@ -87,7 +94,7 @@ static void scan_stop(void){
 /* ---- header helpers (local copies) -------------------------------------- */
 
 /* UI polling never waits for a child. Separate keys preserve the existing timer callers. */
-enum { JOB_DRAIN = 1, JOB_FORGET };
+enum { JOB_DRAIN = 1, JOB_FORGET, JOB_DISCONNECT };
 static void bt_job_add(unsigned h, int kind, const char *mac);
 static struct { char cmd[512]; unsigned handle; } g_queries[4];
 static void bt_capture_drop_except(const char *keep){
@@ -152,17 +159,19 @@ static int run_cap(const char *cmd, char *out, int cap){ return bt_capture_wait(
 /* a single status message (Scanning / off / empty) - centered in the list area */
 static void list_msg(const char *m){
     if(!g_list) return;
+    touch_scroll_model_reset(g_list);
     scan_stop();
     lv_obj_clean(g_list);
     lv_obj_set_flex_align(g_list, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_t *e = lv_label_create(g_list);
-    lv_label_set_text(e, m);
+    lv_label_set_text(e, tr(m));   /* a catalog key, or text already translated by the caller */
     lv_obj_set_style_text_color(e, TC(TEXT_MUTED), 0);
     lv_obj_set_style_text_font(e, TF(UI_14), 0);
 }
 /* "Scanning" + a spinning refresh glyph, centered in the list area */
 static void list_msg_scanning(void){
     if(!g_list) return;
+    touch_scroll_model_reset(g_list);
     scan_stop();
     lv_obj_clean(g_list);
     lv_obj_set_flex_align(g_list, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -174,7 +183,7 @@ static void list_msg_scanning(void){
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(row, 8, 0);
     lv_obj_t *t = lv_label_create(row);
-    lv_label_set_text(t, "Scanning");
+    lv_label_set_text(t, tr("Scanning"));
     lv_obj_set_style_text_color(t, TC(TEXT_MUTED), 0);
     lv_obj_set_style_text_font(t, TF(UI_14), 0);
     lv_obj_t *ic = lv_label_create(row);
@@ -202,11 +211,38 @@ static int bt_on(void){
     return last;
 }
 
-/* Cheap "is the BT radio enabled?" for the status icon + QS tile: reads the bluetooth rfkill soft-block
- * from /sys (no process spawn). Reflects reality regardless of who set it - diskOS bt_disable() rfkill-
- * blocks, and the stock boot can bring BT up per its own SYSCONFIG - unlike the persisted cfg intent,
- * which goes stale when the stock firmware enables BT out from under us. Falls back to the intent if no
- * bluetooth rfkill node exists. */
+/* Linux HCI ioctl ABI (BlueZ hci.h). The device toolchain ships no BlueZ headers.
+ * Only hci0's UP bit and the first link are needed. */
+static int bt_hci_up(int require_idle){
+    struct {
+        uint16_t dev_id;
+        char name[8];
+        uint8_t addr[6];
+        uint32_t flags;
+        uint8_t type, features[8];
+        uint32_t pkt_type, link_policy, link_mode;
+        uint16_t acl_mtu, acl_pkts, sco_mtu, sco_pkts;
+        uint32_t stats[10];
+    } dev = {0};
+    struct {
+        uint16_t dev_id, count;
+        struct {
+            uint16_t handle;
+            uint8_t addr[6], type, outgoing;
+            uint16_t state;
+            uint32_t link_mode;
+        } link;
+    } links = { .count = 1 };
+    int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, 1); /* BTPROTO_HCI */
+    if(fd < 0) return 0;
+    int up = ioctl(fd, _IOR('H', 211, int), &dev) == 0 && (dev.flags & 1u); /* HCI_UP */
+    if(up && require_idle)
+        up = ioctl(fd, _IOR('H', 212, int), &links) == 0 && links.count == 0;
+    close(fd);
+    return up;
+}
+
+/* The Wi-Fi boot worker keeps its rfkill observation. */
 static atomic_int g_bt_radio_observed;
 static int bt_radio_native(void){
     int found = 0;
@@ -223,7 +259,12 @@ static int bt_radio_native(void){
     }
     return found ? 1 : -1;
 }
-int bt_radio_on(void){int on=bt_radio_native();if(on<0)on=cfg_get_int("bt_on",0);atomic_store(&g_bt_radio_observed,on);return on;}
+int bt_radio_on(void){
+    int on = bt_radio_native();
+    if(on < 0) on = cfg_get_int("bt_on", 0);
+    atomic_store(&g_bt_radio_observed, on);
+    return bt_hci_up(0);
+}
 int bt_radio_cached(void){return atomic_load(&g_bt_radio_observed);}
 int bt_radio_probe(void){int on=bt_radio_native();return on<0 ? bt_radio_cached() : on;}
 /* What the page's switch and the Settings row's switch show: the saved intent OR the live radio (see bt_open). */
@@ -260,6 +301,11 @@ int ui_bt_codec_set(int value){
     if(fw_os_ver() != 257 || value < 0 || value >= BT_CODEC_N) return -1;
     char frame[16]; snprintf(frame, sizeof frame, "06b3000C%04X", (unsigned)value);
     return ipc_send_cmd(frame);
+}
+static int64_t bt_probe_now(void){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC, &t) != 0) return -1;
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 #ifdef DISKOS_TEST_BT_PREPARE
 #define BTC_AAC  2u
@@ -308,11 +354,6 @@ static int bt_codec_query_cmd(const char *mac, char *out, int cap){
                                "p=$(printf '%%s\\n' \"$p\" | grep -i '^/org/bluealsa/hci0/dev_%s/a2dpsrc/sink$' | head -n 1); "
                                "[ -n \"$p\" ] && { echo \"PCM=$p\"; bluealsa-cli info \"$p\" 2>/dev/null; }", d);
     return (r > 0 && r < cap) ? 0 : -1;
-}
-static int64_t bt_probe_now(void){
-    struct timespec t;
-    if(clock_gettime(CLOCK_MONOTONIC, &t) != 0) return -1;
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 /* Thread-safe capture for the probe worker. Only complete zero-exit output is
  * evidence. One deadline covers output AND child exit, including EINTR and a
@@ -431,71 +472,108 @@ int bt_prepare_codec_frame(const char *mac, int choice, char *out, int capacity)
     return choice < 0 || choice >= BT_CODEC_N ? -1 : bt_codec_frame_value(mac, choice, out, capacity);
 }
 #endif
-/* Full stock bring-up: download the chip firmware patch over /dev/ttyS0 (creates a
- * working hci0 - the step our old bluez-only path lacked), then bluetoothd + agent. */
+/* Poll radio commands with the lock FD closed, using uptime in centiseconds.
+ * The main thread publishes the ticket before dispatch. Workers only remove
+ * their own files, so cleanup cannot clear the pending marker of a newer On. */
+static void bt_power_shell(int on){
+    const char *steps = on ?
+        "  run 50 killall -9 fiio_bluetoothctl brcm_patchram_plus bluetoothd bluealsa bt-agent; "
+        "  run 50 hciconfig hci0 down; "
+        /* Reset the BT core before patchram, including on a warm restart. */
+        "  run 50 rfkill block bluetooth; delay 100; "
+        "  run 50 rfkill unblock bluetooth; delay 100; "
+        "  start brcm_patchram_p /tmp/patchram.log "
+        "    brcm_patchram_plus --enable_lpm --enable_hci --no2bytes --tosleep 200000 --baudrate 3000000 "
+        "    --patchram /lib/firmware/bt_bcm/BCM4343A1_001.002.009.1026.1055.hcd /dev/ttyS0; "
+        /* Leave time for both daemon execs, settling and both power attempts. */
+        "  full_deadline=$deadline; deadline=$((deadline - 675)); ready=0; "
+        "  while :; do "
+        "    run 200 hciconfig hci0 up; "
+        "    if run 50 hciconfig hci0 > \"$ticket.hci\"; then "
+        "      while active && IFS= read -r line; do "
+        "        case \"$line\" in *RUNNING*) ready=1; break;; esac; "
+        "      done < \"$ticket.hci\"; "
+        "    fi; "
+        "    [ \"$ready\" = 1 ] && break; delay 50; "
+        "  done; "
+        "  deadline=$full_deadline; "
+        "  start bluetoothd /tmp/btd.log "
+        "    /usr/project/bluetoothd --noplugin=sap --plugin=a2dp,avrcp --mode=source; "
+        "  start bluealsa /tmp/bluealsa.log "
+        "    bluealsa -S --device=hci0 --profile=a2dp-source --sbc-quality=medium "
+        "    --ldac-abr --ldac-quality=standard --codec=sbc --initial-volume=48; "
+        /* HCI UP does not set BlueZ Powered. Give its D-Bus client an internal
+         * timeout and allow a short grace period before the shell kills it.
+         * Retry a failed power request once within the same bring-up deadline. */
+        "  delay 100; "
+        "  run 225 bluetoothctl --timeout 2 power on || run 225 bluetoothctl --timeout 2 power on; "
+        "  run 100 hciconfig hci0 piscan; run 100 hciconfig hci0 class 0x200414; "
+        "  run 125 bluetoothctl --timeout 1 agent on; "
+        "  run 125 bluetoothctl --timeout 1 default-agent; "
+        "  run 125 bluetoothctl --timeout 1 pairable on; " :
+        /* Kill the daemons first so Off needs no BlueZ reply. */
+        "  run 50 killall -9 bluealsa bluetoothd brcm_patchram_plus fiio_bluetoothctl bt-agent; "
+        "  run 50 hciconfig hci0 down; "
+        "  run 50 rfkill block bluetooth || run 50 rfkill block bluetooth; ";
+
+    char cmd[4096];
+    snprintf(cmd, sizeof cmd, "%s%s%s%s",
+        on ? "intent=/tmp/bt_enabling; other=/tmp/bt_disabling; budget=2825; " :
+             "intent=/tmp/bt_disabling; other=/tmp/bt_enabling; budget=2600; ",
+        "ticket=$(mktemp /tmp/diskos-bt-power.XXXXXX) || exit; "
+        "if ! ln -sfn \"$ticket\" \"$intent\" || ! rm -f \"$other\"; then rm -f \"$ticket\"; exit 1; fi; "
+        "{ ( "
+        "  ticks() { read -r uptime rest </proc/uptime || return 1; "
+        "    clock=$((${uptime%.*} * 100 + 1${uptime#*.} - 100)); }; "
+        "  ticks || exit; deadline=$((clock + budget)); "
+        "  active() { [ \"$ticket\" -ef \"$intent\" ] && ticks && [ \"$clock\" -lt \"$deadline\" ]; }; "
+        "  brief_sleep() { sleep 0.05 9>&-; }; "
+        "  delay() { "
+        "    active || exit; wake=$((clock + $1)); "
+        "    while [ \"$clock\" -lt \"$wake\" ]; do brief_sleep; active || exit; done; "
+        "  }; "
+        "  active || exit; until flock -xn 9; do active || exit; brief_sleep; done; "
+        /* A cancelled launcher must either have exec'd or be killed before
+         * releasing the lock, so the next killall cannot miss a deferred exec. */
+        "  start() { "
+        "    expected=$1; log=$2; shift 2; active || exit; end=$((clock + 50)); "
+        "    ( exec \"$@\" ) 9>&- >\"$log\" 2>&1 & pid=$!; "
+        "    while kill -0 \"$pid\" 2>/dev/null; do "
+        "      if ! active || [ \"$clock\" -ge \"$end\" ]; then kill -KILL \"$pid\" 2>/dev/null; exit; fi; "
+        "      if { read -r name <\"/proc/$pid/comm\"; } 2>/dev/null && [ \"$name\" = \"$expected\" ]; then return; fi; "
+        "      brief_sleep; "
+        "    done; "
+        "    active && wait \"$pid\" || exit; "
+        "  }; "
+        "  run() { "
+        "    limit=$1; shift; active || exit; end=$((clock + limit)); "
+        "    ( exec \"$@\" ) 9>&- & pid=$!; "
+        "    while kill -0 \"$pid\" 2>/dev/null; do "
+        "      if ! active || [ \"$clock\" -ge \"$end\" ]; then "
+        "        kill -KILL \"$pid\" 2>/dev/null; active || exit; return 124; "
+        "      fi; "
+        "      brief_sleep; "
+        "    done; "
+        "    active || exit; wait \"$pid\"; "
+        "  }; ",
+        steps,
+        ") 9>/tmp/diskos-bt-power.lock; rm -f \"$ticket.hci\" \"$ticket\"; } >/dev/null 2>&1 &");
+    system(cmd);
+}
+
 static void bt_enable(void){
     bootrestore_cancel();   /* an explicit enable has its own radio poll */
-    /* Guard against a SECOND concurrent bring-up: if the marker is already present a bring-up is
-     * in flight, and starting another detached subshell would have the two kill each other's
-     * patchram/daemons (e.g. boot-restore + a user toggle firing close together) -> BT left broken.
-     * bt_disable() removes the marker, so a real off->on still re-enables. */
-    if(access("/tmp/bt_enabling", F_OK) == 0) return;
-    /* Create the cancel marker SYNCHRONOUSLY before the backgrounded subshell, so it exists by
-     * the time we return. bt_enable()/bt_disable() are both main-thread + serialized, so a
-     * later bt_disable() `rm` always beats the async subshell - no touch-vs-rm race. */
-    system("touch /tmp/bt_enabling 2>/dev/null");
-    system(
-        "( killall -9 fiio_bluetoothctl brcm_patchram_plus bluetoothd bluealsa 2>/dev/null; "
-        "  hciconfig hci0 down 2>/dev/null; "
-        /* power-cycle the BT core (BT_REG_ON via rfkill) BEFORE patchram, so the chip
-         * re-syncs whether this is a fresh boot OR a re-enable after a prior patchram
-         * (without the block/unblock cycle, re-patchram on an already-firmwared chip
-         * hangs and hci0 never appears - verified on-device). */
-        "  rfkill block bluetooth; sleep 1; "
-        "  [ -e /tmp/bt_enabling ] || exit; "     /* disabled during the block? leave BT blocked (off) */
-        "  rfkill unblock bluetooth; sleep 1; "
-        "  [ -e /tmp/bt_enabling ] || exit; "
-        "  brcm_patchram_plus --enable_lpm --enable_hci --no2bytes --tosleep 200000 --baudrate 3000000 "
-        "    --patchram /lib/firmware/bt_bcm/BCM4343A1_001.002.009.1026.1055.hcd /dev/ttyS0 >/tmp/patchram.log 2>&1 & "
-        /* patchram can take well over 5s to attach hci0; keep retrying `up` until it's
-         * RUNNING (up to ~20s) so we never give up before the chip is ready and leave hci0
-         * DOWN (which made bt_on() report "off" and the toggle time out). Each pass re-checks
-         * the marker so a toggle-off aborts the loop promptly. */
-        "  i=0; while [ \"$i\" -lt 40 ]; do [ -e /tmp/bt_enabling ] || exit; hciconfig hci0 up 2>/dev/null; "
-        "    hciconfig hci0 2>/dev/null | grep -q RUNNING && break; sleep 0.5; i=$((i+1)); done; "
-        "  [ -e /tmp/bt_enabling ] || exit; "     /* disabled during bring-up -> don't start the daemons */
-        "  /usr/project/bluetoothd --noplugin=sap --plugin=a2dp,avrcp --mode=source >/tmp/btd.log 2>&1 & "
-        "  bluealsa -S --device=hci0 --profile=a2dp-source --sbc-quality=medium "
-        "    --ldac-abr --ldac-quality=standard --codec=sbc --initial-volume=48 >/tmp/bluealsa.log 2>&1 & "
-        /* hci0 UP alone leaves bluez Powered:no - power the controller on explicitly (needs
-         * bluetoothd, hence after its start) so bt_on()'s "Powered: yes" check passes. */
-        "  sleep 1; [ -e /tmp/bt_enabling ] || exit; "
-        "  bluetoothctl power on; hciconfig hci0 piscan; hciconfig hci0 class 0x200414; "
-        "  bluetoothctl agent on; bluetoothctl default-agent; bluetoothctl pairable on; "
-        "  rm -f /tmp/bt_enabling "     /* enable finished: drop the marker */
-        ") >/dev/null 2>&1 &");
-    /* NB: bluealsa is started INSIDE the subshell above (after hci0 is RUNNING +
-     * bluetoothd), not here, so it never races the patchram attach. */
+    /* Publish a fresh ticket even if a previous worker left its marker behind. */
+    bt_power_shell(1);
 }
 static void bt_disable(void){
     bootrestore_cancel();   /* Off must also cancel the independent boot observer */
 #ifdef DISKOS_TEST_BT_PREPARE
     ui_bt_route_prepare_cancel();
 #endif
-    scan_abort();          /* cancel any pending/active scan + the bt_open observer (covers the radio-timeout
-                            * OFF path, which reaches here without a caller-side scan_abort). LVGL-touching,
-                            * so it MUST stay on the main thread. */
+    scan_abort();          /* cancel pending scans on the main thread, including on radio timeout */
     bt_autoroute_stop();
-    /* Tear the stack down in a BACKGROUNDED subshell so the UI never blocks: `bluetoothctl power off`
-     * stalls for the D-Bus timeout if bluetoothd is wedged, and running that synchronously on the main
-     * thread froze the whole UI on a BT-off tap (Reddit report 2026-09-21). The device has no `timeout`
-     * binary, so instead of a graceful daemon power-off (which could hang the subshell before the kill)
-     * we KILL the daemons FIRST - direct, fast, no D-Bus round-trip - then drop the interface and
-     * rfkill-block. rm the enable marker first so any in-flight bt_enable() subshell aborts. */
-    system("( rm -f /tmp/bt_enabling; "
-           "killall -9 bluealsa bluetoothd brcm_patchram_plus fiio_bluetoothctl bt-agent 2>/dev/null; "
-           "hciconfig hci0 down >/dev/null 2>&1; "
-           "rfkill block bluetooth >/dev/null 2>&1 ) >/dev/null 2>&1 &");
+    bt_power_shell(0);
 }
 
 /* A Bluetooth MAC must be exactly AA:BB:CC:DD:EE:FF (hex + colons) before it is ever
@@ -701,7 +779,8 @@ static int bt_info_prop(const char *buf, const char *key, char *out, int cap){
 #define BT_JOB_MS      6000
 enum { AT_IDLE, AT_PAIR, AT_TRUST, AT_CONNECT, AT_ROUTE };   /* AT_ROUTE: error naming only */
 static struct { unsigned h; int stage; char mac[20]; uint32_t begin; } g_at;   /* the one current attempt */
-static struct { unsigned h; int kind; char mac[20]; } g_jobs[PROC_SLOTS];                    /* each holds a facility slot */
+static unsigned g_radio_generation;   /* main thread, advanced when the radio is shut down */
+static struct { unsigned h, radio_generation; int kind; char mac[20]; } g_jobs[PROC_SLOTS];                    /* each holds a facility slot */
 static struct { unsigned h; int on; char cmd[128]; uint32_t begin; } g_inf;    /* the details query */
 static lv_obj_t *g_row_obj, *g_row_val, *g_inf_name, *g_inf_conn, *g_inf_paired;   /* last info_row; details value labels */
 static void info_row(const char *key, const char *val);   /* fwd */
@@ -713,6 +792,7 @@ static void bt_job_add(unsigned h, int kind, const char *mac){
     for(int i = 0; i < PROC_SLOTS; i++) if(!g_jobs[i].h){
         g_jobs[i].h = h;
         g_jobs[i].kind = kind;
+        g_jobs[i].radio_generation = g_radio_generation;
         snprintf(g_jobs[i].mac, sizeof g_jobs[i].mac, "%s", mac ? mac : "");
         bt_ops_ensure();
         return;
@@ -732,15 +812,20 @@ static void bt_jobs_step(void){
         if(!r) continue;
         int kind = g_jobs[i].kind;
         g_jobs[i].h = 0;
-        if(kind == JOB_FORGET){ ui_toast(r == PROC_COMPLETE ? "Device forgotten" : "Couldn't forget device"); scan_kick(); }
+        if(kind == JOB_FORGET){
+            ui_toast(r == PROC_COMPLETE ? "Device forgotten" : "Couldn't forget device");
+            scan_after_action(r == PROC_COMPLETE ? g_jobs[i].mac : NULL, 1);
+        } else if(kind == JOB_DISCONNECT && g_jobs[i].radio_generation == g_radio_generation){
+            scan_kick();   /* read the actual link state even if the child timed out */
+        }
     }
 }
-static int bt_disconnect_job(const char *mac){      /* 0: not submitted (every facility slot is in use) */
+static int bt_disconnect_job(const char *mac, int kind){      /* 0: not submitted (every facility slot is in use) */
     char cmd[128];
     snprintf(cmd, sizeof cmd, "bluetoothctl disconnect %s >/dev/null 2>&1", mac);
     unsigned h = proc_start(cmd, BT_JOB_MS, 16);
     if(!h) return 0;
-    bt_job_add(h, JOB_DRAIN, mac);
+    bt_job_add(h, kind, mac);
     return 1;
 }
 /* Cancel the current attempt: its child group is killed and its result drained. cleanup: also ask the daemon to drop
@@ -750,7 +835,7 @@ static void bt_attempt_cancel(int cleanup){
     if(g_at.stage == AT_IDLE) return;
     if(g_at.h){ proc_cancel(g_at.h); bt_job_add(g_at.h, JOB_DRAIN, NULL); }
     bt_route_revoke(g_at.mac);
-    if(cleanup && g_at.stage == AT_CONNECT) bt_disconnect_job(g_at.mac);
+    if(cleanup && g_at.stage == AT_CONNECT) bt_disconnect_job(g_at.mac, JOB_DRAIN);
     g_at.stage = AT_IDLE; g_at.h = 0;
 }
 static const char *bt_stage_error(int stage){
@@ -798,13 +883,16 @@ static void bt_attempt_step(void){
     snprintf(mac, sizeof mac, "%s", g_at.mac);
     g_at.stage = AT_IDLE;
     bt_route_own(mac);
-    if(ui_route_bt(mac) == 0){
+    int route_rc = ui_route_bt(mac);
+    if(route_rc == 0){
         snprintf(g_bt_autorouted, sizeof g_bt_autorouted, "%s", mac);
         ui_toast("Connected");
+    } else if(route_rc > 0){
+        ui_toast("Player busy - try again");
     } else {
         ui_toast(bt_stage_error(AT_ROUTE));
     }
-    scan_kick();                        /* instant re-list (device already known) -> checkmark, no 13s re-scan */
+    scan_after_action(mac, 0);
 }
 /* Details: a pending query shows "Checking..."; any incomplete query (timeout, failure, no slot) shows Unknown. */
 static lv_obj_t *g_rename, *g_audio, *g_info_button, *g_info_button_label;
@@ -826,8 +914,8 @@ static void bt_info_apply(const char *buf){
         if(bt_info_prop(buf,"Connected:",v,sizeof v)) lv_obj_remove_state(g_info_button,LV_STATE_DISABLED);
         else lv_obj_add_state(g_info_button,LV_STATE_DISABLED);
     }
-    if(g_inf_conn) lv_label_set_text(g_inf_conn, bt_info_prop(buf, "Connected:", v, sizeof v) ? (!strcmp(v, "yes") ? "Yes" : "No") : tr("Unknown"));
-    if(g_inf_paired) lv_label_set_text(g_inf_paired, bt_info_prop(buf, "Paired:", v, sizeof v) ? (!strcmp(v, "yes") ? "Yes" : "No") : tr("Unknown"));
+    if(g_inf_conn) lv_label_set_text(g_inf_conn, bt_info_prop(buf, "Connected:", v, sizeof v) ? tr(!strcmp(v, "yes") ? "Yes" : "No") : tr("Unknown"));
+    if(g_inf_paired) lv_label_set_text(g_inf_paired, bt_info_prop(buf, "Paired:", v, sizeof v) ? tr(!strcmp(v, "yes") ? "Yes" : "No") : tr("Unknown"));
     if(g_inf_name && bt_info_prop(buf, "Icon:", v, sizeof v)){
         info_row("Type", v);
         lv_obj_move_to_index(g_row_obj, 4);   /* between Paired and Audio, as before */
@@ -896,7 +984,7 @@ static void bt_disconnect(const char *mac){
     bt_route_revoke(mac);
     if(g_at.stage != AT_IDLE && !strcmp(g_at.mac, mac)) bt_attempt_cancel(0);
     if(!strcmp(mac, ui_route_mac())) ui_route_analog();
-    ui_toast(bt_disconnect_job(mac) ? "Disconnecting..." : tr("Connection failed"));
+    ui_toast(bt_disconnect_job(mac, JOB_DISCONNECT) ? "Disconnecting..." : tr("Connection failed"));
 }
 /* Forget = remove (BlueZ drops the link first). The result toast arrives when the job finishes. */
 static void bt_forget(const char *mac){
@@ -920,13 +1008,16 @@ static void bt_route_select(const char *mac){
     }
     bt_attempt_cancel(strcmp(g_at.mac, mac) != 0);
     bt_route_own(mac);
-    ui_route_bt(mac);
+    int rc = ui_route_bt(mac);
+    if(rc > 0) ui_toast("Player busy - try again");
+    else if(rc < 0) ui_toast(bt_stage_error(AT_ROUTE));
 }
 
 /* ---- details screen (SCR_BT_INFO) --------------------------------------- */
 static void info_row(const char *key, const char *val){
     lv_obj_t *r = lv_obj_create(g_info_list);
     g_row_obj = r;
+    kit_tag_fill(r, KIT_CARD, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(r);
     lv_obj_set_size(r, 250, 40);
     lv_obj_set_style_radius(r, 8, 0);
@@ -934,7 +1025,7 @@ static void info_row(const char *key, const char *val){
     lv_obj_set_style_bg_opa(r, LV_OPA_50, 0);
     lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *k = lv_label_create(r);
-    lv_label_set_text(k, key);
+    lv_label_set_text(k, tr(key));
     lv_obj_set_pos(k, 12, 11);
     lv_obj_set_style_text_font(k, TF(UI_14), 0);
     lv_obj_set_style_text_color(k, TC(TEXT_MUTED), 0);
@@ -942,9 +1033,12 @@ static void info_row(const char *key, const char *val){
     g_row_val = v;
     lv_label_set_text(v, val && val[0] ? val : "-");
     lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(v, 96, 11); lv_obj_set_size(v, 142, 18);
+    lv_obj_set_pos(v, 96, 11); lv_obj_set_width(v, 142);
     lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_font(v, TF(USER_14), 0);   /* "Name" value = device name: Cyrillic/CJK-capable (issue #3) */
+    const lv_font_t *font = TF(USER_14);   /* "Name" value = device name: Cyrillic/CJK-capable (issue #3) */
+    lv_obj_set_style_text_font(v, font, 0);
+    /* The Name row sets a two-line height in bt_info_build. */
+    lv_obj_set_height(v, lv_font_get_line_height(font));
     lv_obj_set_style_text_color(v, TC(TEXT_PRIMARY), 0);
 }
 /* Forget (unpair + untrust) the selected device, then return to the list + rescan (C13). */
@@ -959,6 +1053,7 @@ static void info_forget_cb(lv_event_t *e){
 }
 static void info_action_row(const char *label, lv_event_cb_t cb){
     lv_obj_t *r = lv_button_create(g_info_list);
+    kit_tag_fill(r, KIT_ROW, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(r);
     lv_obj_set_size(r, 250, 44);
     lv_obj_set_style_radius(r, 8, 0);
@@ -969,7 +1064,7 @@ static void info_action_row(const char *label, lv_event_cb_t cb){
     lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     ui_on(r, cb, LV_EVENT_CLICKED, NULL, "bt.cb", UI_CORE);
     lv_obj_t *t = lv_label_create(r);
-    lv_label_set_text(t, label); lv_obj_center(t);
+    lv_label_set_text(t, tr(label)); lv_obj_center(t);
     lv_obj_set_style_text_font(t, TF(UI_14), 0);
     lv_obj_set_style_text_color(t, danger ? TC(STATUS_DANGER) : TC(TEXT_PRIMARY), 0);
 }
@@ -986,10 +1081,11 @@ static void info_rename_cb(lv_event_t *e){
 static void info_disc_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     bt_info_cancel();
-    if(g_info_connected) bt_disconnect(g_sel_mac); else bt_connect(g_sel_mac);
+    int was_connected = g_info_connected;
+    if(was_connected) bt_disconnect(g_sel_mac); else bt_connect(g_sel_mac);
     screen_back();
-    /* re-list shortly so the now-disconnected device loses its checkmark / blue styling
-     * (mirrors the connect path; disconnect is async via bluetoothctl). */
+    /* Disconnect refreshes when its job ends. Keep the early refresh for connects. */
+    if(was_connected) return;
     if(g_scan_timer) lv_timer_del(g_scan_timer);
     g_scan_timer = lv_timer_create(scan_timer_cb, 4000, NULL);
     lv_timer_set_repeat_count(g_scan_timer, 1);
@@ -1008,10 +1104,12 @@ void bt_info_create(lv_obj_t *root){
     lv_obj_set_flex_flow(g_info_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(g_info_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scroll_dir(g_info_list, LV_DIR_VER);
+    touch_scroll_attach(g_info_list);
     lv_obj_set_scrollbar_mode(g_info_list, LV_SCROLLBAR_MODE_OFF);
 
     /* Disconnect button under the info rows */
     lv_obj_t *db = lv_button_create(root);
+    kit_tag_fill(db, KIT_BUTTON, KIT_FILL_NEUTRAL);
     g_info_button=db;
     lv_obj_remove_style_all(db);
     lv_obj_set_pos(db, 188, 278); lv_obj_set_size(db, 108, 38);
@@ -1022,11 +1120,12 @@ void bt_info_create(lv_obj_t *root){
     ui_on(db, info_disc_cb, LV_EVENT_CLICKED, NULL, "bt.info_disc", UI_CORE);
     lv_obj_t *dl = lv_label_create(db);
     g_info_button_label=dl;
-    lv_label_set_text(dl, "Disconnect");
+    lv_label_set_text(dl, tr("Disconnect"));
     lv_obj_center(dl);
     lv_obj_set_style_text_font(dl, TF(UI_14), 0);
     lv_obj_set_style_text_color(dl, TC(TEXT_PRIMARY), 0);
     g_rename=lv_button_create(root); lv_obj_remove_style_all(g_rename);
+    kit_tag_fill(g_rename, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_set_pos(g_rename,64,278); lv_obj_set_size(g_rename,108,38);
     lv_obj_set_ext_click_area(g_rename,6);
     lv_obj_set_style_radius(g_rename,12,0);
@@ -1041,6 +1140,7 @@ void bt_info_create(lv_obj_t *root){
 
 static void bt_info_build(void){
     bt_info_cancel();
+    touch_scroll_model_reset(g_info_list);
     lv_obj_clean(g_info_list);
     g_inf_name = g_inf_conn = g_inf_paired = NULL;
     g_info_name[0]=0;
@@ -1054,7 +1154,7 @@ static void bt_info_build(void){
     info_row("Address", g_sel_mac);
     info_row("Connected", wait); g_inf_conn = g_row_val;
     info_row("Paired", wait);    g_inf_paired = g_row_val;
-    info_row("Audio", "On (beta)");   /* routing works; SBC over this CPU can be rough. short: value label is 142px */
+    info_row("Audio", tr("On (beta)"));   /* routing works; SBC over this CPU can be rough. short: value label is 142px */
     info_action_row("Use for audio",info_audio_cb);
     g_audio=lv_obj_get_child(g_info_list,-1); lv_obj_add_state(g_audio,LV_STATE_DISABLED);
     if(g_rename) lv_obj_add_state(g_rename,LV_STATE_DISABLED);
@@ -1078,19 +1178,32 @@ void bt_info_refresh(void){
 }
 
 /* ---- device list -------------------------------------------------------- */
+typedef struct { char mac[20], name[249]; int flags; } bt_row_t;
+static int g_next_row;
+
+static void scan_begin_rows(void){ g_next_row = 0; }
+static void scan_end_rows(void){
+    if((int)lv_obj_get_child_count(g_list) > g_next_row)
+        touch_scroll_model_reset(g_list);
+    while((int)lv_obj_get_child_count(g_list) > g_next_row)
+        lv_obj_delete(lv_obj_get_child(g_list, -1));
+}
+
 static void row_free_cb(lv_event_t *e){ free(lv_obj_get_user_data(lv_event_get_target(e))); }
 static void dev_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     lv_obj_t *row = lv_event_get_target(e);
-    const char *mac = (const char*)lv_obj_get_user_data(row);
-    int connected = (intptr_t)lv_event_get_user_data(e);
-    if(!mac || !mac[0]) return;
+    const bt_row_t *data = lv_obj_get_user_data(row);
+    if(!data) return;
+    const char *mac = data->mac;
+    int connected = data->flags;
     if(connected){
         snprintf(g_sel_mac, sizeof g_sel_mac, "%s", mac);
         bt_info_open();
     } else {
         bt_connect(mac);
-        list_msg("Connecting " LV_SYMBOL_BLUETOOTH);
+        char m[64]; snprintf(m, sizeof m, "%s " LV_SYMBOL_BLUETOOTH, tr("Connecting"));
+        list_msg(m);
         /* re-list shortly so the new connection picks up its checkmark */
         if(g_scan_timer) lv_timer_del(g_scan_timer);
         g_scan_timer = lv_timer_create(scan_timer_cb, 4000, NULL);
@@ -1099,18 +1212,42 @@ static void dev_cb(lv_event_t *e){
 }
 
 static void add_dev_row(const char *mac, const char *name, int connected){
-    lv_obj_t *r = lv_button_create(g_list);
+    lv_obj_t *r = NULL;
+    bt_row_t *data = NULL;
+    int count = (int)lv_obj_get_child_count(g_list);
+    for(int i = g_next_row; i < count; ++i){
+        lv_obj_t *child = lv_obj_get_child(g_list, i);
+        bt_row_t *item = lv_obj_get_user_data(child);
+        if(item && !strcasecmp(item->mac, mac)){ r = child; data = item; break; }
+    }
+    if(!r){
+        data = calloc(1, sizeof *data);
+        if(!data) return;
+        r = lv_button_create(g_list);
+        if(!r){ free(data); return; }
+        snprintf(data->mac, sizeof data->mac, "%.17s", mac);
+        data->flags = -1;
+        lv_obj_set_user_data(r, data);
+        ui_on(r, dev_cb, LV_EVENT_CLICKED, NULL, "bt.dev", UI_CORE);
+        lv_obj_add_event_cb(r, row_free_cb, LV_EVENT_DELETE, NULL);
+    }
+    if(lv_obj_get_child(g_list, g_next_row) != r){
+        touch_scroll_model_reset(g_list);
+        lv_obj_move_to_index(r, g_next_row);
+    }
+    ++g_next_row;
+    if(data->flags == connected && !strcmp(data->name, name)) return;
+    data->flags = connected;
+    snprintf(data->name, sizeof data->name, "%s", name);
+    lv_obj_clean(r);
     lv_obj_remove_style_all(r);
+    kit_tag_fill(r, KIT_ROW, KIT_FILL_NEUTRAL);
     lv_obj_set_size(r, 268, 46);
     lv_obj_set_style_radius(r, 8, 0);
     lv_obj_set_style_bg_color(r, ((connected&1) ? TC(CONNECTED_SURFACE) : TC(SURFACE)), 0);
     lv_obj_set_style_bg_opa(r, (connected&1) ? LV_OPA_COVER : LV_OPA_50, 0);
     lv_obj_set_style_bg_color(r, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
     lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-    char *dup = strdup(mac);
-    lv_obj_set_user_data(r, dup);
-    ui_on(r, dev_cb, LV_EVENT_CLICKED, (void*)(intptr_t)connected, "bt.dev", UI_CORE);
-    lv_obj_add_event_cb(r, row_free_cb, LV_EVENT_DELETE, NULL);
 
     int tx = 12;
     if(connected & 1){
@@ -1135,135 +1272,387 @@ static void add_dev_row(const char *mac, const char *name, int connected){
     lv_obj_set_style_text_color(ic, ((connected&1) ? TC(STATUS_INFO) : TC(TEXT_MUTED)), 0);
 }
 
-/* Show only real AUDIO devices (bluez Icon = audio-card / audio-headset / ...),
- * so BLE gadgets and the "LE-" advertisement entries (which carry no A2DP) are
- * hidden and the user can only tap a connectable sink.  Connected checkmark comes from
- * bluez's own "Connected: yes" (not a raw ACL link, which over-reports). */
-/* Enumeration runs OFF the main thread: `bluetoothctl devices` plus a per-device
- * `bluetoothctl info` is up to ~60 blocking popen() spawns - running that inline froze
- * the LVGL loop for seconds (H5) and risked the fiio_init hardware watchdog. The worker
- * builds ONLY plain data; the main thread renders rows from it (LVGL is main-thread-only).
- * A generation counter drops a superseded worker's result if a newer scan started. */
+/* Workers query BlueZ; only the main thread touches the list. */
+enum { SCAN_REFRESH = 1, SCAN_PAIRED, SCAN_DISCOVERY, SCAN_RECHECK };
+static int64_t g_discovery_end;           /* g_scan_mu */
+enum { SCAN_ROWS = 40, SCAN_SEEN = 320 };
 typedef struct { char mac[20]; char name[249]; int connected; } bt_scan_dev_t;
 static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
-static bt_scan_dev_t   g_scan_res[40];
-static int             g_scan_n = 0;         /* [g_scan_mu] result count */
-static int             g_scan_done = 0;      /* [g_scan_mu] worker finished -> main renders */
-static int             g_scan_running = 0;   /* [g_scan_mu] a worker is in flight */
-static unsigned        g_scan_gen = 0;       /* [g_scan_mu] bumped per scan; worker tags its result */
-static lv_timer_t     *g_scanpoll_timer;
-static int             g_scanpoll_n = 0;
-static int             g_scan_pending = 0;   /* main-thread: a re-enumerate was requested while a worker ran */
+static bt_scan_dev_t g_scan_res[SCAN_ROWS];
+typedef struct scan_other {
+    struct scan_other *next;
+    char mac[20];
+    int in_paired;
+} scan_other_t;
+static scan_other_t *g_scan_other;        /* g_scan_mu; pruned on each complete paired read */
+static int g_scan_other_can_add;          /* g_scan_mu; a complete paired read enabled additions */
+static unsigned g_scan_revision;         /* confirmed actions within a worker generation */
+static int g_scan_n, g_scan_done, g_scan_dirty;
+static unsigned g_scan_gen;
+static int g_scan_phase;                  /* immutable for a worker's generation */
+static lv_timer_t *g_scanpoll_timer;
+static int g_scan_pending;                /* main thread: queued refresh or rescan */
+static void scan_launch(int phase);
 
-static void *scan_worker(void *arg){
-    unsigned my_gen = (unsigned)(intptr_t)arg;
-    char buf[8192]; run_cap("bluetoothctl devices 2>/dev/null", buf, sizeof buf);
-    bt_scan_dev_t res[40]; int n = 0;
-    char *l = buf;
-    while(l && *l && n < 40){
-        char *nl = strchr(l, '\n'); if(nl) *nl = 0;
-        /* line: "Device AA:BB:CC:DD:EE:FF Friendly Name" */
-        if(!strncmp(l, "Device ", 7) && strlen(l) > 7+17){
-            char mac[20]; memcpy(mac, l+7, 17); mac[17]=0;
-            const char *name = l + 7 + 17 + 1;
-            if(name[0] && bt_mac_valid(mac)){
-                char cmd[128], info[2048];
-                snprintf(cmd, sizeof cmd, "bluetoothctl info %s 2>/dev/null", mac);
-                run_cap(cmd, info, sizeof info);
-                char icon[64], cv[16], alias[249];   /* line-anchored: a spoofed device name can't fake Icon/Connected */
-                if(bt_info_prop(info, "Icon:", icon, sizeof icon) && !strncmp(icon, "audio", 5)){  /* audio sinks only */
-                    snprintf(res[n].mac,  sizeof res[n].mac,  "%s", mac);
-                    const char *display=(bt_info_prop(info,"Alias:",alias,sizeof alias) && alias[0]) ||
-                        (bt_info_prop(info,"Name:",alias,sizeof alias) && alias[0]) ? alias : name;
-                    snprintf(res[n].name, sizeof res[n].name, "%s", display);
-                    res[n].connected = (bt_info_prop(info,"Connected:",cv,sizeof cv) && !strcmp(cv,"yes"));
-                    if(bt_info_prop(info,"Paired:",cv,sizeof cv) && !strcmp(cv,"yes")) res[n].connected|=2;
-                    n++;
-                }
-            }
-        }
-        if(!nl) break;
-        l = nl + 1;
-    }
+static int scan_find(const bt_scan_dev_t *res, int n, const char *mac){
+    for(int i = 0; i < n; i++) if(!strcasecmp(res[i].mac, mac)) return i;
+    return -1;
+}
+
+static int scan_current(unsigned gen){
     pthread_mutex_lock(&g_scan_mu);
-    if(my_gen == g_scan_gen){        /* still current (not abandoned): publish results + free the latch.
-                                      * Only the current-gen worker clears g_scan_running, so an
-                                      * abandoned worker can't stomp a newer scan's state. */
-        memcpy(g_scan_res, res, (size_t)n * sizeof(bt_scan_dev_t));
-        g_scan_n = n; g_scan_done = 1;
-        g_scan_running = 0;
+    int current = gen == g_scan_gen;
+    pthread_mutex_unlock(&g_scan_mu);
+    return current;
+}
+
+static int scan_sync_rows(unsigned *revision, bt_scan_dev_t *res, int *n){
+    pthread_mutex_lock(&g_scan_mu);
+    int changed = *revision != g_scan_revision;
+    if(changed){
+        *revision = g_scan_revision;
+        *n = g_scan_n;
+        memcpy(res, g_scan_res, *n * sizeof *res);
     }
     pthread_mutex_unlock(&g_scan_mu);
-    ui_notify(UI_WAKE_BT);
+    return changed;
+}
+
+static void scan_publish(unsigned gen, unsigned revision, const bt_scan_dev_t *res, int n, int done){
+    int wake = 0;
+    pthread_mutex_lock(&g_scan_mu);
+    if(gen == g_scan_gen){
+        int fresh = res && revision == g_scan_revision && (g_scan_phase != SCAN_RECHECK || done);
+        int changed = fresh && n != g_scan_n;
+        for(int i = 0; fresh && !changed && i < n; ++i){
+            changed = strcasecmp(res[i].mac, g_scan_res[i].mac) ||
+                      strcmp(res[i].name, g_scan_res[i].name) ||
+                      res[i].connected != g_scan_res[i].connected;
+        }
+        if(changed){
+            memcpy(g_scan_res, res, n * sizeof *res);
+            g_scan_n = n;
+            g_scan_dirty = 1;
+        }
+        g_scan_done = done;
+        wake = changed || done;
+    }
+    pthread_mutex_unlock(&g_scan_mu);
+    if(wake) ui_notify(UI_WAKE_BT);
+}
+
+/* The caller holds g_scan_mu for lookup and mutation together. */
+static scan_other_t **scan_other_slot(const char *mac){
+    scan_other_t **p = &g_scan_other;
+    while(*p && strcasecmp((*p)->mac, mac)) p = &(*p)->next;
+    return p;
+}
+
+static void scan_other_drop(scan_other_t **p){
+    scan_other_t *old = *p;
+    if(old){ *p = old->next; free(old); }
+}
+
+static int scan_known_other(unsigned gen, const char *mac, int paired_read){
+    pthread_mutex_lock(&g_scan_mu);
+    scan_other_t *p = gen == g_scan_gen ? *scan_other_slot(mac) : NULL;
+    int found = p != NULL;
+    if(found && paired_read) p->in_paired = 1;
+    pthread_mutex_unlock(&g_scan_mu);
+    return found;
+}
+
+static void scan_note_other(unsigned gen, unsigned revision, const char *mac, int other){
+    pthread_mutex_lock(&g_scan_mu);
+    if(gen == g_scan_gen && revision == g_scan_revision){
+        scan_other_t **p = scan_other_slot(mac);
+        if(!other) scan_other_drop(p);
+        else if(!*p && g_scan_other_can_add){
+            *p = calloc(1, sizeof **p);
+            if(*p){
+                memcpy((*p)->mac, mac, 18);
+                (*p)->in_paired = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_scan_mu);
+}
+
+/* BlueZ 5.54 exposes the paired records with paired-devices. */
+static char *scan_read_devices(unsigned gen, const char *cmd, char *small, int cap){
+    char *out = small;
+    for(;;){
+        pthread_mutex_lock(&g_scan_mu);
+        unsigned h = gen == g_scan_gen ? proc_start(cmd, 1000, cap) : 0;
+        pthread_mutex_unlock(&g_scan_mu);
+        int r = h ? proc_wait(h, out, cap) : PROC_FAILED;
+        if(r == PROC_COMPLETE) return out;
+        if(out != small) free(out);
+        if(r != PROC_TRUNCATED || cap >= PROC_OUTPUT || !scan_current(gen)) return NULL;
+        cap = cap > PROC_OUTPUT / 2 ? PROC_OUTPUT : cap * 2;
+        out = malloc((size_t)cap);
+        if(!out) return NULL;
+    }
+}
+
+/* Paired records show at once; discovery's info removes the ones whose Icon is not audio. */
+static void scan_paired(unsigned gen, unsigned revision, bt_scan_dev_t *res, int *n){
+    char small[8192];
+    char *buf = scan_read_devices(gen, "bluetoothctl paired-devices 2>/dev/null", small, sizeof small);
+    if(!buf) return;
+    pthread_mutex_lock(&g_scan_mu);
+    if(gen == g_scan_gen)
+        for(scan_other_t *p = g_scan_other; p; p = p->next) p->in_paired = 0;
+    pthread_mutex_unlock(&g_scan_mu);
+    bt_scan_dev_t paired[SCAN_ROWS] = {0};
+    int count = 0;
+    char *save;
+    for(char *l = strtok_r(buf, "\r\n", &save); l && scan_current(gen); l = strtok_r(NULL, "\r\n", &save)){
+        if(strncmp(l, "Device ", 7) || strlen(l) < 24) continue;
+        char mac[20] = {0};
+        memcpy(mac, l+7, 17);
+        if(!bt_mac_valid(mac) || scan_known_other(gen, mac, 1) ||
+           count == SCAN_ROWS || scan_find(paired, count, mac) >= 0) continue;
+        bt_scan_dev_t *d = &paired[count];
+        memcpy(d->mac, mac, sizeof mac);
+        const char *name = l[24] == ' ' && l[25] ? l+25 : d->mac;
+        snprintf(d->name, sizeof d->name, "%s", name);
+        int old = scan_find(res, *n, d->mac);
+        d->connected = 2 | (old >= 0 ? res[old].connected & 1 : 0);
+        count++;
+    }
+    if(buf != small) free(buf);
+    pthread_mutex_lock(&g_scan_mu);
+    if(gen == g_scan_gen && revision == g_scan_revision){
+        g_scan_other_can_add = 1;
+        scan_other_t **p = &g_scan_other;
+        while(*p){
+            if(!(*p)->in_paired) scan_other_drop(p);
+            else p = &(*p)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_scan_mu);
+    memcpy(res, paired, count * sizeof *res);
+    *n = count;
+    scan_publish(gen, revision, res, *n, 0);
+}
+
+static int scan_nearby(unsigned gen, unsigned *revision, bt_scan_dev_t *res, int *n, char seen[][20], int *nseen, int recheck){
+    char small[8192];
+    char *buf = scan_read_devices(gen, "bluetoothctl devices 2>/dev/null", small, sizeof small);
+    if(!buf) return 0;
+    unsigned char visited[SCAN_ROWS] = {0};
+    int pass_start = SCAN_SEEN;  /* unresolved MACs at the tail, for this pass only */
+    char *save;
+    for(char *l = strtok_r(buf, "\r\n", &save); l && scan_current(gen); l = strtok_r(NULL, "\r\n", &save)){
+        if(strncmp(l, "Device ", 7) || strlen(l) < 24) continue;
+        char mac[20] = {0};
+        memcpy(mac, l+7, 17);
+        if(!bt_mac_valid(mac)) continue;
+        scan_sync_rows(revision, res, n);
+        int row = scan_find(res, *n, mac);
+        int saved_other = row < 0 && scan_known_other(gen, mac, 0);
+        if(row < 0 && *n == SCAN_ROWS && !saved_other) continue;
+        int i = 0;
+        while(i < *nseen && strcasecmp(seen[i], mac)) i++;
+        if(i < *nseen) continue;
+        i = pass_start;
+        while(i < SCAN_SEEN && strcasecmp(seen[i], mac)) i++;
+        if(i < SCAN_SEEN) continue;
+        /* A listed nearby speaker can outlast a failed info lookup. Restore its
+         * last observation once; a later definite non-audio Icon removes it. */
+        if(recheck){
+            pthread_mutex_lock(&g_scan_mu);
+            int old = gen == g_scan_gen && *revision == g_scan_revision
+                      ? scan_find(g_scan_res, g_scan_n, mac) : -1;
+            if(old >= 0 && !visited[old]){
+                visited[old] = 1;
+                if(row < 0 && !saved_other && *n < SCAN_ROWS && !(g_scan_res[old].connected & 2)){
+                    row = (*n)++;
+                    res[row] = g_scan_res[old];
+                }
+            }
+            pthread_mutex_unlock(&g_scan_mu);
+        }
+        char cmd[128], info[2048], icon[64], cv[16], alias[249];
+        snprintf(cmd, sizeof cmd, "bluetoothctl info %s 2>/dev/null", mac);
+        if(!run_cap(cmd, info, sizeof info)) continue;
+        int has_icon = bt_info_prop(info, "Icon:", icon, sizeof icon);
+        /* An unresolved device may gain its icon in a later snapshot. */
+        char pv[16];
+        int have_paired = bt_info_prop(info, "Paired:", pv, sizeof pv);
+        int paired = saved_other || (row >= 0 && (res[row].connected & 2));
+        if(have_paired) paired = !strcmp(pv, "yes");
+        if(*nseen < pass_start){
+            int slot = has_icon ? (*nseen)++ : --pass_start;
+            memcpy(seen[slot], mac, sizeof mac);
+        }
+        if(has_icon && strncmp(icon, "audio", 5)){
+            if(have_paired || row >= 0) scan_note_other(gen, *revision, mac, paired);
+            if(row < 0) continue;
+            --*n;
+            memmove(res + row, res + row + 1, (*n - row) * sizeof *res);
+            scan_publish(gen, *revision, res, *n, 0);
+            continue;
+        }
+        int provisional = saved_other && have_paired && paired;
+        if(has_icon || have_paired) scan_note_other(gen, *revision, mac, 0);
+        if(row < 0 && (*n == SCAN_ROWS || (!has_icon && !provisional))) continue;
+        int flags = row < 0 ? (paired ? 2 : 0) : res[row].connected;
+        if(row < 0) row = (*n)++;
+        bt_scan_dev_t *d = &res[row];
+        memcpy(d->mac, mac, sizeof mac);
+        const char *name = l[24] == ' ' && l[25] ? l+25 : mac;
+        if((bt_info_prop(info, "Alias:", alias, sizeof alias) && alias[0]) ||
+           (bt_info_prop(info, "Name:", alias, sizeof alias) && alias[0])) name = alias;
+        snprintf(d->name, sizeof d->name, "%s", name);
+        if(bt_info_prop(info, "Connected:", cv, sizeof cv)) flags = (flags & 2) | !strcmp(cv, "yes");
+        if(have_paired) flags = (flags & 1) | (paired ? 2 : 0);
+        d->connected = flags;
+        scan_publish(gen, *revision, res, *n, 0);
+    }
+    if(buf != small) free(buf);
+    return 1;
+}
+
+static void *scan_worker(void *arg){
+    unsigned gen = (unsigned)(intptr_t)arg;
+    bt_scan_dev_t res[SCAN_ROWS];
+    pthread_mutex_lock(&g_scan_mu);
+    int current = gen == g_scan_gen;
+    int phase = g_scan_phase, n = g_scan_n;
+    unsigned revision = g_scan_revision;
+    int64_t end = phase == SCAN_DISCOVERY ? g_discovery_end : -1;
+    memcpy(res, g_scan_res, n * sizeof *res);
+    pthread_mutex_unlock(&g_scan_mu);
+    if(!current) return NULL;
+    unsigned initial_revision = revision;
+    int valid = 1;
+    if(phase != SCAN_DISCOVERY){
+        do {
+            scan_paired(gen, revision, res, &n);
+        } while(phase != SCAN_RECHECK && scan_current(gen) && scan_sync_rows(&revision, res, &n));
+    }
+    if(phase != SCAN_PAIRED){
+        char seen[SCAN_SEEN][20]; int nseen = 0;
+        /* Re-read during inquiry and once after the 13 s scan command exits. */
+        while(scan_current(gen)){
+            int64_t now = bt_probe_now();
+            int recheck = phase == SCAN_RECHECK;
+            if(!scan_nearby(gen, &revision, res, &n, seen, &nseen, recheck) && recheck) valid = 0;
+            if(now < 0 || now >= end) break;
+            int64_t wait = end - bt_probe_now();
+            if(wait > 2500) wait = 2500;
+            if(wait > 0) usleep((useconds_t)wait * 1000);
+        }
+    }
+    if(phase == SCAN_RECHECK) revision = initial_revision;
+    scan_publish(gen, revision, valid ? res : NULL, n, 1);
     return NULL;
 }
 
-/* main thread only: render the worker's results into g_list (LVGL touched only here) */
 static void scan_render(void){
     if(!g_list) return;
+    static bt_scan_dev_t local[SCAN_ROWS]; int n;
+    pthread_mutex_lock(&g_scan_mu);
+    n = g_scan_n;
+    memcpy(local, g_scan_res, n * sizeof *local);
+    pthread_mutex_unlock(&g_scan_mu);
+    if(!n){ list_msg("No audio devices found"); return; }
+    int scroll = lv_obj_get_scroll_y(g_list);
     scan_stop();
-    lv_obj_clean(g_list);
-    lv_obj_set_flex_align(g_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);  /* rows top-aligned */
-    static bt_scan_dev_t local[40]; int n;
-    pthread_mutex_lock(&g_scan_mu);
-    n = g_scan_n; if(n > 40) n = 40;
-    memcpy(local, g_scan_res, (size_t)n * sizeof(bt_scan_dev_t));
-    pthread_mutex_unlock(&g_scan_mu);
-    for(int i = 0; i < n; i++) if(local[i].connected & 1)  add_dev_row(local[i].mac, local[i].name, local[i].connected);  /* connected first */
-    for(int i = 0; i < n; i++) if(!(local[i].connected & 1)) add_dev_row(local[i].mac, local[i].name, local[i].connected);
-    if(n == 0) list_msg("No audio devices found");
-    /* NOTE: audio output routing to the BT sink is intentionally DISABLED.
-     * bluez+bluealsa does SBC encoding in software, which is too heavy for this
-     * MIPS CPU (laggy audio + watchdog reboots), and the 0666 output-mux command
-     * destabilises mq_player's local audio engine.  The page still pairs/connects
-     * devices, but the player always uses its native DAC output.  Smooth BT audio
-     * would require the stock Broadcom BSA (hardware a2dp), a separate effort. */
+    scan_begin_rows();
+    lv_obj_set_flex_align(g_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    for(int priority = 0; priority < 3; priority++){
+        for(int i = 0; i < n; i++){
+            int order = local[i].connected & 2 ? !(local[i].connected & 1) : 2;
+            if(order == priority) add_dev_row(local[i].mac, local[i].name, local[i].connected);
+        }
+    }
+    scan_end_rows();
+    kit_list_model_changed(g_list);
+    if(scroll > 0) lv_obj_scroll_to_y(g_list, scroll, LV_ANIM_OFF);
 }
 
-/* main thread: poll until the worker finishes, then render. Keeps waiting (does NOT
- * render stale results early); only a wedged worker (~30s) is abandoned - and then the
- * generation is bumped + the latch freed so its late write is dropped and new scans work. */
+/* A timeout drops the worker generation and keeps the rows already published. */
+static void scan_deliver(int timeout){
+    if(!g_scanpoll_timer) return;
+    pthread_mutex_lock(&g_scan_mu);
+    int done = g_scan_done, dirty = g_scan_dirty, n = g_scan_n;
+    g_scan_dirty = 0;
+    if(timeout && !done) g_scan_gen++;
+    pthread_mutex_unlock(&g_scan_mu);
+
+    int complete = done || timeout;
+    if(n && (dirty || timeout)) scan_render();
+    else if(!n && complete && g_scan_phase != SCAN_PAIRED) scan_render();
+    else if(!n && dirty && !g_scan_icon) list_msg_scanning();
+    if(!complete) return;
+    lv_timer_del(g_scanpoll_timer); g_scanpoll_timer = NULL;
+    if(g_scan_phase == SCAN_PAIRED){
+        if(!n && !g_scan_icon) list_msg_scanning();
+        if(system("bluetoothctl --timeout 13 scan on >/dev/null 2>&1 &") == 0){
+            scan_launch(SCAN_DISCOVERY);
+            return;
+        }
+        if(!n) scan_render();
+    }
+    if(g_scan_pending){
+        int phase = g_scan_pending; g_scan_pending = 0;
+        scan_launch(phase);
+    }
+}
+
 static void scanpoll_cb(lv_timer_t *t){
-    (void)t;
-    int done;
-    pthread_mutex_lock(&g_scan_mu); done = g_scan_done; pthread_mutex_unlock(&g_scan_mu);
-    if(!done){
-        /* The one timeout is the original 30-s abandonment deadline. */
-        pthread_mutex_lock(&g_scan_mu); g_scan_gen++; g_scan_running = 0; pthread_mutex_unlock(&g_scan_mu);
-    }
-    if(g_scanpoll_timer){ lv_timer_del(g_scanpoll_timer); g_scanpoll_timer = NULL; }
-    if(g_scan_pending){ g_scan_pending = 0; scan_kick(); return; }   /* a refresh was queued mid-run -> re-enumerate fresh instead of rendering the stale result */
-    scan_render();
+    if(t == g_scanpoll_timer) scan_deliver(1);
 }
 
-/* (re)start the render poll timer (main thread) */
-static void scan_ensure_poll(void){
-    g_scanpoll_n = 0;
-    if(g_scanpoll_timer) lv_timer_del(g_scanpoll_timer);
-    g_scanpoll_timer = lv_timer_create(scanpoll_cb, 30000, NULL);
-}
-
-/* main thread: spawn the off-thread enumeration. If one is already running, just make
- * sure the poll is live so its result still renders (don't pile up a second worker). */
-static void scan_kick(void){
+static void scan_launch(int phase){
     pthread_mutex_lock(&g_scan_mu);
-    if(g_scan_running){   /* a worker is mid-run: queue a fresh re-enumerate for when it finishes,
-                           * so a stale (e.g. pre-connect) result isn't the final render */
-        pthread_mutex_unlock(&g_scan_mu); g_scan_pending = 1; scan_ensure_poll(); return;
-    }
-    g_scan_running = 1; g_scan_done = 0; g_scan_n = 0; g_scan_gen++;   /* clear stale results: a timed-out/failed scan then renders honestly, not the last list */
-    unsigned gen = g_scan_gen;
+    if(phase == SCAN_DISCOVERY) g_discovery_end = bt_probe_now() + 13500;
+    else g_scan_other_can_add = 0;
+    g_scan_phase = phase;
+    g_scan_done = g_scan_dirty = 0;
+    unsigned gen = ++g_scan_gen;
     pthread_mutex_unlock(&g_scan_mu);
-    g_scan_pending = 0;   /* this fresh worker satisfies any queued refresh */
-    pthread_t th;
-    if(pthread_create(&th, NULL, scan_worker, (void*)(intptr_t)gen) == 0){
-        pthread_detach(th);
-        scan_ensure_poll();     /* render when the worker signals done */
-    } else {   /* couldn't spawn -> drop the latch, kill any stale poll, render what we have */
-        pthread_mutex_lock(&g_scan_mu); g_scan_running = 0; pthread_mutex_unlock(&g_scan_mu);
-        if(g_scanpoll_timer){ lv_timer_del(g_scanpoll_timer); g_scanpoll_timer = NULL; }
-        scan_render();
+    g_scanpoll_timer = lv_timer_create(scanpoll_cb, 30000, NULL);
+    if(!g_scanpoll_timer){
+        g_scan_pending = 0;
+        scan_render();   /* cached rows, or "No audio devices found" */
+        return;
     }
+    pthread_t th;
+    if(pthread_create(&th, NULL, scan_worker, (void*)(intptr_t)gen) == 0) pthread_detach(th);
+    else scan_deliver(1);
+}
+
+/* A confirmed action changes the cached row immediately. An in-flight read
+ * predating it cannot overwrite it. Finish the pass before rechecking. */
+static void scan_after_action(const char *mac, int forgotten){
+    pthread_mutex_lock(&g_scan_mu);
+    if(mac){
+        ++g_scan_revision;
+        if(forgotten) scan_other_drop(scan_other_slot(mac));
+    }
+    int i = mac ? scan_find(g_scan_res, g_scan_n, mac) : -1;
+    if(i >= 0 && forgotten){
+        --g_scan_n;
+        memmove(g_scan_res + i, g_scan_res + i + 1,
+                (g_scan_n - i) * sizeof *g_scan_res);
+    } else if(i >= 0){
+        g_scan_res[i].connected = 3;
+    }
+    int n = g_scan_n;
+    pthread_mutex_unlock(&g_scan_mu);
+
+    if(n) scan_render();
+    else if(!g_scan_icon) list_msg_scanning();
+    if(!g_scanpoll_timer) scan_launch(n ? SCAN_RECHECK : SCAN_REFRESH);
+    else if(g_scan_phase != SCAN_PAIRED && !g_scan_pending) g_scan_pending = SCAN_RECHECK;
+}
+
+static void scan_kick(void){
+    scan_after_action(NULL, 0);
 }
 
 static void scan_timer_cb(lv_timer_t *t){
@@ -1275,22 +1664,35 @@ static void scan_timer_cb(lv_timer_t *t){
  * late result is dropped). Used when Bluetooth is turned off so a delayed scan can't
  * render device rows over the "Bluetooth is off" message. */
 static void scan_abort(void){
+    ++g_radio_generation;
+    for(int i = 0; i < PROC_SLOTS; ++i){
+        if(g_jobs[i].h && g_jobs[i].kind == JOB_FORGET)
+            g_jobs[i].kind = JOB_DRAIN;
+    }
     if(g_scan_timer){ lv_timer_del(g_scan_timer); g_scan_timer = NULL; }
     if(g_scanpoll_timer){ lv_timer_del(g_scanpoll_timer); g_scanpoll_timer = NULL; }
     if(g_scanwait_timer){ lv_timer_del(g_scanwait_timer); g_scanwait_timer = NULL; }  /* cancel the bt_open observer too */
+    g_scan_pending = 0;
     pthread_mutex_lock(&g_scan_mu);
-    g_scan_gen++; g_scan_running = 0; g_scan_n = 0; g_scan_done = 0;
+    while(g_scan_other) scan_other_drop(&g_scan_other);
+    g_scan_gen++; g_scan_n = g_scan_dirty = g_scan_done = 0;
     pthread_mutex_unlock(&g_scan_mu);
 }
 static void start_scan(void){
     if(!bt_on()){ list_msg("Bluetooth is off"); return; }
-    list_msg_scanning();
-    /* Classic BR/EDR inquiry - what BT speakers/headphones use - needs ~10-12s to find and
-     * resolve a device's name/class; the old 6s window quit before speakers ever appeared. */
-    system("bluetoothctl --timeout 13 scan on >/dev/null 2>&1 &");
-    if(g_scan_timer) lv_timer_del(g_scan_timer);
-    g_scan_timer = lv_timer_create(scan_timer_cb, 13500, NULL);
-    lv_timer_set_repeat_count(g_scan_timer, 1);
+
+    pthread_mutex_lock(&g_scan_mu);
+    int n = g_scan_n;
+    pthread_mutex_unlock(&g_scan_mu);
+
+    if(n) scan_render();
+    else if(!g_scan_icon) list_msg_scanning();
+
+    if(g_scanpoll_timer){
+        g_scan_pending = SCAN_PAIRED;
+        return;
+    }
+    scan_launch(SCAN_PAIRED);
 }
 
 /* ---- radio toggle ------------------------------------------------------- */
@@ -1303,14 +1705,15 @@ static uint32_t    g_radio_start;
 static void radio_on_poll_cb(lv_timer_t *t){
     if(t != g_radio_timer) return;
     if(cfg_get_int("bt_on", 0) != 1){ lv_timer_del(t); g_radio_timer = NULL; return; }
-    if(bt_on()){
+    /* An earlier stack may still be Powered while this start waits for teardown. */
+    if(access("/tmp/bt_enabling", F_OK) != 0 && bt_on()){
         lv_timer_del(g_radio_timer); g_radio_timer = NULL;
         bt_ensure_services();
         bt_autoroute_start();
         start_scan();
         return;
     }
-    if(lv_tick_elaps(g_radio_start) > 28000){   /* 2s rfkill + ~20s up-loop + daemon/power settle */
+    if(lv_tick_elaps(g_radio_start) > 30500){   /* give the 28.25s On worker time to publish its result */
         lv_timer_del(g_radio_timer); g_radio_timer = NULL;
         /* bring-up failed: drop the persisted intent so the QS tile + boot-restore don't keep
          * showing/enforcing "on" for a radio that never came up. Tear the stack down so the cleared
@@ -1322,7 +1725,7 @@ static void radio_on_poll_cb(lv_timer_t *t){
         list_msg("Couldn't turn on Bluetooth");
     }
 }
-/* The one Bluetooth power path: the page's switch and the Settings > Network row both call it. An explicit enable
+/* The one Bluetooth power path. An explicit enable
  * replaces the boot-restore observer with its own radio poll (bt_enable); Off cancels both (bt_disable). */
 int bt_power_pending(void){ return g_radio_timer != NULL; }   /* a start made here is still waiting for the adapter */
 static int bt_power_off_ready(void){
@@ -1331,12 +1734,14 @@ static int bt_power_off_ready(void){
     ui_toast(tr("Couldn't switch output - try again"));
     return 0;
 }
-void bt_power_set(int on){
-    if(!on && !bt_power_off_ready()) return;
+int bt_power_set(int on){
+    if(!on && !bt_power_off_ready()) return -1;
+    bt_boot_off_cancel();
     if(on){
         cfg_set_int("bt_on", 1);atomic_store(&g_bt_radio_observed,1);   /* persist intent so boot restores it (mirror WiFi) */
         bt_enable();
-        list_msg("Turning on " LV_SYMBOL_BLUETOOTH);
+        char m[64]; snprintf(m, sizeof m, "%s " LV_SYMBOL_BLUETOOTH, tr("Turning on"));
+        list_msg(m);
         g_radio_start = lv_tick_get();
         if(g_scanwait_timer){ lv_timer_del(g_scanwait_timer); g_scanwait_timer = NULL; }  /* radio poll owns bring-up now - keep the two mutually exclusive */
         if(g_radio_timer) lv_timer_del(g_radio_timer);
@@ -1345,39 +1750,23 @@ void bt_power_set(int on){
         cfg_set_int("bt_on", 0);atomic_store(&g_bt_radio_observed,0);   /* OFF before teardown so boot-restore won't resurrect it */
         if(g_radio_timer){ lv_timer_del(g_radio_timer); g_radio_timer = NULL; }
         bt_attempt_cancel(0);  /* a pending attempt must not scan_kick() or route while BT is off */
-        scan_abort();          /* cancel any pending/active scan so it can't render over "off" */
         bt_disable();
         list_msg("Bluetooth is off");
     }
     /* a choice made on the Settings row also shows on the page's switch */
     if(g_sw){ if(on) lv_obj_add_state(g_sw, LV_STATE_CHECKED); else lv_obj_clear_state(g_sw, LV_STATE_CHECKED); }
+    return on;
 }
 static void sw_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_VALUE_CHANGED) return;
     bt_power_set(lv_obj_has_state(g_sw, LV_STATE_CHECKED));
 }
 
-/* Quick Settings tile short-press: flip BT + persist intent, no screen-specific UI.
- * Mirrors sw_cb's actions (bt_boot_restore/keepalive enforce the intent). Returns new state, -1 if refused. */
+/* The Settings switch follows saved intent or the live controller. */
 int bt_toggle(void){
-    int on = !bt_radio_on();   /* flip the ACTUAL radio state, not the (possibly stale) persisted intent */
-    if(!on && !bt_power_off_ready()) return -1;
-    cfg_set_int("bt_on", on);atomic_store(&g_bt_radio_observed,!!on);
-    if(on){
-        bt_enable();
-        g_radio_start = lv_tick_get();
-        if(g_scanwait_timer){ lv_timer_del(g_scanwait_timer); g_scanwait_timer = NULL; }
-        if(g_radio_timer) lv_timer_del(g_radio_timer);
-        g_radio_timer = lv_timer_create(radio_on_poll_cb, 1000, NULL);
-    } else {
-        if(g_radio_timer){ lv_timer_del(g_radio_timer); g_radio_timer = NULL; }        /* cancel the bring-up poll too */
-        bt_attempt_cancel(0);  /* a pending attempt must not scan_kick() or route while BT is off */
-        scan_abort();          /* cancel any pending/active scan */
-        bt_disable();
-    }
-    /* keep the BT screen's switch in sync so it reflects reality when opened later */
-    if(g_sw){ if(on) lv_obj_add_state(g_sw, LV_STATE_CHECKED); else lv_obj_clear_state(g_sw, LV_STATE_CHECKED); }
-    ui_status_refresh();   /* update the home BT icon immediately (don't wait for the next status poll) */
+    if(bt_power_pending()) return -1;
+    int on = bt_power_set(!bt_control_on());
+    if(on >= 0) ui_status_refresh();
     return on;
 }
 
@@ -1416,14 +1805,81 @@ static void bootrestore_poll_cb(lv_timer_t *t){
         g_bootrestore_timer=lv_timer_create(bootrestore_poll_cb,1000,NULL);
         return;
     }
-    if(lv_tick_elaps(g_bootrestore_start) > 28000){       /* patchram + power-on settle */
+    if(lv_tick_elaps(g_bootrestore_start) > 30500){       /* patchram + power-on settle */
         bootrestore_cancel();
     }
 }
+
+/* Allow time for player connection, its 9s startup settle, and a late HCI attach. */
+#define BT_BOOT_OFF_MS 30000u
+#define BT_BOOT_OFF_SETTLE_MS 9000u
+static lv_timer_t *g_boot_off_timer;
+static uint32_t g_boot_off_start;
+static uint32_t g_boot_off_confirmed_at;
+static unsigned g_boot_off_gen;
+static int g_boot_off_confirmed;
+
+void bt_boot_off_cancel(void){
+    if(g_boot_off_timer){ lv_timer_del(g_boot_off_timer); g_boot_off_timer = NULL; }
+    g_boot_off_confirmed = 0;
+}
+
+static int bt_boot_off_source_ok(void){
+    int mode = ipc_player_mode();
+    return ui_get_source_mode() == 0 && (mode < 0 || mode == 8) &&
+           !ui_receiver_in_use() && !ui_cast_session_active() && !ui_route_mac()[0];
+}
+
+static int bt_boot_off_allowed(void){
+    return g_boot_off_timer && lv_tick_elaps(g_boot_off_start) < BT_BOOT_OFF_MS &&
+           cfg_get_int("bt_on", 0) == 0 && bt_boot_off_source_ok();
+}
+
+static void boot_off_poll_cb(lv_timer_t *t){
+    if(t != g_boot_off_timer) return;
+    if(!bt_boot_off_allowed()){ bt_boot_off_cancel(); return; }
+    unsigned generation;
+    if(!ipc_confirmed_snapshot(&generation)){
+        g_boot_off_confirmed = 0;
+        ipc_send_probe("02020008");
+        return;
+    }
+    /* The existing reconnect settle does not cover an initial IPC attachment. */
+    if(!g_boot_off_confirmed || g_boot_off_gen != generation){
+        g_boot_off_confirmed = 1;
+        g_boot_off_gen = generation;
+        g_boot_off_confirmed_at = lv_tick_get();
+        return;
+    }
+    if(lv_tick_elaps(g_boot_off_confirmed_at) < BT_BOOT_OFF_SETTLE_MS) return;
+    /* The Wi-Fi worker can still need Bluetooth's unblocked rfkill to identify
+     * stock's both-On arbitration. An unresolved snapshot keeps BT alone. */
+    if(fw_has_radio_boot_arbitration() && wifi_connectivity() < 0) return;
+    if(!ipc_local_mode_confirmed(generation)){
+        ipc_send_probe("02020008");
+        return;
+    }
+    if(!bt_hci_up(1)) return;
+    if(!bt_boot_off_allowed()){ bt_boot_off_cancel(); return; }
+    if(!ipc_local_mode_confirmed(generation)) return;
+    bt_boot_off_cancel();
+    fprintf(stderr, "bt: turning off idle controller after stock startup\n");
+    bt_disable();
+    if(g_sw) lv_obj_clear_state(g_sw, LV_STATE_CHECKED);
+    list_msg("Bluetooth is off");
+}
+
 void bt_boot_restore(void){
     bootrestore_cancel();   /* replacement/off/already-up paths must not leave an old observer */
     bt_init_intent();
-    if(cfg_get_int("bt_on", 0) != 1) return;              /* was off -> stay off */
+    bt_boot_off_cancel();
+    if(cfg_get_int("bt_on", 0) != 1){
+        if(bt_boot_off_source_ok()){
+            g_boot_off_start = lv_tick_get();
+            g_boot_off_timer = lv_timer_create(boot_off_poll_cb, 1000, NULL);
+        }
+        return;
+    }
     if(bt_on()){ bt_ensure_services(); bt_autoroute_start(); return; }   /* already up (UI restart) */
     g_bootrestore_observe=g_bt_probe_pending;
     if(!g_bootrestore_observe)bt_enable();
@@ -1443,6 +1899,7 @@ void bt_create(lv_obj_t *root){
     /* control row: pill with [label + switch]; scan button OUTSIDE, to the
      * right of the switch (still inside the round screen). */
     lv_obj_t *trow = lv_obj_create(root);
+    kit_tag_fill(trow, KIT_CARD, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(trow);
     lv_obj_set_pos(trow, 50, 64); lv_obj_set_size(trow, 208, 48);
     lv_obj_set_style_radius(trow, 12, 0);
@@ -1451,7 +1908,7 @@ void bt_create(lv_obj_t *root){
     lv_obj_clear_flag(trow, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *tl = lv_label_create(trow);
-    lv_label_set_text(tl, "Bluetooth");
+    lv_label_set_text(tl, tr("Bluetooth"));
     lv_obj_set_pos(tl, 16, 14);
     lv_obj_set_style_text_font(tl, TF(UI_16), 0);
     lv_obj_set_style_text_color(tl, TC(TEXT_PRIMARY), 0);
@@ -1463,6 +1920,7 @@ void bt_create(lv_obj_t *root){
     ui_on(g_sw, sw_cb, LV_EVENT_VALUE_CHANGED, NULL, "bt.sw.value", UI_CORE);
 
     lv_obj_t *rb = lv_button_create(root);
+    kit_tag_fill(rb, KIT_ICON_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(rb);
     lv_obj_set_pos(rb, 266, 72); lv_obj_set_size(rb, 36, 32);
     lv_obj_set_ext_click_area(rb, 8);
@@ -1480,7 +1938,7 @@ void bt_create(lv_obj_t *root){
     /* Honesty: audio routing to a BT speaker works now (auto-routes on connect), but SBC
      * sw-encode on this MIPS CPU can be rough (occasional artifacts) - label it beta. */
     lv_obj_t *note = lv_label_create(root);
-    lv_label_set_text(note, "Connect a speaker to play audio (beta)");
+    lv_label_set_text(note, tr("Connect a speaker to play audio (beta)"));
     lv_obj_set_pos(note, 30, 120); lv_obj_set_width(note, 300);   /* clear of the card (and a theme's edge under it) */
     lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(note, TF(UI_12), 0);
@@ -1495,8 +1953,8 @@ void bt_create(lv_obj_t *root){
     lv_obj_set_flex_flow(g_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(g_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scroll_dir(g_list, LV_DIR_VER);
+    touch_scroll_attach(g_list);
     lv_obj_set_scrollbar_mode(g_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 }
 
 /* Non-destructive "wait for the adapter, then scan" poll used when the BT screen is opened while the
@@ -1512,7 +1970,7 @@ static void scanwait_poll_cb(lv_timer_t *t){
         bt_ensure_services(); bt_autoroute_start(); start_scan();
         return;
     }
-    if(lv_tick_elaps(g_scanwait_start) > 28000){    /* gave up waiting - do NOT tear the radio down */
+    if(lv_tick_elaps(g_scanwait_start) > 30500){    /* gave up waiting - do NOT tear the radio down */
         lv_timer_del(g_scanwait_timer); g_scanwait_timer = NULL;
         list_msg(bt_radio_on() ? "Bluetooth is starting up" : "Bluetooth is off");
     }
@@ -1527,13 +1985,11 @@ void bt_open(void){
         else     lv_obj_clear_state(g_sw, LV_STATE_CHECKED);
     }
     screen_show(SCR_BT);
-    /* bt_open is authoritative for this screen entry: cancel any in-flight bring-up observer (sw_cb's radio
-     * poll or a prior scanwait) BEFORE deciding a path, so none of the branches below can race a pending
-     * timer into a second start_scan() (e.g. reopen after the radio powered up but before g_radio_timer
-     * fired would otherwise scan here AND on the next poll tick). */
-    if(g_radio_timer){ lv_timer_del(g_radio_timer); g_radio_timer = NULL; }
     if(g_scanwait_timer){ lv_timer_del(g_scanwait_timer); g_scanwait_timer = NULL; }
-    if(bt_on()){                                   /* fully up -> scan immediately */
+    /* The explicit start keeps its timer and owns the scan when ready. */
+    if(bt_power_pending()){
+        list_msg_scanning();
+    } else if(bt_on()){                                   /* fully up -> scan immediately */
         bt_ensure_services(); bt_autoroute_start(); start_scan();
     } else if(want){                                /* on/coming up (e.g. just toggled from Quick Settings)
                                                      * -> poll until Powered, then scan. NON-destructive:
@@ -1542,7 +1998,6 @@ void bt_open(void){
                                                      * flaky bt_on() probe) can't kill a working controller. */
         list_msg_scanning();
         g_scanwait_start = lv_tick_get();
-        if(g_scanwait_timer) lv_timer_del(g_scanwait_timer);
         g_scanwait_timer = lv_timer_create(scanwait_poll_cb, 1000, NULL);
     } else {
         list_msg("Bluetooth is off");
@@ -1567,8 +2022,7 @@ void bt_event_deliver(unsigned topics){
     seen=revision;player=generation;receiver=rx;
     if(changed){bt_capture_drop_except(NULL);g_autoroute_wait=0;}
     if(g_ops_timer && (changed || (topics&UI_WAKE_BT)))bt_ops_cb(g_ops_timer);
-    int done;pthread_mutex_lock(&g_scan_mu);done=g_scan_done;pthread_mutex_unlock(&g_scan_mu);
-    if(done && g_scanpoll_timer && ui_screen_backlight_on())scanpoll_cb(g_scanpoll_timer);
+    if(ui_screen_backlight_on()) scan_deliver(0);
     if(watch && (changed || (topics&UI_WAKE_BT)))(void)bt_on();
     if(changed){
         dnui_radio();

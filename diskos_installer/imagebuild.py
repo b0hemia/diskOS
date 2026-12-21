@@ -20,7 +20,7 @@ import subprocess
 import sys
 import zipfile
 
-from . import bundle
+from . import boothook273, bundle
 from .buildfs import FileSystem, TreeFS, ArchiveFS, archive_extraction_fs
 from .pseudofs import Archive
 from .reporter import CLIReporter
@@ -39,16 +39,22 @@ PINNED_ROOTFS = {
     # V2.57: qualified 2026-09-28 on a real V2.57 Disc (installed-base probe x2, gate good/wrong-base/wrong-image,
     # production flash verified, first boot installed the embedded UI); fits the 768-block image.
     "257": ("111e4dd7ee3d7ff91ba7e61181690be7ffd22bd1bbd13ad513f5f015ffb302ae", 80596992),
+    # V2.73: FiiO published no ZIP; the image comes from FiiO's signed OTA set (otaset.py: our out-of-band file
+    # pins first, then the manifest signature under the stock key) and equals otaset_pins.IMAGES' rootfs entry.
+    # Fits the 768-block image. Disc qualification is still pending.
+    "273": ("a6d97396d265c9df9ae7fcedc23df34fd1b1f7da30f2e0100f887380007f0073", 81620992),
 }
 # Firmware versions diskOS has been flash-tested against. Others have DIFFERENT command-tag
 # meanings, so diskOS built on them can send wrong commands and misbehave/reboot.
 # v2.40's 88 MB rootfs needs IMG_SIZE=96 MB + the 768-block writer (see IMG_SIZE note).
-TESTED_FW = {"209", "228", "240", "257"}
-# Firmware diskOS may be INSTALLED on in this release: the four stock versions it supports. Only their exact
+TESTED_FW = {"209", "228", "240", "257", "273"}
+# Firmware diskOS may be INSTALLED on in this release: the stock versions it supports. Only their exact
 # pinned images are accepted (validate_stock_rootfs(..., allow_override=False) on install/build), and there is no
 # override. On the Disc the writer's base gate additionally proves the kernel + recovery are that version's.
 # TESTED_FW governs validation of saved stock images for restore.
-INSTALL_FW = {"209", "228", "240", "257"}
+INSTALL_FW = {"209", "228", "240", "257", "273"}
+# Bases whose first-boot hook is not built yet: build_image refuses them where the hook would be applied.
+HOOK_UNSUPPORTED = set()
 
 
 def require_installable(mver):
@@ -58,6 +64,16 @@ def require_installable(mver):
             f"firmware MAIN_OS_VER={mver or '?'} is not supported for installing diskOS (supported: "
             f"{', '.join('V' + v[0] + '.' + v[1:] for v in sorted(INSTALL_FW))}). Restoring stock is still supported.",
             code="E225")
+
+
+def require_hook_support(mver):
+    """Refuse a base whose boot hook does not exist yet (before any hook or fiio_init patching)."""
+    if mver in HOOK_UNSUPPORTED:
+        raise BuildError(f"V{mver[0]}.{mver[1:]} boot support not built yet: diskOS cannot be installed on this "
+                         "firmware in this build.", code="E269",
+                         action="use a build that supports V2.73, or keep the Disc on its current firmware")
+
+
 SQUASH_MAGIC = b"hsqs"
 
 
@@ -102,6 +118,8 @@ def _validate_stock_version(stock_squashfs, prod, mver, rep, allow_override):
     import hashlib
     # allow_override=False (install/build of this release): the pin is absolute - the override may only ever
     # relax validation of a saved stock image being RESTORED, never what diskOS gets built on or installed onto.
+    # V2.73 is pinned absolutely too: its bytes only ever come from the signed OTA set, so no override relaxes it.
+    allow_override = allow_override and mver != "273"
     override = allow_override and os.environ.get("DISKOS_ALLOW_UNTESTED_FW") == "1"
     if prod != "SNOWSKY_DISC":
         raise BuildError(f"not a Snowsky Disc rootfs (PRODUCT={prod!r})", code="E220")
@@ -177,11 +195,15 @@ def _safe_extract_member(zf, member, dest_root):
 _OTA_KEY = "fo123"
 
 
+def _pbkdf2_sha256(password, salt, iterations, dklen):
+    import hashlib
+    return hashlib.pbkdf2_hmac("sha256", password, salt, iterations, dklen)
+
+
 def _openssl_aes_decrypt(data, password):
     """Replicate `openssl enc -d -aes-256-cbc -pbkdf2 -k <password>`:
     'Salted__' + 8-byte salt header, PBKDF2-HMAC-SHA256 (10000 iters) -> 32B key +
     16B IV, AES-256-CBC, PKCS7 padding."""
-    import hashlib
     from Crypto.Cipher import AES  # pycryptodome (bundled)
     if data[:8] != b"Salted__":
         raise BuildError("encrypted blob missing openssl 'Salted__' header (not a FiiO OTA chunk?)", code="E211")
@@ -189,7 +211,7 @@ def _openssl_aes_decrypt(data, password):
     ct = data[16:]
     if len(ct) == 0 or len(ct) % 16 != 0:
         raise BuildError("encrypted blob has bad length (truncated chunk?)", code="E211")
-    keyiv = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 10000, 48)
+    keyiv = _pbkdf2_sha256(password.encode(), salt, 10000, 48)
     pt = AES.new(keyiv[:32], AES.MODE_CBC, keyiv[32:48]).decrypt(ct)
     pad = pt[-1] if pt else 0
     if pad < 1 or pad > 16 or pt[-pad:] != bytes([pad]) * pad:
@@ -249,10 +271,19 @@ def extract_stock_rootfs(fw_zip, out_squashfs, workdir, rep=None):
                          "main-OS firmware?", code="E210")
     if len(mans) > 1:
         raise BuildError(f"{len(mans)} main_os manifests in this zip - ambiguous, aborting.", code="E210")
-    man_enc = mans[0]
-    ota_dir = os.path.dirname(man_enc)
+    ota_dir = os.path.dirname(mans[0])
     rep.log(f"OTA dir: {os.path.relpath(ota_dir, ex)}")
+    return extract_rootfs_from_ota_dir(ota_dir, out_squashfs, workdir, rep)
 
+
+def extract_rootfs_from_ota_dir(ota_dir, out_squashfs, workdir, rep=None):
+    """The main_os/ota_v* step shared by the ZIP path (extract_stock_rootfs) and the OTA-set path
+    (otaset.stock_rootfs): decrypt ota_update.in.enc, take its rootfs entry, decrypt + concatenate the
+    contiguous <img>.NNNN.*.enc chunks, check the manifest size and squashfs magic. out_squashfs is written
+    only after those pass. The version pin is the caller's next step (validate_stock_rootfs)."""
+    import glob
+    rep = rep or CLIReporter()
+    man_enc = os.path.join(ota_dir, "ota_update.in.enc")
     manifest = _openssl_aes_decrypt(open(man_enc, "rb").read(), _OTA_KEY).decode("utf-8", "ignore")
     img_name, img_size = _parse_rootfs_manifest(manifest)
     if not img_name:
@@ -305,6 +336,98 @@ def extract_stock_rootfs(fw_zip, out_squashfs, workdir, rep=None):
     return out_squashfs
 
 
+_RECOVERY_MANIFEST = re.compile(r"(?:^|/)recovery/ota_v[^/]+/ota_update\.in\.enc$")
+_CHUNK_CAP = 64 * (1 << 20)        # one encrypted OTA chunk or manifest file, at most
+
+
+def _parse_ota_images(text):
+    """The decrypted ota_update.in as {img_type: {key: value}} (each img_type= line starts a block)."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("img_type="):
+            cur = out.setdefault(line.split("=", 1)[1], {})
+        elif cur is not None and "=" in line:
+            k, v = line.split("=", 1)
+            cur[k] = v
+    return out
+
+
+def extract_recovery_rootfs(fw_zip, mver, out_path):
+    """Issue #40 reference: the exact recovery rootfs of FiiO's firmware `mver`, reassembled from the official update
+    zip's recovery/ota_v*/ chunks and written to `out_path` only when its size and SHA-256 equal the catalogue entry
+    (basegate.CATALOGUE[mver]["recovery_rootfs"]). The chunk chain is picked by the manifest's file digest, the way
+    the catalogue itself was built (tools/base_catalogue.py): <name>.0000.<file sha>.enc, then <name>.NNNN.<h>.enc for
+    each h listed in ota_sha256_<name>.<file sha>.enc. Some packages (V2.28, V2.40) carry a second chunk set of
+    another build under the same names and indices, so ordering by index alone cannot assemble them. Members are read
+    straight from the zip (nothing extracted), with the same entry-count and size bounds as extract_stock_rootfs.
+    Raises BuildError on anything else."""
+    import hashlib
+    from . import basegate
+    want_len, want_sha = basegate.CATALOGUE[mver]["recovery_rootfs"]
+    if not zipfile.is_zipfile(fw_zip):
+        raise BuildError(f"not a zip archive: {fw_zip}", code="E201")
+    with zipfile.ZipFile(fw_zip) as zf:
+        infos = zf.infolist()
+        if len(infos) > 20000:
+            raise BuildError("zip has an implausible number of entries - refusing.", code="E202")
+        if sum(m.file_size for m in infos) > 4 * (1 << 30):
+            raise BuildError("zip expands beyond 4 GiB - refusing (possible zip bomb)", code="E202")
+        files = {m.filename: m for m in infos if not m.is_dir()}
+        mans = sorted(n for n in files if _RECOVERY_MANIFEST.search(n))
+        if len(mans) != 1:
+            raise BuildError(f"{len(mans)} recovery OTA manifests in this zip (need exactly one)", code="E214")
+        folder = mans[0][:-len("ota_update.in.enc")]
+
+        def member(name):
+            m = files.get(folder + name)
+            if m is None:
+                return None
+            if m.file_size > _CHUNK_CAP:
+                raise BuildError(f"recovery OTA member {name} is implausibly large - refusing.", code="E202")
+            with zf.open(m) as f:
+                data = f.read(_CHUNK_CAP + 1)
+            if len(data) > _CHUNK_CAP:
+                raise BuildError(f"recovery OTA member {name} is implausibly large - refusing.", code="E202")
+            return data
+
+        img = _parse_ota_images(_openssl_aes_decrypt(member("ota_update.in.enc"), _OTA_KEY)
+                                .decode("utf-8", "ignore")).get("rootfs") or {}
+        name, size, sha = img.get("img_name", ""), img.get("img_size", ""), img.get("img_sha256", "").lower()
+        if (name != os.path.basename(name) or name in ("", ".", "..") or "/" in name or "\\" in name
+                or not size.isdigit() or not re.fullmatch(r"[0-9a-f]{64}", sha)):
+            raise BuildError("the recovery OTA manifest has no usable rootfs entry", code="E214")
+        if int(size) != want_len or sha != want_sha:
+            raise BuildError(f"this zip's recovery system is not FiiO {basegate.CATALOGUE[mver]['name']}'s",
+                             code="E215", action="use the official firmware zip of the version on the Disc")
+        first = member(f"{name}.0000.{sha}.enc")
+        if first is None:
+            raise BuildError("the recovery rootfs's first chunk is missing from this zip", code="E214")
+        parts = [_openssl_aes_decrypt(first, _OTA_KEY)]
+        listing = member(f"ota_sha256_{name}.{sha}.enc")
+        hashes = ([h for h in _openssl_aes_decrypt(listing, _OTA_KEY).decode("ascii", "ignore").split()
+                   if re.fullmatch(r"[0-9a-f]{64}", h)] if listing is not None else [])
+        total, i = len(parts[0]), 1
+        for h in hashes:
+            data = member(f"{name}.{i:04d}.{h}.enc")
+            if data is None:
+                break                         # the list may end with a hash that is not a following chunk
+            parts.append(_openssl_aes_decrypt(data, _OTA_KEY))
+            total += len(parts[-1])
+            i += 1
+            if total > want_len:
+                break
+    blob = b"".join(parts)
+    if len(blob) != want_len or hashlib.sha256(blob).hexdigest() != want_sha:
+        raise BuildError(f"the reassembled recovery rootfs is not FiiO {basegate.CATALOGUE[mver]['name']}'s "
+                         f"({len(blob)} bytes)", code="E216", action="use the official, complete firmware zip")
+    tmp = out_path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(blob)
+    os.replace(tmp, out_path)
+    return out_path
+
+
 def _parse_rootfs_manifest(text):
     """From the decrypted ota_update.in, return (img_name, img_size) for the block
     whose img_type=rootfs (mirrors the awk in extract_stock_rootfs.sh)."""
@@ -341,19 +464,16 @@ _LAUNCH = _OLD_IF + "\n    /usr/data/mq_ui &"
 # bytes it hashed into a private in-RAM file and execs that (closes the verify-then-exec race); walks trial -> good ->
 # good.prev -> flashed -> stock in-process. Source: src/launcher/diskos_launch.c (build/build-launcher.sh).
 #
-# NO CHANGE FOR USERS WHO NEVER UPDATE: the boot path they run is exactly the v1.1.3 one (`/usr/data/mq_ui &` in the
-# hook). The launcher is used only when S97 selected a signed, non-flashed build for THIS boot (BUILD=trial|good|prev
-# in /tmp/.diskos_run, which S97 writes before the hook runs). The OTA additions are two clearly delimited pieces
-# (helpers, and one extra leading branch); removing them and turning that branch's `elif` back into `if` gives the
-# v1.1.3 hook byte for byte.
+# The initial flashed launch still uses /usr/data/mq_ui. The OTA launcher is used only when S97 selected a signed,
+# non-flashed build for this boot (BUILD=trial|good|prev in /tmp/.diskos_run).
 _LAUNCHER = "/opt/diskos/bin/diskos-launch"
 _LAUNCH_RUN = _LAUNCHER + " /usr/data/mq_ui"
 _LAUNCH_CMD = "diskos_ui_start &"
 _WATCH_NAMES = 'PROCESS_MQ_UI="mq_ui"; PROCESS_MQ_PLAYER="mq_player"'
-_NORMAL_RUN_SECS = 30           # a UI that ran this long is left to the stock watchdog when it exits
+_NORMAL_RUN_SECS = 30           # retail recovery requires a clean exit after this long to reset the count
 _HASH_BOUND_SECS = 10           # the flashed-UI hash check in the fallback must finish by then, else stock starts
 _STARTUP_BOUND_SECS = 15        # the OTA launch must have produced a running diskOS UI by then, else the supervisor acts
-_OTA_HELPERS_BEGIN = "# --- diskOS OTA helpers (used only when S97 selected a signed non-flashed build) ---\n"
+_OTA_HELPERS_BEGIN = "# --- diskOS OTA startup and flashed UI verification ---\n"
 _OTA_HELPERS_END = "# --- end OTA helpers ---\n"
 _OTA_BRANCH_BEGIN = "# --- OTA branch: only when S97 selected a signed non-flashed build for this boot ---\n"
 _OTA_BRANCH_END = "# --- end OTA branch ---\n"
@@ -369,10 +489,10 @@ _OTA_HELPERS = (
     # itself; if it has NOT produced a running diskOS UI (its watcher writes /tmp/.diskos_launched only after a
     # successful exec) within the bound, and it is not already the stock UI, the supervisor REVOKES the launch token
     # (the launcher checks it right before every exec), kills only the launcher WITHOUT waiting for it (a process in
-    # uninterruptible I/O may not die at once), and starts the fallback immediately: the READ-ONLY flashed diskOS if it
-    # matches the RO manifest, else the stock UI. Nothing here touches mq_player or /usr/data/mq_ui.
+    # uninterruptible I/O may not die at once). The retail supervisor then owns recovery. The debug path
+    # retains the original flashed/stock fallback. Nothing here touches mq_player or /usr/data/mq_ui.
     # The manifest read and the hash run in a background subshell with a hard deadline and are NEVER waited for: a
-    # stalled read means "not verified" and the caller launches stock at once.
+    # stalled read means "not verified" and the caller launches stock.
     "diskos_flashed_ok() {\n"
     "    rm -f /tmp/.diskos_flashed_chk /tmp/.diskos_flashed_chk.tmp\n"
     "    (\n"
@@ -413,6 +533,8 @@ _OTA_HELPERS = (
     "    fi\n"
     "    [ \"$_k\" = 0 ] && wait \"$_lp\" 2>/dev/null\n"
     "    rm -f /tmp/.diskos_launch_token\n"
+    # The retail UI owner takes over here, after the whole launcher job has ended.
+    "    [ \"$COREDUMP_FLAG\" = 0 ] && return 0\n"
     "    _u1=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)\n"
     "    [ \"$_k\" = 0 ] && [ \"$((_u1 - _u0))\" -ge " + str(_NORMAL_RUN_SECS) + " ] && return 0\n"
     "    if diskos_flashed_ok; then\n"
@@ -424,6 +546,52 @@ _OTA_HELPERS = (
     "}\n" +
     _OTA_HELPERS_END
 )
+# Keep the waiting shells as fiio_init.sh (including its forked player and OTA jobs).
+# The stock player powers off by killing that name before it kills mq_ui. The UI's
+# Restart calls reboot while both children are still running.
+_RECOVERY = """diskos_supervise() {
+    sleep 2
+    if [ "$COREDUMP_FLAG" != 0 ]; then
+        /usr/data/mq_player &
+        return
+    fi
+    (
+        /usr/data/mq_player &
+        wait "$!"
+        # The cold-boot wrapper can take 20 s before exec, longer than the armed
+        # player watchdog. Fast recovery inherits the rootfs guard and stock
+        # library path. The surviving UI's SD verdict is pinned to the old PID.
+        while :; do
+            sleep 1
+            /usr/bin/mq_player &
+            wait "$!"
+        done
+    ) &
+    wait "$1"
+    # Only verified read-only diskOS is retried. After two failed attempts (or a
+    # failed verification), stay with stock UI for the rest of the boot.
+    _retries=0
+    while [ "$_retries" -lt 2 ]; do
+        sleep 2
+        diskos_flashed_ok || break
+        _started=$(cut -d. -f1 /proc/uptime)
+        PATH=/opt/diskos:$PATH mq_ui &
+        _status=0
+        wait "$!" || _status=$?
+        _ended=$(cut -d. -f1 /proc/uptime)
+        if [ "$_status" -eq 0 ] && [ "$((_ended - _started))" -ge %d ]; then
+            _retries=0
+        else
+            _retries=$((_retries + 1))
+        fi
+    done
+    while :; do
+        mq_ui &
+        wait "$!"
+        sleep 2
+    done
+}
+""" % _NORMAL_RUN_SECS
 _GUARD_PATH_LINE = "export PATH=/opt/diskos/bin:$PATH"
 # S96 writes exactly "diskos\n" or "stock\n". Only a POSITIVE record launches diskOS: missing, partial or
 # malformed (selector hung, crashed, timed out or never ran) means stock. The record is read ONLY through
@@ -451,7 +619,7 @@ _OTA_BRANCH = (
     _OTA_BRANCH_BEGIN +
     _IF_LINE + " && diskos_ota_build; then\n"
     "    " + _WATCH_NAMES + "\n"
-    "    " + _LAUNCH_CMD + "\n    sleep 2\n    /usr/data/mq_player &\n" +
+    "    " + _LAUNCH_CMD + "\n    diskos_supervise \"$!\"\n" +
     _OTA_BRANCH_END
 )
 # Naming runs after selection/install and before the one initial Avahi start.
@@ -487,7 +655,7 @@ _BLOCK = (
     "# operands. Exported HERE (before any launch) so the initial launch, BOTH watchdog respawn\n"
     "# branches and the stock fallback all inherit it.\n"
     + _GUARD_PATH_LINE + "\n" + _NAMES_PATH
-    + _OTA_HELPERS +
+    + _OTA_HELPERS + _RECOVERY +
     "# READINESS GATE: /tmp/.diskos_ready is written by S97 only when it COMPLETED and left a verified\n"
     "# override in place. It is on tmpfs, so it means 'this boot'. Requiring it means a first-boot hook\n"
     "# that hung, was killed, or could not quarantine a bad install falls back to STOCK - the decision no\n"
@@ -499,7 +667,7 @@ _BLOCK = (
     "el" + _IF_LINE + "; then\n"
     "    # diskOS override: run our UI + the player from /usr/data (persists across\n"
     "    # rootfs flashes).  Falls back to the stock rootfs binaries if either is absent.\n"
-    "    /usr/data/mq_ui &\n    sleep 2\n    /usr/data/mq_player &\n"
+    "    /usr/data/mq_ui &\n    diskos_supervise \"$!\"\n"
     # The stock hook has a SECOND launch site: when its coredump flag is set it runs the /usr/data
     # binaries directly. On a diskOS device those are ours, so that branch was a way to launch diskOS
     # with the readiness gate bypassed entirely. It keeps its original meaning (launch from /usr/data)
@@ -528,7 +696,8 @@ _USR_DATA_ALLOWED = (
 
 
 def _validate_boot_hook(fi):
-    """Sanity-check a PATCHED fiio_init.sh (bytes or str). Raises BuildError (E232).
+    """Sanity-check a PATCHED fiio_init.sh (bytes or str). Raises BuildError (E232). V2.57-era hook only;
+    the V2.73 hook is proven by boothook273.validate (see _check_boot_script_output).
 
     This is NOT the safety proof and does not claim to establish shell control flow. The guarantee is:
     _patch_fiio_init only ever patches the one pinned stock script (KNOWN_FIIO_INIT_SHA256, raw bytes), and
@@ -574,14 +743,14 @@ def _validate_boot_hook(fi):
     in_fn = False
     for i, ln in enumerate(lines):
         st = ln.strip()
-        if st in ("diskos_ui_start() {", "diskos_ota_build() {"):
+        if st in ("diskos_ui_start() {", "diskos_ota_build() {", "diskos_supervise() {"):
             in_fn = True
             continue
         if in_fn:
             in_fn = st != "}"
             continue                  # the function body is the checked launcher call itself; its CALL sites are gated below
         if st.startswith("#") or not (st.startswith("/usr/data/mq_ui") or st.startswith("/usr/data/mq_player")
-                                      or st.startswith("diskos_ui_start")):
+                                      or st.startswith("diskos_ui_start") or st.startswith("diskos_supervise")):
             continue
         launches += 1
         cond = None
@@ -617,16 +786,31 @@ def _check_decision_file(path, payload_path, name, fs=None, mode=0o755):
 def _check_boot_script_output(actual, expected):
     """The output-image check for the boot script, on RAW BYTES: sanity checks, then exact equality with
     the bytes the build wrote (which _patch_fiio_init only ever derives from the one pinned script)."""
-    _validate_boot_hook(actual)
+    if boothook273.BEGIN.encode() in bytes(actual):
+        try:
+            boothook273.validate(actual)
+        except BuildError as exc:
+            raise BuildError("repacked image: fiio_init.sh " + str(exc) + " - do NOT flash", code="E232") from exc
+    else:
+        _validate_boot_hook(actual)
     if actual != expected:
         raise BuildError("repacked image: fiio_init.sh differs from the patched script the build wrote - "
                          "do NOT flash", code="E232")
 
 
-def _patched_boot_bytes(raw):
-    """Derive the boot hook from pinned raw bytes, independent of storage."""
+def _patched_boot_bytes(raw, base_ver=None):
+    """Derive the boot hook from pinned raw bytes, independent of storage. The stock script's exact sha256
+    picks the hook: the V2.57-era pin -> the original hook, the V2.73 pin -> boothook273. When base_ver is given
+    it must agree with the script (V2.73 base <-> V2.73 script), else E270."""
     import hashlib
     sha = hashlib.sha256(raw).hexdigest()
+    if base_ver is not None and (base_ver == "273") != (sha == boothook273.KNOWN_FIIO_INIT_273_SHA256):
+        raise BuildError(f"fiio_init.sh (sha256 {sha[:12]}...) does not belong to base firmware "
+                         f"V{base_ver[0]}.{base_ver[1:]} - refusing to patch.", code="E270")
+    if sha == boothook273.KNOWN_FIIO_INIT_273_SHA256:
+        # Packet 2b items the V2.57 hook has and this one lacks (OTA launcher branch, names PATH, supervisor)
+        # are not applied for 273; the V2.57-only checks are skipped via _check_boot_script_output.
+        return boothook273.patch(raw)
     if sha not in KNOWN_FIIO_INIT_SHA256:
         raise BuildError(f"fiio_init.sh (sha256 {sha[:12]}...) is not the stock boot script the diskOS boot "
                          "hook was built and tested against - refusing to patch this firmware.", code="E223")
@@ -640,7 +824,10 @@ def _patched_boot_bytes(raw):
             f"{'not found' if n == 0 else 'ambiguous'} in fiio_init.sh - "
             "incompatible firmware boot structure; do not ship this base untested.", code="E223")
     i = s.index(_LAUNCH)
-    s = s[:i] + _BLOCK + s[i + len(_OLD_IF):]
+    launch_body, stock_else, stock_body = s[i + len(_OLD_IF):].partition("\nelse\n")
+    s = (s[:i] + "unset DISKOS_STOCK_WATCHDOG\n" + _BLOCK
+         + launch_body + stock_else
+         + ("    export DISKOS_STOCK_WATCHDOG=1\n" if stock_else else "") + stock_body)
     return s.encode("utf-8")
 
 
@@ -662,7 +849,7 @@ def _patch_fiio_init(path, rep):
 OTA_DIR = "etc/diskos-ota"
 DEFAULT_MIN_KEY_EPOCH = 1
 # Match the UI release epoch shipped by this installer.
-DEFAULT_MIN_UI_EPOCH = 8
+DEFAULT_MIN_UI_EPOCH = 9
 _P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")   # SubjectPublicKeyInfo, id-ecPublicKey/prime256v1, uncompressed point
 _OTA_FILES = (("root.pub.pem", 0o644), ("epochs", 0o644), ("diskos-verify.sh", 0o644))
 
@@ -1144,8 +1331,15 @@ def _export_archive(sq_path, unsq, spool_root, code="E232"):
                      msys_paths=(5, 6), capture_output=True, text=True, timeout=300)
             if r.returncode:
                 raise ValueError(f"unsquashfs rc={r.returncode}: {(r.stderr or '').strip()[:200]}")
-            source = stack.enter_context(open(pf, "rb"))
-            archive = stack.enter_context(Archive(source))
+            # The export itself becomes the archive's store (no second copy); it is closed
+            # before the temporary directory is removed.
+            try:
+                store = open(pf, "r+b")
+            except PermissionError:  # readable but not writable: keep a private copy as before
+                with open(pf, "rb") as source:
+                    archive = stack.enter_context(Archive(source))
+            else:
+                archive = stack.enter_context(Archive.adopt(store))
             for e in archive.entries.values():
                 if e[0] == b"R":
                     for _ in archive.chunks(e[6], e[5]):
@@ -1356,7 +1550,7 @@ def _check_flash_id(flash_id, code):
         raise BuildError("internal: flash identity must be 32 lowercase hex digits plus LF", code=code)
 
 
-def edit_image(fs, ui_binary, variant, ota_cfg, rep=None, flash_id=None):
+def edit_image(fs, ui_binary, variant, ota_cfg, rep=None, flash_id=None, base_ver=None):
     """The single image edit phase. Paths are image bytes, never host paths."""
     import hashlib, time
     if variant not in ("public", "dev"):
@@ -1368,7 +1562,7 @@ def edit_image(fs, ui_binary, variant, ota_cfg, rep=None, flash_id=None):
         fs.replace_file(identity, flash_id, 0o644)
         boot = b"usr/project/fiio_init.sh"
         _edit_within(fs, boot)
-        patched = _patched_boot_bytes(fs.read_bytes(boot))
+        patched = _patched_boot_bytes(fs.read_bytes(boot), base_ver)
         fs.replace_file(fs.resolve(boot), patched)
         for rel, name in _BOOT_DECISION_FILES + _NAMES_FILES:
             _edit_install(fs, bundle.data(name), rel.encode("ascii"), 0o755)
@@ -1463,14 +1657,16 @@ def build_image(stock_squashfs, ui_binary, variant, out_bin, workdir, rep=None, 
             raise BuildError(f"unsquashfs failed: {r.stderr.strip()[:400]}", code="E230")
 
         rep.status("[2/6] validating base is a Snowsky Disc rootfs")
-        require_installable(validate_stock_rootfs(stock_squashfs, rep, allow_override=False))   # exact pin, then policy
+        mver = validate_stock_rootfs(stock_squashfs, rep, allow_override=False)   # exact pin, then policy
+        require_installable(mver)
 
         rep.status("[3/6] validating the diskOS UI binary")
         _validate_ui_elf(ui_binary)
+        require_hook_support(mver)
 
         rep.status("[4/6] patching fiio_init.sh + installing first-boot hook")
         patched_fiio_init, busybox_sha, ui_sha, ui_sz = edit_image(
-            TreeFS(rf), ui_binary, variant, ota_cfg, rep, flash_id=flash_id)
+            TreeFS(rf), ui_binary, variant, ota_cfg, rep, flash_id=flash_id, base_ver=mver)
 
         rep.status("[5/6] repacking squashfs (stock params: lzo, -b 131072)")
         out_sq = os.path.join(workdir, "out.squashfs")
@@ -1511,14 +1707,17 @@ def _build_archive_image(stock, ui, variant, out_bin, workdir, rep, ota_cfg, mks
     check_archive_squashfs_tools(mksq, unsq, workdir, rep)
     rep.status("[1/6] unpacking stock rootfs")
     rep.status("[2/6] validating base is a Snowsky Disc rootfs")
-    require_installable(validate_stock_archive(stock, unsq, workdir, rep, allow_override=False))
+    mver = validate_stock_archive(stock, unsq, workdir, rep, allow_override=False)
+    require_installable(mver)
     rep.status("[3/6] validating the diskOS UI binary")
     _validate_ui_elf(ui)
+    require_hook_support(mver)
     with _export_archive(stock, unsq, workdir, code="E230") as archive:
         rep.status("[4/6] patching fiio_init.sh + installing first-boot hook")
         try:
             patched, bb_sha, ui_sha, ui_sz = edit_image(
-                archive_extraction_fs(archive), ui, variant, ota_cfg, rep, flash_id=flash_id)
+                archive_extraction_fs(archive), ui, variant, ota_cfg, rep,
+                flash_id=flash_id, base_ver=mver)
         except OSError as exc:
             raise BuildError(f"archive edit failed: {exc}", code="E230") from exc
         rep.status("[5/6] repacking squashfs (stock params: lzo, -b 131072)")
@@ -1536,6 +1735,10 @@ def _build_archive_image(stock, ui, variant, out_bin, workdir, rep, ota_cfg, mks
                              msys_paths=(1, 2, 4), capture_output=True, text=True, timeout=600)
                     if r.returncode:
                         raise ValueError(f"mksquashfs failed: {(r.stderr or '').strip()[:400]}")
+                    # Packed; the intended archive is still held for the comparison. If the file
+                    # cannot be removed yet, the temporary directory's cleanup removes it later.
+                    with contextlib.suppress(PermissionError):
+                        os.unlink(pf)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     raise BuildError(f"archive repack failed: {exc}", code="E230") from exc
                 validate_archive_output(sq, unsq, ui_sha, ui_sz, workdir, bb_sha, patched,
@@ -1556,8 +1759,11 @@ def _build_archive_image(stock, ui, variant, out_bin, workdir, rep, ota_cfg, mks
             # temp workspace creation/cleanup; coded stage errors pass through unchanged
             raise BuildError(f"archive repack workspace failed: {exc}", code="E230") from exc
     try:
+        digest = hashlib.md5()
         with open(out_bin, "rb") as source:
-            md5 = hashlib.md5(source.read()).hexdigest()
+            while block := source.read(1 << 20):
+                digest.update(block)
+        md5 = digest.hexdigest()
     except OSError as exc:
         raise BuildError(f"built image could not be read back: {exc}", code="E230") from exc
     rep.ok(f"image built: {out_bin} ({os.path.getsize(out_bin)} bytes) md5={md5}")

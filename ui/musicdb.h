@@ -3,6 +3,7 @@
 #ifndef MUSICDB_H
 #define MUSICDB_H
 #include "track_path.h"
+#include <stdint.h>
 
 #define MDB_MAX_SONGS   1500
 #define MDB_MAX_GROUPS  600
@@ -41,6 +42,7 @@ typedef struct {
     /* The stock sort codes stored on the row (mdb_load only; 0 when the schema has none): the Artists/Albums/Genres lists
      * order by these exactly as the player's own queries do, so non-Latin names land where stock puts them. */
     int  code_artist, code_album, code_genre, code_group;   /* ARTIST_CODE / ALBUM_CODE / GENRE_CODE / album-artist-or-artist code */
+    int  genre_whole;       /* mdb_load only: genre holds the whole stored GENRE (no ';', it fitted), so code_genre is its own code */
 } mdb_song_t;
 
 /* Load the whole library once (one sqlite3 call). Safe to call repeatedly;
@@ -48,13 +50,22 @@ typedef struct {
 int mdb_load(void);
 int mdb_refresh_external(void); /* requested UI-thread check; 1 if catalogue changed */
 int mdb_catalog_changed(void); /* last successful replacement changed catalogue */
+void mdb_set_before_catalog_replace(void (*before_replace)(void));
+uint64_t mdb_catalog_generation(void); /* changes with the published song and sort data */
 int mdb_load_failed(void);   /* 1 if the last mdb_load hit a DB error (BUSY/IOERR/OOM), not just empty */
 
 int               mdb_song_count(void);
 const mdb_song_t *mdb_song(int i);
 /* On-demand absolute file path for a song ID (queries the DB). 1 on success. */
 int               mdb_song_path(int id, char *out, int cap); /* 1 found, 0 absent, -1 retry (output kept) */
-int               mdb_song_id_by_path(const char *path);   /* SONG.ID; 0 if not indexed, -1 if read failed */
+int               mdb_song_id_by_path(const char *path);   /* one plain SONG.ID; 0 if absent/ambiguous, -1 on read failure */
+typedef struct mdb_cue_backing {
+    int id, track_null, offset_null;
+    int64_t track, offset;
+} mdb_cue_backing_t;
+int mdb_folder_cue_backings(const char *dir,
+    void (*match)(void *, const char *, const mdb_cue_backing_t *), void *ctx);
+int mdb_cue_backing_id(const char *path, const mdb_cue_backing_t *backing);
 /* On-demand ALBUM for a song ID. 1 if a non-empty album was found. */
 int               mdb_song_album(int id, char *out, int cap);
 int               mdb_song_meta_by_path(const char *path, char *album, int acap, char *artist, int arcap); /* 1 found, 0 absent, -1 retry (outputs kept) */
@@ -77,8 +88,8 @@ typedef struct {
     char album[MDB_STR];   /* raw ALBUM (never NULL/empty for a keyed album) */
 } mdb_album_key_t;
 typedef struct {
-    int  list_type;        /* 3 = stock album queue, 7 = stock artist+album queue, 5 = exact reserved-slot queue */
-    char name[2*MDB_STR + 40];   /* the 0100 payload for types 3/7 */
+    int  list_type;        /* 2 artist, 3 album, 7 artist+album, 8 genre+album, 10 genre (stock queues); 5 = exact reserved-slot queue */
+    char name[2*MDB_STR + 40];   /* the 0100 payload for the stock types */
     int *ids; int count;   /* the queue, in the exact order the player will play it (malloc'd: mdb_plan_free) */
 } mdb_plan_t;
 int  mdb_album_keys(mdb_album_key_t *keys, int *counts, int *rep_ids, int cap);   /* all keyed albums, by name */
@@ -106,10 +117,11 @@ int  mdb_subtrack_plan(const char *const *paths, int npaths, mdb_plan_t *plan); 
 /* Up Next: the player's live queue from the current song on (read-only; the stock player owns it).
  * Sequential/repeat modes play LIST_SONG_0 in ID order; shuffle plays LIST_SONG_3 in ID order, whose POS_ID is
  * the LIST_SONG_0.ID it plays. The current song is found by the a2 pos_id (a LIST_SONG_0.ID). Every row carries
- * its 1-based position in LIST_SONG_0 ID order - what a type-0 jump takes, in shuffle too (device-verified). */
+ * its LIST_SONG_0.ID, which a type-0 jump takes (START = ID - 1, in shuffle too), and its 1-based position in ID
+ * order. The two agree only while the IDs have no gaps; the position is kept for the stale-view re-check. */
 typedef struct {
-    int  base_id;            /* LIST_SONG_0.ID */
-    int  ord;                /* 1-based position in LIST_SONG_0 ID order (the type-0 jump index + 1) */
+    int  base_id;            /* LIST_SONG_0.ID (the type-0 jump START + 1) */
+    int  ord;                /* 1-based position in LIST_SONG_0 ID order */
     int  dur_ms;
     char title[MDB_STR];     /* TITLE, else the file NAME */
     char artist[MDB_STR];
@@ -142,7 +154,7 @@ int  mdb_queue_rows(const int *ids, int n, mdb_qrow_t *out, unsigned char *flags
 /* Cast selection source (read-only; nothing here writes or takes a reserved slot). mdb_list_song_ids: the SONG.IDs of stock
  * list type 1/2/3/10 (+ name) or 8 (the {"style","album"} payload) in the player's queue order; returns the full count (ids
  * written up to cap), -1 on error or an unsupported type. Plans need no helper (ui_play_plan: plan->ids); favourites
- * use mdb_favorite_ids (an 836-byte mdb_song_t per row is too much for a long list). mdb_song_rows: display rows for SONG.IDs (album included),
+ * use mdb_favorite_ids (an 840-byte mdb_song_t per row is too much for a long list). mdb_song_rows: display rows for SONG.IDs (album included),
  * flags bit0 = IS_CUE, bit1 = IS_ISO; out may be NULL for a flags-only check. Returns n, MDB_UPNEXT_NOTFOUND if any id is gone,
  * or _ERROR/_BUSY. */
 typedef struct {
@@ -153,6 +165,16 @@ typedef struct {
     char path[TRACK_PATH_MAX];
 } mdb_srow_t;
 int  mdb_list_song_ids(int list_type, const char *name, int *ids, int cap);
+/* Does the live queue (LIST_SONG_0, in ID order) match, in one snapshot, what a 0100 build of (list_type, name) writes:
+ * the same SONG rows (PATH, TRACK, IS_CUE, IS_ISO, OFFSET) in the player's order (language-aware), with the SONG_TYPE that
+ * build writes? A match says the snapshot looks like that build, not which of two identical requests made it (main.c
+ * qscope keeps track of that). Types 2, 3, 7, 8 and 10 only. 1 = yes, 0 = no, -1 = can't tell (DB busy or missing, a
+ * malformed name, the Artist or language setting unreadable, or a type whose rows are not a SONG query, e.g. 4 folder).
+ * Read-only, never waits on the player's lock. Up Next's Play Through Folders proof. */
+int  mdb_queue_is_list(int list_type, const char *name);
+/* The same check for the queue BEFORE a send: 0 only when the queue holds one known SONG_TYPE other than the one this
+ * build writes (else -1), so a later match can only come from a build that changed the marker. */
+int  mdb_queue_before_list(int list_type, const char *name);
 int  mdb_song_rows(const int *ids, int n, mdb_srow_t *out, unsigned char *flags);
 /* Cast playlist source (slice 14g). A playlist occurrence is a CUSTOM_PLAYLIST row (its ID), NOT a SONG row: a playlist can name a path the library
  * does not have. mdb_playlist_rows: the CUSTOM_PLAYLIST.IDs of playlist pid in the Playlist screen's own order (ORDER BY ID, as mdb_playlist_songs),
@@ -192,6 +214,7 @@ int  mdb_book_save(const char *key, const char *member_path, long position_ms, i
 int  mdb_reserved_slot_set(const char *path);  /* set the reserved list_type-5 slot (seq 0) to this single path for isolated audiobook playback; 1=ok */
 int  mdb_reserved_slot_set_playlist(long pid);  /* set the reserved slot (seq 0) to a user playlist's members for isolated playlist playback; returns member count, 0=fail/empty */
 int  mdb_reserved_slot_player_pos(long pid, int row);   /* player's slot position of display row `row` (1-based); 0 = unknown */
+int  mdb_reserved_slot_start_playlist(long pid, long long occurrence);   /* set the slot as above and return the player's slot position of that membership row in the same transaction; 0 = fail/gone/unknown */
 int  mdb_migrate_books(void);                   /* move any .m4b out of music stores into BOOKS; 1=clean/done, 0=failed (retry) */
 char mdb_browse_bucket(int kind, const char *name); /* 1 artist in current mode, 2 album; shared by list/wall */
 char mdb_album_bucket(int row); /* Albums/Album Wall row, in mdb_albums order */
@@ -207,12 +230,16 @@ int  mdb_album_songs(const char *album, const mdb_song_t **out, int cap);
 int  mdb_album_track_ids(const char *album, int *ids, int cap);   /* unsorted IDs, no DB sort (cover lookup) */
 int  mdb_artist_songs(const char *artist, const mdb_song_t **out, int cap);
 int  mdb_genre_songs(const char *genre, const mdb_song_t **out, int cap);
+/* Genres are ';'-separated tokens of the stored GENRE (trimmed, case-insensitive, empty ones skipped); the stored value is
+ * never changed. The play plan for one Genres row: type 10 (the player's genre queue) only when it holds exactly the
+ * shown songs in the shown order, else the exact reserved-slot queue (type 5). 1 = built (caller frees). */
+int  mdb_genre_plan(const char *genre, mdb_plan_t *plan);
 
 /* Case-insensitive substring match on title/artist/album. Returns count. */
 int  mdb_search(const char *q, const mdb_song_t **out, int cap);
 
 /* Favourites (MY_LOVE) and playlists (PLAY_LIST). Both may be empty. */
-int  mdb_favorites(mdb_song_t *out, int cap, int stock_order);   /* stock_order: the player's type-6 queue order */
+int  mdb_favorites(mdb_song_t *out, int cap, int stock_order);   /* count, -1 on error; stock_order: player's type-6 queue order */
 int  mdb_favorite_ids(int *song_ids, int *love_ids, int cap);   /* Cast: stock-order favourites that still have a SONG row, ids only; the count, -1 on error or more than cap */
 int  mdb_favorite_count(void);                                   /* MY_LOVE music rows (may exceed SONG); -1 = error */
 int  mdb_love_path(int love_id, char *out, int cap);              /* MY_LOVE.PATH for a MY_LOVE.ID; 1 = found */
@@ -250,6 +277,7 @@ typedef struct {
 /* Owned compact display snapshot. -1 keeps the old view on read/allocation failure. */
 int mdb_playlist_display(long pid, mdb_playlist_display_t **out);
 int mdb_playlist_occurrence_pos(long pid, long long occurrence);
+int mdb_playlist_occurrence_rows(long pid, long long occurrence, int cap, int **ids, int *pos1);   /* the occurrence's 1-based place and the playlist's row IDs, read in one transaction; count, 0 = gone/empty, -1 = error */
 int mdb_playlist_remove_occurrence(long pid, long long occurrence);
 int  mdb_playlist_songs(long pid, mdb_song_t *out, int cap);
 int  mdb_playlist_count(long pid);

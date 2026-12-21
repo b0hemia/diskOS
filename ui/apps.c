@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "screens.h"
+#include "touch_scroll.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "anim.h"
@@ -62,6 +64,7 @@ static void settings_row_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CL
 /* one app tile in the 2-wide grid (g_list is ROW_WRAP): a big glyph over a small caption */
 static void make_tile(const char *icon, const lv_font_t *ifont, const char *name, lv_event_cb_t cb, void *ud){
     lv_obj_t *r = lv_button_create(g_list);
+    kit_tag_fill(r, KIT_ICON_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(r);
     lv_obj_set_size(r, 128, 108);
     lv_obj_set_style_radius(r, 18, 0);
@@ -77,7 +80,7 @@ static void make_tile(const char *icon, const lv_font_t *ifont, const char *name
     lv_obj_set_style_text_color(ic, TC(TEXT_PRIMARY), 0);
     lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 22);
     lv_obj_t *l = lv_label_create(r);
-    lv_label_set_text(l, name);
+    lv_label_set_text(l, name);   /* a tile name: a translated label or an app's own name */
     lv_obj_set_style_text_font(l, TF(UI_14), 0);
     lv_obj_set_style_text_color(l, TC(TEXT_SECONDARY), 0);
     lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -14);
@@ -85,6 +88,7 @@ static void make_tile(const char *icon, const lv_font_t *ifont, const char *name
 
 void apps_reload(void){
     if(!g_list) return;
+    touch_scroll_model_reset(g_list);
     lv_obj_clean(g_list);
     scan_apps();
     /* Weather is not a tile here anymore - it opens by tapping the home weather glance (glance->detail). */
@@ -93,7 +97,11 @@ void apps_reload(void){
     /* homebrew apps from /usr/data/apps */
     for(int i=0;i<g_napps;i++) make_tile(LV_SYMBOL_FILE, TF(ICON_28), g_apps[i].name, app_row_cb, (void*)(uintptr_t)i);
     /* built-in: Settings */
-    make_tile(LV_SYMBOL_SETTINGS, TF(ICON_28), "Settings", settings_row_cb, NULL);
+    make_tile(LV_SYMBOL_SETTINGS, TF(ICON_28), tr("Settings"), settings_row_cb, NULL);
+}
+
+void apps_prepare_landing(void){
+    if(g_list && lv_obj_get_scroll_y(g_list)) lv_obj_scroll_to_y(g_list, 0, LV_ANIM_OFF);
 }
 
 void apps_create(lv_obj_t *root){

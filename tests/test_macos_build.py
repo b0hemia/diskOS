@@ -31,7 +31,7 @@ class BuildTests(unittest.TestCase):
         self.prefix.mkdir(parents=True)
         for name in ('LICENSE', 'NOTICE.md', 'README.md', 'SPL_SOURCE.md', 'requirements.txt',
                      'docs/INSTALL.md', 'docs/MACOS_RECOVERY.txt', 'ui/source.c', 'spl-src/source.c',
-                     'src/usbboot/usbboot.c', 'build/build-helper.sh',
+                     'src/usbboot/usbboot.c', 'build/build-helper.sh', 'vendor/setup-macos.sh',
                      'flash/assemble_stage1.py', 'flash/ginfo_w63ah6nkb.bin',
                      'flash/my_write6.c', 'flash/build_nand.sh'):
             path = self.repo / name
@@ -40,11 +40,11 @@ class BuildTests(unittest.TestCase):
         (self.prefix / 'Python').write_text('runtime')
         self.lock = self.root / 'inputs.json'
 
-    def write_lock(self):
+    def write_lock(self, omit=None):
         records = {}
         for name, root in [('repo', self.repo), ('python', self.prefix)]:
             records[name] = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                             for p in root.rglob('*') if p.is_file()}
+                             for p in root.rglob('*') if p.is_file() and p != omit}
         self.lock.write_text(json.dumps(records))
         return hashlib.sha256(self.lock.read_bytes()).hexdigest()
 
@@ -70,6 +70,11 @@ class BuildTests(unittest.TestCase):
         digest = self.write_lock()
         (self.repo / 'src/new.c').write_text('new')
         with self.assertRaisesRegex(ValueError, 'incomplete'):
+            self.verify(digest)
+
+    def test_unrecorded_native_recipe_fails(self):
+        digest = self.write_lock(omit=self.repo / 'vendor/setup-macos.sh')
+        with self.assertRaisesRegex(ValueError, r'Input lock is incomplete: .*vendor/setup-macos\.sh'):
             self.verify(digest)
 
     def test_wrong_lock_digest_fails(self):
@@ -99,7 +104,7 @@ class BuildTests(unittest.TestCase):
         for folder in ('licenses', 'corresponding-source'):
             (self.repo / folder).mkdir()
             (self.repo / folder / 'source.txt').write_text('fixture')
-        for name in ('vendor/setup-macos.sh', 'build/NATIVE_TOOLS.md',
+        for name in ('build/NATIVE_TOOLS.md',
                      'build/MACOS_FROZEN_DEPENDENCIES.md', 'build/build-macos.sh',
                      'build/diskos-installer.spec', 'build/macos_inputs.py',
                      'build/macos_links.py', 'build/macos_release.py'):

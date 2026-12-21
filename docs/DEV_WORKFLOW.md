@@ -111,12 +111,12 @@ checkout or an Intel Mac, populate the native tools from the repository root:
 ./vendor/setup-macos.sh
 ```
 
-It compiles `usbboot`, copies Homebrew `mksquashfs` and `unsquashfs`, bundles their dylibs,
-and copies the device blobs into `vendor/macos-<arch>/` (`arm64` or `x86_64`). It requires
-Xcode command line tools and Homebrew packages libusb, squashfs, lzo, lz4, xz, zstd,
-pkg-config, and dylibbundler. The script requires specific versions of the native
-libraries and squashfs tools. Release packages include the native
-tools; see [INSTALL.md](INSTALL.md) for runtime requirements.
+It uses Xcode Command Line Tools and the SDK from `xcrun` to build for macOS 11.0.
+It verifies the pinned archives and Darwin patch in `corresponding-source/macos-arm64/`,
+then builds `usbboot`, `mksquashfs`, `unsquashfs` and their bundled dylibs. It copies
+the device blobs into `vendor/macos-<arch>/` (`arm64` or `x86_64`) and checks the
+finished Mach-O files before running smoke tests. See [INSTALL.md](INSTALL.md) for
+runtime requirements.
 
 ## Notes
 

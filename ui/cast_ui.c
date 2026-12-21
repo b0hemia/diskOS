@@ -79,7 +79,7 @@ static int s_return_choice, s_keys_ok, s_dark; static unsigned s_return_attempt;
 static void tick_cb(lv_timer_t *t);
 static lv_obj_t *lbl(const char *t, int big, int muted){
     lv_obj_t *l = lv_label_create(s_body);
-    lv_label_set_text(l, t); lv_label_set_long_mode(l, LV_LABEL_LONG_DOT); lv_obj_set_width(l, 230);
+    lv_label_set_text(l, t); lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP); lv_obj_set_width(l, 230);   /* wraps: the column grows with it */
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(l, big ? TF(UI_18) : TF(UI_12), 0);
     lv_obj_set_style_text_color(l, muted ? TC(TEXT_MUTED) : TC(TEXT_PRIMARY), 0);
@@ -87,6 +87,7 @@ static lv_obj_t *lbl(const char *t, int big, int muted){
 }
 static void btn(lv_obj_t *par, const char *t, lv_event_cb_t cb, int primary, int w, int live){
     lv_obj_t *b = lv_button_create(par); lv_obj_remove_style_all(b);
+    kit_tag_fill(b, live ? KIT_BUTTON : KIT_CARD, primary ? KIT_FILL_PRIMARY : KIT_FILL_NEUTRAL);
     lv_obj_set_size(b, w, 44); lv_obj_set_style_radius(b, 20, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(b, primary ? ui_current_accent() : TC(SURFACE_RAISED), 0);
@@ -134,9 +135,9 @@ static void render(int ph){
     int error = ui_airplay_error();
     if(s_return_choice){
         lbl(tr("Play on Disc?"), 1, 0);
-        lv_obj_t *note = lbl(tr(ui_airplay_return_single() ? "Only this track will play on Disc." : "Continue the original queue on Disc."), 0, 0);
+        lv_obj_t *note = lbl(ui_airplay_return_single() ? tr("Only this track will play on Disc.") : tr("Continue the original queue on Disc."), 0, 0);
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
-        note = lbl(tr(error == APS_ERR_STOP ? "The TV may still be playing. Stop it first." : "You may hear the start before playback resumes."), 0, 1);
+        note = lbl(error == APS_ERR_STOP ? tr("The TV may still be playing. Stop it first.") : tr("You may hear the start before playback resumes."), 0, 1);
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
         btn(s_body, ui_airplay_return_single() ? "Play this track" : "Play on Disc", return_play_cb, 1, 190, 1);
         btn(s_body, ph ? "Keep beaming" : "Back", return_keep_cb, 0, 190, 1);
@@ -153,19 +154,19 @@ static void render(int ph){
         btn(s_body, "Try again", again_cb, 1, 190, !ph);
         btn(s_body, "Back", back_cb, 0, 190, 1);
     } else if(error){
-        const char *title = error == APS_ERR_PIN ? "Wrong PIN" : error == APS_ERR_BUSY ? "Receiver is in use" :
+        const char *title = tr(error == APS_ERR_PIN ? "Wrong PIN" : error == APS_ERR_BUSY ? "Receiver is in use" :
             error == APS_ERR_TIMEOUT ? "Connection timed out" : error == APS_ERR_REMOVED ? "Pairing not accepted" :
-            error == APS_ERR_VERIFY ? "Could not verify this receiver" : error == APS_ERR_FORMAT ? "This track can't be beamed" : error == APS_ERR_STORAGE ? "Pairing storage is unavailable" : error == APS_ERR_PASSWORD ? "Receiver needs a password" : error == APS_ERR_STOP ? "TV stop was not confirmed" : error == APS_ERR_DECODER ? "Couldn't prepare the audio decoder" : "Connection lost";
+            error == APS_ERR_VERIFY ? "Could not verify this receiver" : error == APS_ERR_FORMAT ? "This track can't be beamed" : error == APS_ERR_STORAGE ? "Pairing storage is unavailable" : error == APS_ERR_PASSWORD ? "Receiver needs a password" : error == APS_ERR_STOP ? "TV stop was not confirmed" : error == APS_ERR_DECODER ? "Couldn't prepare the audio decoder" : "Connection lost");
         char pairing[160];
         int pair_failed = error == APS_ERR_PIN || error == APS_ERR_REMOVED || error == APS_ERR_VERIFY || error == APS_ERR_CONNECT;
         if(pair_failed || error == APS_ERR_START){
-            snprintf(pairing, sizeof pairing, error == APS_ERR_START ? "Couldn't start playback on %s" : "Pairing with %s failed",
-                *ui_cast_device() ? ui_cast_device() : "receiver"); title = pairing;
+            snprintf(pairing, sizeof pairing, tr(error == APS_ERR_START ? "Couldn't start playback on %s" : "Pairing with %s failed"),
+                *ui_cast_device() ? ui_cast_device() : tr("receiver")); title = pairing;
         }
-        lv_obj_t *heading = lbl(tr(title), 1, 0);
+        lv_obj_t *heading = lbl(title, 1, 0);
         lv_label_set_long_mode(heading, LV_LABEL_LONG_WRAP);
         int can_forget = ui_airplay_can_forget();
-        const char *hint = error == APS_ERR_STOP ? "Music stays paused. The TV may still be playing." :
+        const char *hint = tr(error == APS_ERR_STOP ? "Music stays paused. The TV may still be playing." :
             error == APS_ERR_PASSWORD ? "Password-protected AirPlay 1 is unavailable." :
             error == APS_ERR_FORMAT ? "Choose an MP3, FLAC or PCM WAV track." :
             error == APS_ERR_PIN ? "The PIN was not accepted. Check the code on the TV and try again." :
@@ -173,8 +174,8 @@ static void render(int ph){
                 (can_forget ? "Forget pairing, then pair with this receiver again." : "Receiver pairing was not accepted. Try again.") :
             error == APS_ERR_BUSY ? "Stop the other app on the receiver, then try again." :
             error == APS_ERR_STORAGE ? "Restart the Disc, then try again." :
-            error == APS_ERR_DECODER ? "Choose another music track, then try again." : "Check the receiver and Wi-Fi, then try again.";
-        lv_obj_t *note = lbl(tr(hint), 0, 1);
+            error == APS_ERR_DECODER ? "Choose another music track, then try again." : "Check the receiver and Wi-Fi, then try again.");
+        lv_obj_t *note = lbl(hint, 0, 1);
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
         btn(s_body, "Try again", again_cb, 1, 190, !ph);
         if(can_forget) btn(s_body, "Forget pairing", forget_cb, 0, 190, 1);
@@ -202,6 +203,7 @@ static void render(int ph){
         lv_obj_set_scroll_dir(l, LV_DIR_VER); lv_obj_set_scrollbar_mode(l, LV_SCROLLBAR_MODE_OFF);
         for(int i = 0; i < (int)P.d.n; i++){
             lv_obj_t *r = lv_button_create(l); lv_obj_remove_style_all(r); lv_obj_set_size(r, 266, 40); lv_obj_set_style_radius(r, 12, 0);
+            kit_tag_fill(r, KIT_ROW, KIT_FILL_NEUTRAL);
             lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0); lv_obj_set_style_bg_color(r, TC(SURFACE), 0); lv_obj_set_style_bg_color(r, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
             ui_on(r, row_cb, LV_EVENT_CLICKED, (void *)(((uintptr_t)P.gen << 8) | (unsigned)i), "beam.row", UI_CORE);
             lv_obj_t *n = lv_label_create(r); lv_label_set_text(n, P.d.r[i].name); lv_label_set_long_mode(n, LV_LABEL_LONG_DOT); lv_obj_set_size(n, 154, 20);
@@ -222,8 +224,8 @@ static void render(int ph){
     } else {
         int w = P.st == PK_NOWIFI;
         if(w){ lv_obj_t *i = lbl(LV_SYMBOL_WIFI, 1, 0); lv_obj_set_style_text_color(i, TC(STATUS_WARNING), 0); }
-        lbl(tr(w ? "Connect to Wi-Fi to beam" : P.st == PK_NONE ? "No devices found" : "Search failed"), 1, 0);
-        lbl(tr(w ? "Speakers and TVs are found over your home Wi-Fi." : P.st == PK_NONE ? "Use the same home Wi-Fi. Guest networks may block discovery." : "Couldn't look for devices. Try again."), 0, 1);
+        lbl(w ? tr("Connect to Wi-Fi to beam") : P.st == PK_NONE ? tr("No devices found") : tr("Search failed"), 1, 0);
+        lbl(w ? tr("Speakers and TVs are found over your home Wi-Fi.") : P.st == PK_NONE ? tr("Use the same home Wi-Fi. Guest networks may block discovery.") : tr("Couldn't look for devices. Try again."), 0, 1);
         btn(s_body, w ? "Wi-Fi settings" : "Search again", w ? wifi_cb : again_cb, 1, 190, 1);
         if(w) btn(s_body, "Back", back_cb, 0, 190, 1);
     }

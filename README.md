@@ -30,16 +30,18 @@
 </p>
 
 > [!IMPORTANT]
-> **Installing replaces the Disc's system software.** Stored data and the SD card are left as they are.
+> **Installing replaces the Disc's system software.** Flashing keeps stored data and leaves the SD card untouched.
+> On boot, diskOS with SD theme support can add a starter theme to a writable card.
 > Keep the USB cable connected and the computer awake until the flash finishes, and keep a copy of the saved stock image.
 > If a flash is interrupted, the Disc may need [mask-ROM recovery](docs/INSTALL.md#restore-stock-and-recover).
 
 ## At a glance
 
 - **Device:** FiiO Snowsky Disc.
-- **Release described here:** diskOS and installer 1.2.3.
-- **Stock firmware supported:** V2.09, V2.28, V2.40, and V2.57. AirPlay receiving needs V2.40 or V2.57.
+- **Release described here:** diskOS and installer 1.3.0.
+- **Stock firmware supported:** V2.09, V2.28, V2.40, V2.57 and V2.73. AirPlay receiving needs V2.40 or V2.57. Some features are not available on V2.73 yet; see [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
 - **Hosts:** Linux x86-64 (Debian, Ubuntu, Arch, CachyOS, Fedora); macOS Apple Silicon release package. Intel Macs can build the native tools. Windows 10/11 x64 release ZIP.
+- **Languages:** 12 UI languages, including Polish (Polski).
 - **Flash time:** about 20 minutes, including the firmware check and verification.
 - **Going back:** restore the saved stock image, boot the stock UI once, or set stock as the default UI.
 
@@ -67,7 +69,7 @@
 - [Now Playing](docs/TOUR.md#now-playing) puts music controls on the round display.
 - Ogg Opus files (.opus, .oga, and .ogg) are indexed with tags and available lengths
   and played through the stock player. WAV files show their title, artist, album, genre and
-  track tags after a rescan.
+  track tags after a rescan. Embedded covers can be read from Ogg Opus, Vorbis and FLAC-in-Ogg.
 - Gurmukhi and Devanagari names are shaped correctly, and Urdu and Hebrew names read right
   to left.
 - Home's now-playing border shows playback progress in the halo theme.
@@ -76,17 +78,21 @@
   Playback controls, volume keys and the volume dial control the receiver. If Beam
   cannot start, the reason stays on screen with guidance for trying again.
 - AirPlay Receiving (V2.40 and V2.57) lets an iPhone or Mac play to the Disc; pick it as a source.
-- [Up Next](docs/TOUR.md#up-next) shows the player's queue and lets you jump within it.
+- [Up Next](docs/TOUR.md#up-next) shows the player's queue and lets you jump to a displayed song,
+  even when the queue has missing entries.
 - [Lyrics and Song Info](docs/TOUR.md#song-info-and-lyrics) show words and available file details.
+  Tap a timed line to seek during Local Playback.
 - [Library and cover flow](docs/TOUR.md#library) offer several ways to browse indexed music.
   Artist, album artist and album sort tags set the order after a rescan, and featured artists
   ("feat.", "ft.") get their own Artists entry.
 - [Playlists, favourites, and books](docs/TOUR.md#playlists) keep different listening collections close.
-- [Themes and display choices](docs/TOUR.md#eight-themes) change the look of the interface.
+- [Themes and display choices](docs/TOUR.md#eight-themes) include eight built-in .disktheme layouts
+  and a picker to preview and apply themes from the SD card.
 
 ### For tinkering
 
-- [Display settings](docs/TOUR.md#settings-display) let you change theme and type size.
+- [Display settings](docs/TOUR.md#settings-display) let you change theme and type size and
+  choose Dark, Light or Auto appearance.
 - [Quick Settings](docs/TOUR.md#quick-settings) lets you choose the controls in the pull-down drawer.
 - [Device settings](docs/TOUR.md#settings-device) include Debug Mode for temporary SSH access.
 - [Library settings](docs/TOUR.md#settings-library) include Tag Encoding
@@ -96,24 +102,26 @@
   now-playing and weather overlays.
 - [Network settings](docs/TOUR.md#settings-network) can rename the Disc and its Bluetooth name,
   and give paired devices nicknames. The Disc's network name needs a full flash of 1.2.2 or later.
-- Settings > Device > Automatic Update Checks (off by default) announces new releases; it never
-  installs anything without your tap.
-- Swipe up from the bottom edge of the screen to go straight Home.
+- Settings > Device > Automatic Update Checks (off by default) can check and announce a release
+  while Local Playback is confirmed paused. Downloading or installing still needs your tap.
+- Swipe up from the bottom edge to go straight Home. A flick that starts on a list scrolls that list.
 - [Updates and startup](docs/TOUR.md#updates-startup-and-power) explain keyed app updates and boot behavior.
 - [Stock UI choices](docs/TOUR.md#safety-and-stock-ui) give you an interface fallback; [restore](docs/INSTALL.md#restore-stock-and-recover) removes the diskOS image.
 
 ## Before you install
 
 You need a FiiO Snowsky Disc, a reliable USB cable and about 20 uninterrupted minutes for flashing.
-Choose the firmware version already on your Disc and press **Get firmware**; the installer downloads
-and verifies the matching official FiiO ZIP and fills in its path. A saved verified copy or
-**Browse...** lets you prepare offline. Linux and source checkouts need Python 3.8 or newer;
-the macOS app and Windows release ZIP include their runtime and tools. The installer builds the
+Choose the firmware version already on your Disc and press **Get firmware**. On V2.09 through V2.57
+it downloads and verifies the matching official FiiO ZIP; on V2.73 it downloads and verifies FiiO's
+update files. A saved verified copy or **Browse...** with the matching official ZIP lets you prepare
+offline. Source checkouts need Python 3.8 or newer.
+The Linux onefile, macOS app and Windows release ZIP include their runtime and tools. The installer builds the
 root filesystem image on your computer; this project does not distribute FiiO's root filesystem.
 Back up your music, keep a separate copy of the saved stock image, and read the [full requirements](docs/INSTALL.md#requirements).
 
-For 1.2.2 users, see [Update, restore, recover](#update-restore-recover) for the signed 1.2.3 app
-update and changes that require a **full flash** with the complete 1.2.3 installer.
+If your Disc runs V2.73, select **V2.73** in the installer and press **Get firmware**, or pass `--base 273` on the command line. The installer downloads FiiO's official V2.73 update files and checks them before use. FiiO's official V2.73 ZIP also works with **Browse...** or `--firmware`. If the installer asks for a recovery reference, provide FiiO's official V2.57 or V2.73 ZIP. You do not need to update your Disc to V2.73 to use diskOS 1.3.0. See [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
+
+For 1.2.3 users, see [Update, restore, recover](#update-restore-recover) for changes that require a **full flash** with the complete 1.3.0 installer.
 The installer checks the selected firmware and the Disc before it writes.
 If it refuses a firmware archive, use a matching unmodified official ZIP.
 Read the on-screen message before retrying a failed flash.
@@ -129,17 +137,26 @@ Download the Apple Silicon release archive, extract it and open **diskOS Install
 No Python, Homebrew or extra libraries are needed. Follow the [macOS steps](docs/INSTALL.md#macos)
 for first-run Gatekeeper approval, mask-ROM mode and flashing.
 
-### Linux and source checkouts
+### Linux
 
-Run setup from the extracted release package, then start the graphical installer:
+Download `diskos-installer-linux-x86_64.tar.gz` from the release. It targets
+Linux x86-64 with glibc 2.31 or newer (Debian 11 or Ubuntu 22.04 and newer).
+The GUI needs X11 or XWayland. Device detection requires
+[the system libusb-1.0 runtime](docs/INSTALL.md#linux).
 
 ```sh
-./install.sh
-./diskos-installer gui
+tar -xzf diskos-installer-linux-x86_64.tar.gz
+cd diskos-installer
+chmod +x diskos-installer
+sudo ./install-udev.sh
+./diskos-installer
 ```
 
+Run the udev setup once, then reconnect the Disc in mask-ROM mode.
+The release tarball keeps the full guides and corresponding source under `source/`.
+
 Under **Which firmware is on your Disc?**, select its version, then press **Get firmware**.
-Wait for the verified message and filled path, then normally choose **Public**; **Dev** is under **Advanced**.
+Wait for firmware verification to finish, then normally choose **Public**; **Dev** is under **Advanced**.
 **Browse...** accepts a matching official ZIP you already have. See [Get firmware](docs/INSTALL.md#get-firmware)
 and the [privacy disclosure](docs/PRIVACY.md#the-installer-this-repo).
 Power off the Disc, hold **Volume Down**, and connect USB to enter flash (mask-ROM) mode;
@@ -156,6 +173,8 @@ For the command line, the equivalent install is:
 ./diskos-installer install --firmware SNOWSKY_DISC_update_*.zip --variant public
 ```
 
+On V2.73, `./diskos-installer install --base 273 --variant public` downloads FiiO's V2.73 update files instead.
+
 Read the [installation guide](docs/INSTALL.md) for OS packages, USB permissions, source checkouts,
 options for your own build, and error codes. Do not run the installer with `sudo`.
 
@@ -163,7 +182,7 @@ options for your own build, and error codes. Do not run the installer with `sudo
 
 Use **Windows 10/11 x64**:
 
-1. Extract the complete **diskos-installer-windows-x86_64.zip** from the 1.2.3 release.
+1. Extract the complete **diskos-installer-windows-x86_64.zip** from the 1.3.0 release.
    Open **diskos-installer.exe**; keep `_internal`, **RECOVERY.txt**, and all files together.
    The program is not code-signed. Windows SmartScreen may show "Windows protected your PC"
    on first run; if it does, select **More info**, then **Run anyway**.
@@ -184,26 +203,29 @@ and [RECOVERY.txt](RECOVERY.txt) for errors and recovery.
 
 ## Update, restore, recover
 
-1.2.2 users can install the signed 1.2.3 app update over Wi-Fi from Settings > Device >
-Update diskOS if updates are allowed. It includes the matching cover helper and delivers
-the 1.2.3 UI changes without a full flash. Fresh installs and older versions use the installer.
+On diskOS 1.2.3 with stock firmware V2.57 or older, the signed 1.3.0 app update is available over Wi-Fi.
+Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
+Fresh installs, V2.73 Discs and older versions use the installer.
 App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The boot-log correction and newer image minimum come with a full flash using the 1.2.3 installer.
+The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer.
 A full flash starts the included diskOS version and clears downloaded app updates; settings
 and music are kept. The network name hook, per-flash identity and boot-script update-retention
 fix introduced in 1.2.2 also require a full flash with 1.2.2 or later;
 see the [1.2.2 release notes](docs/RELEASE_NOTES_1.2.2.md).
-The 1.2.3 release image includes the diskOS release key by default. Turn updates off
-on the Disc, or untick **Allow diskOS updates over Wi-Fi** when flashing. See [upgrading](docs/INSTALL.md#upgrading-to-123).
+The 1.3.0 release image includes the diskOS release key by default. Turn updates off
+on the Disc, or untick **Allow diskOS updates over Wi-Fi** when flashing. See [upgrading](docs/INSTALL.md#upgrading-to-130).
 
-To use the stock interface without reflashing, set **Settings > Device > Default UI > Stock**.
+To use the stock interface without reflashing, set **Settings > Device > Startup > Default UI > Stock**.
 Holding **Volume Up** from power-on boots the other interface once: Stock when diskOS is the
-default, or diskOS when Stock is the default. To remove the diskOS image, select
+default, or diskOS when Stock is the default. The verified install result explains how to change
+a saved Stock default if the Disc opens the FiiO interface. See [boot and recovery help](docs/INSTALL.md#restore-stock-and-recover).
+To remove the diskOS image, select
 **Restore stock firmware...** in the installer, or run `restore-stock`. It uses the saved stock
 image after validating it. If it is missing or unusable, the GUI offers the same version dropdown,
 **Get firmware** and **Browse...** flow to rebuild stock firmware. The command line accepts
 `restore-stock --firmware` for rebuilding from a local ZIP. A failed flash may need
-mask-ROM reflashing. Read [restore and recovery](docs/INSTALL.md#restore-stock-and-recover)
+mask-ROM reflashing. A qualifying unreadable-recovery refusal can offer a
+[confirmed retry](docs/INSTALL.md#unreadable-recovery-pages). Read [restore and recovery](docs/INSTALL.md#restore-stock-and-recover)
 before you need it.
 
 ### Any host: unknown or timed-out flash result
@@ -222,9 +244,12 @@ An indexed file format may still fail to play on the Disc.
 Some mono FLAC, MP3, and Opus files can play slowed down in the stock player. Now Playing
 may still retain the old track after a mono Opus file advances into another mono Opus file.
 The stock player and connected headphones also affect some audio and Bluetooth choices.
-Browse Files plays ordinary indexed audio files through the all-songs queue rather than a folder queue. On V2.09,
-playlist and book playback may fail; on V2.57, Custom EQ edits the ten-band USER presets, and
+On V2.28, V2.40 and V2.57, [Folders](docs/TOUR.md#browse-files) can use the verified stock folder queue;
+an indexed selection can play by itself if the listing cannot be verified.
+On V2.09 and V2.73, Browse Files plays ordinary indexed audio through the all-songs queue.
+On V2.09, playlist and book playback may fail; on V2.57, Custom EQ edits the ten-band USER presets, and
 advanced parametric presets stay view-only.
+On V2.73, Bluetooth codec choice, Audio Source and output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving, the play/pause key controlling a Cast or AirPlay receiver while beaming, the power-key charging dialog and Bluetooth auto-next are not available yet. Stock V2.73's new features, such as third-party apps, NAS and FIIO Link, are not available under diskOS in this release. USB audio output is unavailable in this release on every firmware.
 Beam to Cast supports MP3, AAC, Opus, Ogg Vorbis, and 16- or 24-bit FLAC and PCM WAV up to 96
 kHz, in mono or stereo. Google Home Mini receivers accept FLAC up to 48 kHz. AirPlay decodes
 mono or stereo MP3, FLAC and PCM WAV at 8-384 kHz and converts AAC, ALAC, Opus, Ogg Vorbis, WMA,
@@ -239,7 +264,9 @@ diskOS replaces the stock interface while keeping the stock player and audio eng
 The installer extracts your official FiiO firmware locally, saves a stock image for restore,
 and adds diskOS to a new root filesystem image. It flashes that image over the Disc's mask-ROM
 USB mode and verifies the written blocks. A boot hook starts the diskOS UI; the stock UI remains
-available as a fallback. See the [hardware notes](docs/HARDWARE.md) for the device layout.
+available as a fallback. Images flashed with the updated boot supervisor can restart the player
+independently, retry the verified flashed UI, or fall back to Stock after early UI failures.
+See the [hardware notes](docs/HARDWARE.md) for the device layout.
 
 ## Documentation
 

@@ -50,10 +50,12 @@ Other errors (the UNKNOWN instructions above always take priority):
   as above. E304: process could not start; keep the log and check the package.
 - E320: the base gate refused before writing. Read the full reason and use the
   matching action below; E320 can report any of these F-code conditions.
-- F202 (firmware mismatch): for install, apply FiiO's full update for the image's
-  firmware base, let it finish and boot once, then retry. For restore, use stock
-  firmware matching the Disc's existing kernel and recovery. If the version is
-  unknown, preserve logs and get help. Never bypass the gate.
+- F202 (firmware mismatch): if unreadable recovery pages were reported or the
+  Disc's firmware version is unknown, preserve logs and get help before
+  applying any FiiO update. Otherwise, for install, apply FiiO's full update
+  for the image's firmware base, let it finish and boot once, then retry.
+  For restore, use stock firmware matching the Disc's existing kernel and
+  recovery. Never bypass the gate.
 - F201/F203 (missing/damaged plan or image in memory differs from the plan):
   keep logs, verify the complete package and rebuild the image from matching
   official firmware. Start again from fresh mask-ROM; get help if it repeats.
@@ -63,8 +65,32 @@ Other errors (the UNKNOWN instructions above always take priority):
   E320 with this NAND-state reason requires the same power-off action.
 - F205/F206/F207/F208 (base pages/markers unreadable or no good blocks),
   F209/F210/F211 (kernel/recovery missing or component exceeds its partition):
-  preserve state and logs and get help. Changing the selected firmware does
-  not repair these partitions. Never bypass the gate or force a write.
+  nothing was written and the Disc is unchanged. Retrying, power-cycling or
+  changing the selected firmware does not repair these partitions. Preserve
+  state and logs and get help (unreadable pages: GitHub issue #40).
+  Never bypass the gate or force a write.
+- F212 (unreadable recovery-rootfs pages): the first attempt writes nothing.
+  For Install or Restore Stock, the desktop app or CLI can offer a retry after
+  a survey matches both kernels and all readable recovery-rootfs bytes to FiiO
+  firmware. Provide the matching official ZIP if asked. Only up to eight later
+  pages can be left out of comparison. Both kernels and the first recovery
+  page must pass the strict check.
+  Confirm the listed pages. Unplug the Disc, turn it fully off, hold Volume
+  Down and reconnect USB. In the app select Check again, then Begin flash
+  after the USB check. In the CLI answer both prompts at the keyboard.
+  The writer rechecks the confirmed set before writing and refuses a changed
+  set. The app may ask again if the new set qualifies. A verified result lists
+  the excluded pages. The recovery area stays in place. Avoid FiiO firmware
+  updates on this Disc because they rewrite and boot from the damaged recovery
+  area. If unsure, keep the logs and get help. Never bypass the gate.
 - E311/F1xx: writer failed or gave an unexpected result. Keep logs and restore
   the complete matching stock image; follow the wait above if completion is
   uncertain. For any other error, keep its full message and logs and get help.
+
+If the FiiO interface opens after a verified install or repair, check for a
+saved Stock default. Hold Volume Up while powering on, then set Settings >
+Device > Startup > Default UI to diskOS.
+
+With the updated boot hook, a full data partition can also affect startup.
+Boot repair logs the copy error and available space, can reclaim a quarantined
+diskOS UI copy and retry once, and can fall back to Stock if repair still fails.

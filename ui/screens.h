@@ -16,19 +16,47 @@ int  screen_home(void);
 /* A swipe up that STARTS at or below this row (the bottom 40 px of the 360 px glass) is the Home swipe. Now Playing's
  * seek never arms from here (ui_np_seek_press). */
 #define HOME_SWIPE_Y 320
+/* The back-swipe must START on the left side of the 360px screen (and travel
+ * rightwards), so a horizontal swipe on the right side never goes back. */
+#define BACK_START_MAX_X 64    /* back-swipe must START near the left edge (iOS-style) so it
+                                * doesn't fight horizontal drift during a vertical list scroll */
 int  screen_dialog_open(void);                   /* screen_modal_open() minus the volume overlay: a real dialog, menu or panel owns touch */
 int  screen_modal_open(void);                    /* a dialog, menu or other touch-taking panel is on the top layer */
 int  screen_on_drag_control(int x, int y);       /* the point is on a slider, arc, roller or sideways scroller */
 int  screen_anim_on(void);   /* the Animations setting as the screen manager applies it */
 void screen_set_anim(int on);
 int  screen_current(void);
+/* Interactive Back: a rightward drag from the left edge moves the current screen with the finger
+ * over the previous one; the lift completes the Back or returns the screen (screenmgr.c). main.c reports every press (may_arm = a
+ * left-edge press where a Back applies) and every later report; t_ms = lv_tick_get(). may_claim = the press is still a Back
+ * candidate (nothing else took it). Where it cannot run, nothing is claimed and the release Back applies. */
+int  screen_backdrag_press(int x, int y, uint32_t t_ms, int may_arm);   /* every press: arms only where may_arm and eligible */
+int  screen_qsdrag_arm(int x, int y, uint32_t t_ms, int (*gate)(void));   /* add the sheet candidate to the same press */
+int  screen_appsdrag_arm(int x, int y, uint32_t t_ms, int (*gate)(void));
+void screen_apps_open(void);           /* fresh Home entry, including preview commit */
+int  screen_backdrag_claim(int x, int y);  /* claim without recording a second sample */
+int  screen_backdrag_move(int x, int y, uint32_t t_ms, int may_claim);      /* 1 = the drag owns this contact */
+int  screen_backdrag_release(int x, int y, uint32_t t_ms, int may_claim);   /* 1 = the drag consumed the lift */
+void screen_backdrag_abort(void);      /* end it at once without a Back; an owned contact stays consumed to its lift */
+int  screen_backdrag_owned(void);      /* the drag owns the current contact */
+bool screen_page_moving(void);
+void screen_backdrag_frame(void);
+int  screen_backdrag_settling(void);   /* the screen is springing to its end after the lift */
+lv_obj_t *screen_backdrag_root(void);   /* root moved by the active preview */
+int32_t screen_backdrag_position(void);
+void screen_backdrag_set_gate(int (*gate)(void));   /* live gates rechecked at the commit (main.c: nav_swipe_ok) */
+int  screen_backdrag_probe(double *x, double *vx, int *commit, int *dark);   /* host probes: state, x, lift vx, target, edge */
+void settings_shutdown_prompt_dismiss(void);   /* settings.c: closes the Settings Shut down confirmation if open */
 void ui_toast(const char *msg);
 void ui_clock_text_ago(uint64_t age_ms, char *out, int cap);   /* time of day age_ms ago, clock format */
 void splash_start(void);
+void splash_prepare_visible(void);
 /* the "something" block-matrix clock (home.c): handle 0 = Home, 1 = screensaver */
+#ifdef DISKOS_HOST
 int  mclock_new(int h, lv_obj_t *parent, int y);
 void mclock_set(int h, const char *time_text);
-void mclock_place(int h, int y, int shown);   /* the boot splash (splash.c): the Disc loads a disc, then hands off to Home */
+void mclock_place(int h, int y, int shown);
+#endif
 int  ui_edge_nav(void);
 int  ui_round_width(int y, int margin);   /* the round screen's width at height y, less margin each side */
 void ui_back_glyph(lv_obj_t *label);   /* style an edge Back's label the theme's way */   /* 1 = the theme puts Back on the left edge (screens with their own header follow it) */
@@ -55,6 +83,7 @@ void songinfo_set(const track_state_t *st);
 void npmenu_create(lv_obj_t *root);
 void nphub_create(lv_obj_t *root);   /* right-swipe hub: Playback + Options buttons */
 void nphub_refresh(void);
+void screen_nphub_rebuilt(int receiver, int book, const char *beam);
 void nphub_poll_sync(int visible);            /* rebuild the hub for the current track (book-aware) */
 void upnext_create(lv_obj_t *root);   /* SCR_UPNEXT: the player queue from the current song on (upnext.c) */
 void upnext_open(void);                /* show SCR_UPNEXT */
@@ -94,6 +123,7 @@ void colorpick_create(lv_obj_t *root);    /* accent colour picker screen */
 void colorpick_open(void);                /* seed sliders from cfg + show */
 void modes_create(lv_obj_t *root);        /* Audio Source picker screen (stock: Working mode) */
 void modes_open(void);                     /* refresh selection + show SCR_WORKMODE */
+void modes_fit_rows(void);                 /* after the theme styles the Source screen */
 /* source/working mode: 0=Local 1=USB-DAC 2=BT-Receiving 3=USB-Storage */
 int  ui_cast_session_active(void);              /* 16b: the Cast handoff machine is anywhere between PREPARING and STOPPING */
 void ui_cast_end_request(void);                 /* 16b: ask the machine to end the session (the existing user-stop path, consumed by the main loop) */
@@ -130,6 +160,7 @@ void plpick_set_group(const char *col, const char *val);   /* instead: add every
 void plview_create(lv_obj_t *root);
 void plview_open(long pid, const char *name);
 void plview_refresh(void);   /* rebuild the song list from the DB (called on every entry) */
+void plview_fit_transport(void);   /* after theme fonts and letter spacing are applied */
 /* wifi settings (wifi.c) */
 void wifi_create(lv_obj_t *root);
 void wifi_open(void);
@@ -144,15 +175,14 @@ void lastfm_create(lv_obj_t *parent);
 void wifi_init_intent(void);   /* seed wifi_on intent from stock WIFI_STATUS (first run only) */
 void wifi_supervise(void);     /* keepalive: (re)start supplicant if Wi-Fi should be on but isn't */
 void wifi_info_create(lv_obj_t *root);
-void wifi_info_open(void);
 /* bluetooth settings (bt.c) */
 void bt_create(lv_obj_t *root);
 void bt_open(void);
-int  bt_toggle(void);          /* Quick Settings tile short-press: flip BT + persist, returns new state */
+int  bt_toggle(void);          /* Quick Settings and Settings switch: new state, or -1 if ignored/refused */
 int bt_radio_cached(void);     /* UI-published radio observation */
 int bt_radio_probe(void);      /* native rfkill; UI-published intent fallback, worker-safe */
 int  bt_radio_on(void);        /* cheap actual BT-enabled state (rfkill), for the status icon + QS tile */
-void bt_power_set(int on);    /* the one power path: the page switch and the Settings row */
+int  bt_power_set(int on);    /* shared power path: new state, or -1 if refused */
 int  bt_power_pending(void);   /* a start from bt_power_set is still waiting for the adapter */
 int  bt_control_on(void);      /* what the power switches show: saved intent OR live radio */
 void bt_info_create(lv_obj_t *root);
@@ -174,18 +204,21 @@ void albumwall_refresh(void);              /* rebuilt per entry from the album l
 void albumwall_wake(void);
 void albumwall_prewarm_seed(void);         /* MAIN thread: (re)start the incremental album-cover prewarm enqueue */
 void albumwall_step(int dir);              /* +1 next / -1 prev album (discrete: keys / demo) */
-void albumwall_drag_begin(int px);         /* finger down: start a continuous drag from press x */
-void albumwall_drag(int px);               /* finger move: flow follows the finger 1:1 */
-void albumwall_drag_end(void);             /* finger up: inertial fling + snap to nearest album */
-void albumwall_drag_cancel(void);          /* abandon a drag without a fling (tap path) */
-void albumwall_scroll_rel(float d_alb);    /* rim scroll: nudge the flow by d_alb albums (continuous) */
-void albumwall_settle(void);               /* rim release: snap to the nearest album */
+#define ALBUMWALL_DRAG_PX_PER_ALBUM 110.0
+void albumwall_drag_begin(void);
+void albumwall_drag_offset(double albums);
+void albumwall_drag_end(int64_t time_us, double albums_per_sec);
+void albumwall_drag_cancel(void);
+bool albumwall_motion_running(void);
+int32_t albumwall_motion_position(void);
+void albumwall_motion_step(int64_t time_us);
 void albumwall_play(void);                 /* play the centred album (cover tap) */
 void albumwall_open(void);                 /* open the centred album's track list (cover long-press) */
 const lv_font_t *ui_text_font(int px);     /* fallback-chained user-text font (14/16/18/20) */
 /* apps launcher (apps.c) + launch hook (main.c) */
 void apps_create(lv_obj_t *root);
 void apps_reload(void);
+void apps_prepare_landing(void);
 void app_launch(const char *exec);
 /* settings (master list + drill-in detail) */
 void settings_create(lv_obj_t *root);      /* SCR_SETTINGS: the category list (Playback/Audio/...) */
@@ -229,9 +262,9 @@ int  ui_route_bt_loss_accepted(void); /* outstanding local-output recovery tail 
 int  ui_route_bt_lost(int fresh);         /* confirmed sink loss: automatic local recovery, no resume */
 int  ui_route_analog(void);          /* route player audio back to the local DAC */
 void ui_set_dac_filter(int idx);
-void ui_set_replay_gain(int v);   /* 0=Off 1=Track 2=Album */
+int  ui_set_replay_gain(int v);   /* 0=Off 1=Track 2=Album (sent to stock as 0/2/1); 0 sent, -1 not */
 void ui_set_gapless(int on);
-void ui_set_memory(int mode);
+int  ui_set_memory(int mode);     /* 0 sent, -1 not */
 void ui_set_maxvol(int v);
 void ui_set_balance(int v);
 void ui_reapply_audio(unsigned gen);  /* mark managed audio pending for this reconnect generation */
@@ -255,6 +288,9 @@ long ui_smart_rewind_ms(long idle_seconds);  /* how far to back up on resume, by
 void ui_defer_sleep(void);                    /* hold the sleep pause off briefly after a transport tap */
 void setting_detail_create(lv_obj_t *root);
 void setting_detail_refresh(void);
+bool settings_theme_subpage(void);
+bool settings_theme_back(void);
+void settings_theme_leave(void);
 void eqcustom_refresh(void);   /* re-resolve the edited USER slot on SCR_EQ entry (display-only) */
 void settings_open_detail(int idx);
 void settings_open_key(const char *key);   /* open a setting detail by cfg key (drawer tiles) */
@@ -277,11 +313,19 @@ void search_refresh(void);
 void ui_clock_refresh(void);
 /* IPC decode seams (frames wired in once decoded) */
 int ui_seek_to(long ms);   /* returns 0 if the seek frame was queued, -1 if the send failed */
+int ui_output_seek(long ms, unsigned gen, const track_state_t *st);
 int  ui_play_book(const char *path, long resume_ms);  /* 1 = sent */   /* play an audiobook file + resume at resume_ms (0 = start) */
 void ui_cancel_book_resume(void);                      /* end the book session (call on any explicit track change) */
 void ui_book_user_seeked(long target_ms);              /* manual seek in a book: drop pending resume, persist target_ms to the bookmark now, keep session */
 int  ui_set_volume(int vol);   /* set absolute volume 0..VOL_MAX; returns 0=queued, -1=failed */
+int  ui_maxvol_setting(void);  /* diskOS's Max Volume setting 10..VOL_MAX, or -1 when it has none (the player keeps its own) */
+int  ui_volume_cap(void);      /* Max Volume on the current local output: VOL_MAX on Bluetooth, -1 = not known yet (asks) */
+int  ui_volume_clamp(int vol); /* a requested local level, never above ui_volume_cap (unknown: never above the last report) */
+int  ui_volume_fit_cap(int cap); /* Max Volume just set: lower a higher local level to it (stock); 1 = queued */
+void ui_refresh_volume_cap(void);  /* ui.c: re-check the dial's "Max Volume reached" line (IPC wake) */
 void ui_set_workmode(int mode);
+int  ui_apply_saved_workmode(int mode);   /* Settings: the mode is already saved; 0 applied, -1 refused */
+int  ui_inorder_mode(void);      /* the saved play mode for Play All and other in-order starts (Shuffle -> Sequential) */
 int ui_apply_eq(int preset);
 int ui_eq_select(int preset);    /* central EQ apply+persist (eq_preset + eq_last); 0 ok, -1 send failed */
 int ui_view_playing(void);       /* 15a: the play state Now Playing / Home / saver draw (facade while casting, else ui_is_playing()) */
@@ -297,16 +341,24 @@ int  ui_pp_icon_playing(int real_playing);   /* returns the play/pause glyph sta
 const char *ui_eq_name(int i);   /* EQ preset name for index 0..20 (drawer toast) */
 void ui_rescan_library(void);
 int ui_theme_reload_setting(const char *screen,const char *key,int previous);
+int ui_theme_setting_pending(const char *key);   /* 1 while a deferred UI reload waits to apply this setting */
 int  ui_theme_reload(const char *screen);   /* re-launch the UI to apply a theme change (main.c) */
 int  ui_play_mode_now(void);           /* the play mode the player is using (0..4), -1 unknown (main.c) */
-int  ui_queue_jump(int ord1);          /* Up Next: type-0 jump to 1-based position in the current queue (0 = sent) */
+int ui_queue_jump(int base_id);       /* Type-0 jump by LIST_SONG_0 ID (0 = sent, -ERANGE = ID outside the wire range). */
+int  ui_queue_list_type(void);         /* list type of the queue diskOS started and still trusts (main.c); 0 = unknown */
 /* play a library list (0100): list_type 0=all,2=artist,3=album,10=genre;
  * name = artist/album/genre (NULL/"" for all); pos1 = 1-based start track. */
 int  ui_play_list(int list_type, const char *name, int pos1);   /* 1 = the play was sent (else refused/failed, toasted) */
 int  ui_play_favorite(int love_id, int pos1);   /* V2.57 favourites queue from this MY_LOVE.ID (row pos1) */
 int  ui_press_travel(void);   /* px the current/last touch moved; tap handlers under swipes ignore a moved press */
+int  ui_play_folder_track(const char *dir, int id); /* IPC_FOLDER_STALE if the stock slot expired */
+int  ui_play_folder_all(const char *dir);
+void folderbrowser_cancel_pending(void);
+struct mdb_cue_backing;
+int  ui_play_backing_track(const char *path, const struct mdb_cue_backing *backing, uint64_t listed_epoch);
 int  ui_play_song_by_path(const char *path);   /* folder browser: play a track by absolute path (1=ok) */
 int  ui_play_playlist(long pid, int pos);
+int  ui_play_playlist_occurrence(long pid, long long occurrence);   /* a tapped row by its membership ID */
 /* swipe sensitivity (px of horizontal travel needed for a back-swipe); lower = more sensitive */
 void ui_set_swipe_thresh(int px);
 void ui_apply_swipe_thresh(int px);   /* live apply, no persist (for slider drag) */
@@ -347,6 +399,7 @@ void ui_set_np_style(int vinyl);   /* 0 = cover (rounded square), 1 = vinyl (dis
 void ui_vinyl_spin(int want);      /* drive the vinyl spin from the main loop */
 int  ui_volume_panel_is(const lv_obj_t *o);   /* the volume overlay (a clickable top-layer readout, not a dialog) */
 int  ui_volume_hit(int x, int y);             /* the volume overlay is up and (x,y) lies on it */
+void ui_volume_cancel_touch(lv_indev_t *in);
 void ui_show_volume(int vol);      /* show the on-screen volume bar (auto-hides) */
 /* home */
 void home_create(lv_obj_t *root);
@@ -357,6 +410,7 @@ void home_set_status(int batt, int charging, int wifi, int bt);
 void home_set_weather(const char *text);
 /* weather.c */
 void weather_fetch_async(void);
+void weather_wake(void);
 void weather_poll(lv_timer_t *t);
 void weather_set_enabled(int on);   /* Settings: on/off passive weather + background fetch */
 /* Request-start hold, reason-counted (hold(1) / hold(0) must pair; unpaired release ignored). While held NO
@@ -424,6 +478,13 @@ void search_set_song_click_cb(library_song_click_cb_t cb);  /* tap a search resu
 int  library_drill_context(int *list_type, char *name, int cap);
 /* step one level back within the library; 0 if already at the top menu */
 int  library_back(void);
+enum library_back_route { LIB_BACK_SCREEN, LIB_BACK_GRID, LIB_BACK_PAGE, LIB_BACK_DEEP };
+enum library_back_route library_back_route(void);
+bool library_back_preview_begin(lv_obj_t **moving, lv_obj_t **stationary);
+bool library_back_preview_valid(void);
+void library_back_preview_end(bool commit);
+int  library_grid_open(void);
+int  library_at_menu(void);   /* side-effect free: the top menu, not deep-linked (library_back would return 0 and change nothing) */
 /* the next Library entry starts at its top-level menu, as a fresh start does (Home swipe) */
 void library_reset_top(void);
 #include "art_identity.h"

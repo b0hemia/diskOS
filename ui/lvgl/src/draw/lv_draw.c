@@ -201,6 +201,7 @@ bool lv_draw_dispatch_layer(lv_display_t * disp, lv_layer_t * layer)
     while(t) {
         lv_draw_task_t * t_next = t->next;
         if(t->state == LV_DRAW_TASK_STATE_READY) {
+            _draw_info.sweep_progress = true;
             if(t_prev) t_prev->next = t->next;      /*Remove it by assigning the next task to the previous*/
             else layer->draw_task_head = t_next;    /*If it was the head, set the next as head*/
 
@@ -260,6 +261,7 @@ bool lv_draw_dispatch_layer(lv_display_t * disp, lv_layer_t * layer)
                 lv_draw_image_dsc_t * draw_dsc = t_src->draw_dsc;
                 if(draw_dsc->src == layer) {
                     t_src->state = LV_DRAW_TASK_STATE_QUEUED;
+                    _draw_info.sweep_progress = true;
                     lv_draw_dispatch_request();
                     break;
                 }
@@ -275,6 +277,7 @@ bool lv_draw_dispatch_layer(lv_display_t * disp, lv_layer_t * layer)
         while(u) {
             int32_t taken_cnt = u->dispatch_cb(u, layer);
             if(taken_cnt != LV_DRAW_UNIT_IDLE) task_dispatched = true;
+            if(taken_cnt > 0) _draw_info.sweep_progress = true;
             u = u->next;
         }
     }
@@ -302,6 +305,17 @@ void lv_draw_dispatch_request(void)
 #endif
 }
 
+void lv_draw_sweep_begin(void)
+{
+    _draw_info.sweep_alloc_failed = false;
+    _draw_info.sweep_progress = false;
+}
+
+bool lv_draw_sweep_stalled(void)
+{
+    return _draw_info.sweep_alloc_failed && !_draw_info.sweep_progress;
+}
+
 uint32_t lv_draw_get_unit_count(void)
 {
     return _draw_info.unit_cnt;
@@ -327,6 +341,7 @@ lv_draw_task_t * lv_draw_get_next_available_task(lv_layer_t * layer, lv_draw_tas
                t->preferred_draw_unit_id != LV_DRAW_UNIT_NONE &&
                t->preferred_draw_unit_id != draw_unit_id) {
                 t->state = LV_DRAW_TASK_STATE_READY;
+                _draw_info.sweep_progress = true;
             }
             /*Not queued yet, leave this layer while the first task will be queued*/
             else if(t->state != LV_DRAW_TASK_STATE_QUEUED) {
@@ -439,6 +454,7 @@ void * lv_draw_layer_alloc_buf(lv_layer_t * layer)
     layer->draw_buf = lv_draw_buf_create(w, h, layer->color_format, 0);
 
     if(layer->draw_buf == NULL) {
+        _draw_info.sweep_alloc_failed = true;
         LV_LOG_WARN("Allocating layer buffer failed. Try later");
         return NULL;
     }

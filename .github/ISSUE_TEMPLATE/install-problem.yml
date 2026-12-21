@@ -1,0 +1,65 @@
+name: Install or restore problem
+description: The installer stopped, failed or showed an error code (E... or F...).
+title: "Installer: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Before you post: most installer errors say "Nothing was written", which means the Disc was not changed. Check docs/INSTALL.md and RECOVERY.txt for the code you saw.
+  - type: input
+    id: installer
+    attributes:
+      label: Installer version
+      description: The release you downloaded, for example 1.2.3.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Computer
+      options:
+        - Windows
+        - macOS (Apple silicon)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: action
+    attributes:
+      label: What were you doing?
+      options:
+        - Install diskOS
+        - Restore stock firmware
+        - Remove diskOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: fiio
+    attributes:
+      label: FiiO firmware on the Disc
+      description: For example V2.57. If diskOS runs, it is the Firmware row in Settings > Device > Device Info.
+  - type: dropdown
+    id: works
+    attributes:
+      label: Does the Disc still start and play normally?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Full installer log
+      description: Paste the whole log, from the first line to the error. The log shows the error code and the reason above it.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Earlier attempts, other tools you used on this Disc, a FiiO update that failed, and so on.

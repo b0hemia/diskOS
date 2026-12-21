@@ -4,6 +4,13 @@
  * SYSTEM_CORE_ONLY); the bottom half is the LVGL flow. */
 #include "system.h"
 #include "config.h"
+#ifdef SYSTEM_CORE_ONLY
+#define N_(s) s                /* host test builds (tests, tools) carry no catalog (i18n.h): the English text */
+#define sys_tr(s) (s)
+#else
+#include "i18n.h"
+#define sys_tr(s) tr(s)        /* a value text shown by Device Info / Battery & Power */
+#endif
 #include "ota_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,7 +133,7 @@ void sys_battery_text(const sys_paths_t *pp, int with_temp, char *buf, size_t n)
     snprintf(path, sizeof path, "%s/cycle_count", p->batt_dir); if(read_small(path, cy, sizeof cy) != 0) cy[0] = 0;
     if(pct >= 0) snprintf(buf, n, "%d%%", pct); else snprintf(buf, n, "--");
     if(hl[0]){ size_t l = strlen(buf); snprintf(buf + l, n - l, ", %s", hl); }
-    if(cy[0]){ size_t l = strlen(buf); snprintf(buf + l, n - l, ", %s cycles", cy); }
+    if(cy[0]){ size_t l = strlen(buf); char c[48]; snprintf(c, sizeof c, sys_tr("%s cycles"), cy); snprintf(buf + l, n - l, ", %s", c); }
     if(with_temp && battery_temp_text(p, tp, sizeof tp) == 0){ size_t l = strlen(buf); snprintf(buf + l, n - l, ", %s", tp); }
 }
 int sys_about_collect(const sys_paths_t *pp, const char *diskos_id, sys_about_row_t *rows, int max){
@@ -136,28 +143,28 @@ int sys_about_collect(const sys_paths_t *pp, const char *diskos_id, sys_about_ro
     read_small(p->version_in, vi, sizeof vi);
     if(sys_kv(vi, "PRODUCT", prod, sizeof prod) != 0) snprintf(prod, sizeof prod, "--");
     for(char *c = prod; *c; c++) if(*c == '_') *c = ' ';
-    add_row(rows, &n, max, "Model", "%s", prod);
+    add_row(rows, &n, max, N_("Model"), "%s", prod);   /* labels: catalog keys, translated where Device Info shows them */
     int mv = sys_kv(vi, "MAIN_OS_VER", mainv, sizeof mainv) == 0 ? atoi(mainv) : 0;
     int rv = sys_kv(vi, "RECOVERY_OS_VER", recv, sizeof recv) == 0 ? atoi(recv) : 0;
     char fw[16]; sys_fw_label(mv, fw, sizeof fw);
-    if(rv > 0) add_row(rows, &n, max, "Firmware", "%s (recovery %d)", fw, rv);
-    else       add_row(rows, &n, max, "Firmware", "%s", fw);
+    if(rv > 0) add_row(rows, &n, max, N_("Firmware"), sys_tr("%s (recovery %d)"), fw, rv);
+    else       add_row(rows, &n, max, N_("Firmware"), "%s", fw);
     add_row(rows, &n, max, "diskOS", "%s", diskos_id && *diskos_id ? diskos_id : "--");
-    add_row(rows, &n, max, "Wi-Fi MAC", "%s", read_small(p->wlan_mac, mac, sizeof mac) == 0 && mac[0] ? mac : "--");
-    add_row(rows, &n, max, "Bluetooth MAC", "%s", read_small(p->bt_mac, mac, sizeof mac) == 0 && mac[0] ? mac : "unavailable");
+    add_row(rows, &n, max, N_("Wi-Fi MAC"), "%s", read_small(p->wlan_mac, mac, sizeof mac) == 0 && mac[0] ? mac : "--");
+    add_row(rows, &n, max, N_("Bluetooth MAC"), "%s", read_small(p->bt_mac, mac, sizeof mac) == 0 && mac[0] ? mac : sys_tr("unavailable"));
     struct statvfs sv;
     if(sys_is_mounted(p->mounts, p->sd_root) && statvfs(p->sd_root, &sv) == 0 && sv.f_blocks){
         unsigned long long tot = (unsigned long long)sv.f_blocks * sv.f_frsize, fr = (unsigned long long)sv.f_bavail * sv.f_frsize;
         char a[16], c[16]; sys_fmt_bytes(tot - (unsigned long long)sv.f_bfree * sv.f_frsize, a, sizeof a); sys_fmt_bytes(fr, c, sizeof c);
         char t[16]; sys_fmt_bytes(tot, t, sizeof t);
-        add_row(rows, &n, max, "SD card", "%s used, %s free of %s", a, c, t);
-    } else add_row(rows, &n, max, "SD card", "unavailable");
+        add_row(rows, &n, max, N_("SD card"), sys_tr("%s used, %s free of %s"), a, c, t);
+    } else add_row(rows, &n, max, N_("SD card"), "%s", sys_tr("unavailable"));
     if(statvfs(p->data_root, &sv) == 0){
         char c[16]; sys_fmt_bytes((unsigned long long)sv.f_bavail * sv.f_frsize, c, sizeof c);
-        add_row(rows, &n, max, "Internal", "%s free", c);
+        add_row(rows, &n, max, N_("Internal"), sys_tr("%s free"), c);
     }
     sys_battery_text(p, 0, b, sizeof b);
-    add_row(rows, &n, max, "Battery", "%s", b);
+    add_row(rows, &n, max, N_("Battery"), "%s", b);
     return n;
 }
 
@@ -283,7 +290,8 @@ int sys_fetch_latest(char *tag, size_t n){
  * diskos.conf entirely. */
 static const char *const RESET_KEYS[] = {
     "brightness", "swipe_thresh", "saver_idx", "saver_style", "screenoff_idx",
-    "anim", "time_24h", "accent_mode", "accent_color", "np_style", "theme_preset", "theme_variant",
+    "anim", "time_24h", "accent_mode", "accent_color", "np_style", "theme_preset", "theme_sel",
+    "theme_before", "theme_before_p", "theme_trial", "theme_variant",
     "outdoor", "boot_default", "weather_on", "weather_loc", "artcache", "sleep_idx", "sleep_action", "idle_off_idx",
     "qs_transport", "track_numbers", "album_view", "online_art", "online_lyrics", "ota_auto",
     "custom_ov_mask", "custom_ov_font", "custom_ov_pos", NULL
@@ -343,8 +351,28 @@ static lv_obj_t *dlg_text(const ui_dialog_t *d, const char *txt, theme_color_rol
 static void modal_simple(const char *title, const char *body){          /* one "OK" */
     ui_dialog_t d = dlg_open(title);
     dlg_text(&d, body, THEME_CLR_TEXT_MUTED);
-    ui_dialog_button(&d, "OK", THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.ok");
+    ui_dialog_button(&d, tr("OK"), THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.ok");
     ui_dialog_finalize(&d);
+}
+
+/* ---- Rollback notice: boot rolled an update back (contract section 5). Shown once at startup (the marker is removed
+ * before anything is shown). A crash loop or a failed verification "didn't start"; an unhealthy trial was "not kept".
+ * Go back (the user's own choice) and an unreadable marker show nothing. "This device is running diskOS %s" = the
+ * RUNNING version: the marker's restored= can say "flashed", and the build that runs is what the user has now. The
+ * notices promise nothing about later installs (the rejected list is short, may not save, a reflash clears it). ---- */
+void system_ota_rollback_notice(void){
+    char failed[40], body[640];
+    int r = ota_rollback_take(&OTA_DEV, failed, sizeof failed);
+    if(r == OTA_RB_CRASHLOOP && failed[0])
+        snprintf(body, sizeof body, tr("diskOS %s exceeded the startup retry limit. This device is running diskOS %s."), failed, DISKOS_VERSION);
+    else if(r == OTA_RB_CRASHLOOP)
+        snprintf(body, sizeof body, tr("The update exceeded the startup retry limit. This device is running diskOS %s."), DISKOS_VERSION);
+    else if(r == OTA_RB_VERIFY)
+        snprintf(body, sizeof body, tr("The saved update failed its safety check. This device is running diskOS %s."), DISKOS_VERSION);
+    else if(r == OTA_RB_UNHEALTHY && failed[0])
+        snprintf(body, sizeof body, tr("Confirmation was not saved for diskOS %s. This device is running diskOS %s. Playback or tapping Keep can confirm a trial."), failed, DISKOS_VERSION);
+    else return;
+    modal_simple(r == OTA_RB_UNHEALTHY ? tr("Update not kept") : tr("Update didn't start"), body);
 }
 
 /* ---- Device Info (what the old About row showed is in its diskOS line) ---- */
@@ -353,16 +381,11 @@ void system_about_open(int v){
     sys_about_row_t rows[12];
     char id[40]; settings_diskos_id(id, sizeof id);
     int n = sys_about_collect(NULL, id, rows, 12);
-    int rb = ota_rollback_take(&OTA_DEV);                    /* boot rolled a failed update back: tell the user once */
-    ui_dialog_t d = dlg_open("Device Info");
-    if(rb){
-        char note[80]; snprintf(note, sizeof note, "Update failed to start - back on %s", DISKOS_VERSION);
-        dlg_text(&d, note, THEME_CLR_STATUS_WARNING);
-    }
+    ui_dialog_t d = dlg_open(tr("Device Info"));
     lv_obj_set_style_pad_row(d.content, 6, 0);
     for(int i = 0; i < n; i++){                              /* the rows live in the dialog body: it scrolls, no nested list */
         lv_obj_t *l = lv_label_create(d.content);
-        lv_label_set_text(l, rows[i].label);
+        lv_label_set_text(l, tr(rows[i].label));
         lv_obj_set_width(l, LV_PCT(100));                    /* rows read left to right, as before */
         lv_obj_set_style_text_font(l, TF(UI_12), 0);
         lv_obj_set_style_text_color(l, TC(TEXT_MUTED), 0);
@@ -373,7 +396,7 @@ void system_about_open(int v){
         lv_obj_set_style_text_font(v, TF(UI_14), 0);
         lv_obj_set_style_text_color(v, TC(TEXT_PRIMARY), 0);
     }
-    ui_dialog_button(&d, "Close", THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.about_close");
+    ui_dialog_button(&d, tr("Close"), THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.about_close");
     ui_dialog_finalize(&d);
 }
 
@@ -382,11 +405,11 @@ void system_update_sd_open(int v){
     (void)v;
     sys_update_t u; memset(&u, 0, sizeof u);
     if(!sys_is_mounted(SYS_DEV_PATHS.mounts, SYS_DEV_PATHS.sd_root) || !sys_find_update(SYS_DEV_PATHS.sd_root, &u)){ ui_toast("No update file found on the SD card"); return; }
-    char body[300], ver[16]; sys_fw_label(u.version, ver, sizeof ver);
-    snprintf(body, sizeof body, "Found a file named like a stock update (%s, unchecked). diskOS does not use it. A stock update replaces diskOS: set Default UI to stock, run stock's updater, then reinstall diskOS with the installer.", ver);
-    ui_dialog_t d = dlg_open("Update file");
+    char body[640], ver[16]; sys_fw_label(u.version, ver, sizeof ver);
+    snprintf(body, sizeof body, tr("Found a file named like a stock update (%s, unchecked). diskOS does not use it. A stock update replaces diskOS: set Default UI to stock, run stock's updater, then reinstall diskOS with the installer."), ver);
+    ui_dialog_t d = dlg_open(tr("Update file"));
     dlg_text(&d, body, THEME_CLR_STATUS_WARNING);
-    ui_dialog_button(&d, "OK", THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.ok");
+    ui_dialog_button(&d, tr("OK"), THEME_CLR_ACCENT_EMPHASIS, cb_close, "system.ok");
     ui_dialog_finalize(&d);
 }
 
@@ -437,7 +460,7 @@ static void notice_poll(void){
     int cmp = sys_ver_cmp(g_notice.announced, g_notice.available);
     if(!system_ota_available() || (cmp != -1 && !(g_notice.waiting && cmp == 0)) ||
        !ui_ota_idle() || g_m ||
-       ota_pcm_running(&OTA_DEV) || ota_pending(&OTA_DEV, pending, sizeof pending)) return;
+       ota_pending(&OTA_DEV, pending, sizeof pending)) return;
     /* Save once before display, then retry a refused hint on later idle polls.
      * Reboot clears waiting: a crash may suppress a note, but cannot repeat it. */
     if(cmp == -1){
@@ -516,17 +539,17 @@ static void dl_tick(lv_timer_t *t){
     if(state == 2){ pthread_join(g_dl.th, NULL); atomic_store(&g_dl.state, 3); }
     if(!ui_screen_backlight_on() || (g_m && g_m != g_dl_owner)) return;
     lv_timer_delete(t); g_dl_tm = NULL;
-    int rc = g_dl.rc; char body[120];
+    int rc = g_dl.rc; char body[400];
     atomic_store(&g_dl.state, 0);
     modal_close();
     if(rc == OTA_OK){
-        snprintf(body, sizeof body, "diskOS %s is ready. Restart to finish updating.", g_dl.pg.version);
+        snprintf(body, sizeof body, tr("diskOS %s is ready. Restart to finish updating."), g_dl.pg.version);
         settings_restart_prompt(body);
     } else if(rc == OTA_E_CANCEL) ui_toast("Update cancelled");
     else if(rc == OTA_E_SPACE){
-        snprintf(body, sizeof body, "%s (need %d MB free).", ota_err_text(rc), (int)((g_dl.pg.need_free + (1 << 20) - 1) >> 20));
-        modal_simple("Update failed", body);
-    } else modal_simple("Update failed", ota_err_text(rc));
+        snprintf(body, sizeof body, tr("%s (need %d MB free)."), tr(ota_err_text(rc)), (int)((g_dl.pg.need_free + (1 << 20) - 1) >> 20));
+        modal_simple(tr("Update failed"), body);
+    } else modal_simple(tr("Update failed"), tr(ota_err_text(rc)));
 }
 static void cb_dl_cancel(lv_event_t *e){
     if(lv_event_get_code(e) == LV_EVENT_CLICKED)
@@ -542,7 +565,7 @@ static void cb_ota_go(lv_event_t *e){
     const char *tag = lv_obj_get_user_data(lv_event_get_target(e));
     snprintf(g_dl.tag, sizeof g_dl.tag, "%s", tag);
     if(pthread_create(&g_dl.th, NULL, dl_thread, NULL) != 0){ atomic_store(&g_dl.state, 0); modal_close(); ui_toast("Couldn't start the update"); return; }
-    ui_dialog_t d = dlg_open("Updating diskOS");
+    ui_dialog_t d = dlg_open(tr("Updating diskOS"));
     g_dl_owner = g_m;
     lv_obj_add_event_cb(g_dl_owner, dl_delete, LV_EVENT_DELETE, NULL);
     g_dl_lbl = dlg_text(&d, tr("Downloading..."), THEME_CLR_TEXT_MUTED);
@@ -564,8 +587,8 @@ static void chk_tick(lv_timer_t *t){
     if(g_check.drop){ atomic_store(&g_chk.state, 0); return; }
     if(st == 2) notice_result(g_chk.tag, g_chk.bundle);
     if(g_check.origin == CHECK_AUTO){ atomic_store(&g_chk.state, 0); return; }
-    if(st == 3){ atomic_store(&g_chk.state, 0); modal_simple("Check failed", "Couldn't reach GitHub. Check the Wi-Fi connection and try again."); return; }
-    char body[260]; int c = sys_ver_cmp(DISKOS_VERSION, g_chk.tag);
+    if(st == 3){ atomic_store(&g_chk.state, 0); modal_simple(tr("Check failed"), tr("Couldn't reach GitHub. Check the Wi-Fi connection and try again.")); return; }
+    char body[640]; int c = sys_ver_cmp(DISKOS_VERSION, g_chk.tag);
     atomic_store(&g_chk.state, 0);
     if(c == -1 && g_chk.bundle && ota_supported(&OTA_DEV) && !ota_allowed()){    /* reported, never downloaded */
         snprintf(body, sizeof body, tr("diskOS %s is available (you have %s). Updates are turned off in Settings. Turn on Allow diskOS Updates, or install it with the installer from github.com/b0hemia/diskos."), g_chk.tag, DISKOS_VERSION);
@@ -576,21 +599,23 @@ static void chk_tick(lv_timer_t *t){
         snprintf(body, sizeof body, tr("diskOS %s is available (you have %s). Download and install it now?"), g_chk.tag, DISKOS_VERSION);
         char *offer = strdup(g_chk.tag);
         if(!offer){ ui_toast("Couldn't start the check"); return; }
-        ui_dialog_t d = dlg_open("diskOS update");
+        ui_dialog_t d = dlg_open(tr("diskOS update"));
         dlg_text(&d, body, THEME_CLR_TEXT_MUTED);
-        lv_obj_t *later = ui_dialog_button(&d, "Later", THEME_CLR_TEXT_SECONDARY, cb_ota_later, "system.ota_later");
-        lv_obj_t *go = ui_dialog_button(&d, "Update", THEME_CLR_ACCENT_EMPHASIS, cb_ota_go, "system.ota_go");
+        lv_obj_t *later = ui_dialog_button(&d, tr("Later"), THEME_CLR_TEXT_SECONDARY, cb_ota_later, "system.ota_later");
+        lv_obj_t *go = ui_dialog_button(&d, tr("Update"), THEME_CLR_ACCENT_EMPHASIS, cb_ota_go, "system.ota_go");
         lv_obj_set_user_data(later, offer);
         lv_obj_set_user_data(go, offer);
+        kit_tag_fill(later, KIT_BUTTON, KIT_FILL_NEUTRAL);
+        kit_tag_fill(go, KIT_BUTTON, KIT_FILL_NEUTRAL);
         lv_obj_add_event_cb(go, offer_delete, LV_EVENT_DELETE, offer);
         ui_dialog_finalize(&d);
         return;
     }
-    if(c == -1) snprintf(body, sizeof body, "diskOS %s is available (you have %s), but it has no in-app update. Download it from github.com/b0hemia/diskos and install it with the installer.", g_chk.tag, DISKOS_VERSION);
-    else if(c == 0) snprintf(body, sizeof body, "You have the latest release (%s).", DISKOS_VERSION);
-    else if(c == 1) snprintf(body, sizeof body, "You have %s, newer than the latest release (%s).", DISKOS_VERSION, g_chk.tag);
-    else snprintf(body, sizeof body, "Latest release: %s. Couldn't compare it with %s.", g_chk.tag, DISKOS_VERSION);
-    modal_simple("diskOS updates", body);
+    if(c == -1) snprintf(body, sizeof body, tr("diskOS %s is available (you have %s), but it has no in-app update. Download it from github.com/b0hemia/diskos and install it with the installer."), g_chk.tag, DISKOS_VERSION);
+    else if(c == 0) snprintf(body, sizeof body, tr("You have the latest release (%s)."), DISKOS_VERSION);
+    else if(c == 1) snprintf(body, sizeof body, tr("You have %s, newer than the latest release (%s)."), DISKOS_VERSION, g_chk.tag);
+    else snprintf(body, sizeof body, tr("Latest release: %s. Couldn't compare it with %s."), g_chk.tag, DISKOS_VERSION);
+    modal_simple(tr("diskOS updates"), body);
 }
 /* All coordinator entry points run on the UI thread. Eligibility wiring
  * cancels automatic-only work; attached manual work is unaffected. */
@@ -673,7 +698,7 @@ void system_ota_auto_poll(void){
     if(!active) g_auto_attempt_at = now;
     char pending[40];
     int eligible = ota_allowed() && ota_supported(&OTA_DEV) && ui_ota_idle() &&
-        !g_m && !atomic_load(&g_dl.state) && !ota_pcm_running(&OTA_DEV) && auto_wifi_up() &&
+        !g_m && !atomic_load(&g_dl.state) && auto_wifi_up() &&
         !ota_pending(&OTA_DEV, pending, sizeof pending);
     if(!eligible){ system_ota_check_cancel_auto(); return; }
     if(atomic_load(&g_chk.state)) return;
@@ -772,11 +797,11 @@ void system_check_update_open(int v){
     char pv[40];
     if(atomic_load(&g_dl.state) != 0){ ui_toast("Already updating"); return; }
     if(ota_allowed() && ota_pending(&OTA_DEV, pv, sizeof pv)){   /* a verified bundle is already staged: only a restart is left */
-        char n[120]; snprintf(n, sizeof n, "diskOS %s is ready. Restart to finish updating.", pv);
+        char n[400]; snprintf(n, sizeof n, tr("diskOS %s is ready. Restart to finish updating."), pv);
         settings_restart_prompt(n);
         return;
     }
-    if(ota_wifi_down(&OTA_DEV)){ modal_simple("Check failed", "Wi-Fi is not connected. Connect to Wi-Fi and try again."); return; }
+    if(ota_wifi_down(&OTA_DEV)){ modal_simple(tr("Check failed"), tr("Wi-Fi is not connected. Connect to Wi-Fi and try again.")); return; }
     if(atomic_load(&g_chk.state) != 0){
         if(g_check.origin == CHECK_AUTO && !g_check.drop){
             ota_policy_note_manual(&g_auto_policy, g_auto_enabled);
@@ -804,10 +829,10 @@ void system_names_reset_applied(void){
 }
 void system_reset_open(int v){
     (void)v;
-    ui_dialog_t d = dlg_open("Reset diskOS settings?");
-    dlg_text(&d, "Resets look, behaviour, both Disc names and paired nicknames. Keeps music, pairings, Wi-Fi, Last.fm, EQ and audio. Reboot for network; Bluetooth on for nicknames.", THEME_CLR_TEXT_MUTED);
-    ui_dialog_button(&d, "Cancel", THEME_CLR_TEXT_SECONDARY, cb_close, "system.reset_cancel");
-    ui_dialog_button(&d, "Reset", THEME_CLR_STATUS_DANGER, cb_reset_go, "system.reset_go");
+    ui_dialog_t d = dlg_open(tr("Reset diskOS settings?"));
+    dlg_text(&d, tr("Resets look, behaviour, both Disc names and paired nicknames. Keeps music, pairings, Wi-Fi, Last.fm, EQ and audio. Reboot for network; Bluetooth on for nicknames."), THEME_CLR_TEXT_MUTED);
+    ui_dialog_button(&d, tr("Cancel"), THEME_CLR_TEXT_SECONDARY, cb_close, "system.reset_cancel");
+    ui_dialog_button(&d, tr("Reset"), THEME_CLR_STATUS_DANGER, cb_reset_go, "system.reset_go");
     ui_dialog_finalize(&d);
 }
 #endif

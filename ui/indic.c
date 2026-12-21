@@ -651,6 +651,9 @@ void indic_stack_fit(lv_obj_t *first, lv_obj_t *second, lv_obj_t *third)
         lv_obj_t *obj = items[i];
         int y = lv_obj_get_y(obj);
         int height = indic_line_height(lv_label_get_text(obj), lv_obj_get_style_text_font(obj, 0));
+        if(lv_label_get_long_mode(obj) == LV_LABEL_LONG_DOT)
+            height += lv_obj_get_style_space_top(obj, LV_PART_MAIN) +
+                      lv_obj_get_style_space_bottom(obj, LV_PART_MAIN);
         height = LV_MAX(height, lv_obj_get_height(obj));
         int shift = LV_MAX(0, bottom + 1 - y);
         lv_obj_set_style_min_height(obj, height, INDIC_GEOMETRY);

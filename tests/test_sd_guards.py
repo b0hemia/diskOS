@@ -116,6 +116,9 @@ class ShellGuardTests(unittest.TestCase):
         payload = payload.replace('/|/tmp|/tmp/|', '/|' + str(self.root) + '|' + str(self.root) + '/|')
         payload = payload.replace('/usr/data/diskos_rmguard.log', str(self.root / 'no-log-dir/log'))
         payload = payload.replace('/bin/busybox', bb)
+        self.mounts = self.root / 'mounts'
+        self.mounts.write_text('/dev/mmcblk0p1 %s exfat rw 0 0\n' % self.mount)
+        payload = payload.replace('/proc/mounts', str(self.mounts))
         self.guard = self.root / 'guard'
         self.guard.write_text(payload)
         self.guard.chmod(0o755)
@@ -162,6 +165,52 @@ class ShellGuardTests(unittest.TestCase):
         subprocess.run([str(self.guard), '-rf', str(self.mount)], check=True, capture_output=True)
         self.assertFalse(self.mount.exists())
 
+
+    def staging(self):
+        stage = self.mount / 'SNOWSKY_DISC_update_images'
+        (stage / 'main_os').mkdir(parents=True)
+        (stage / 'main_os' / 'part.enc').write_bytes(b'partial-download')
+        return stage
+
+    def test_stock_update_clears_its_own_staging_folder(self):
+        # Stock's update runs "rm -rf <card>/SNOWSKY_DISC_update_images" before unzipping; a stale folder
+        # left by a failed attempt must go, or every later update fails.
+        stage = self.staging()
+        subprocess.run([str(self.guard), '-rf', str(stage)], check=True, capture_output=True, timeout=5)
+        self.assertFalse(stage.exists())
+        self.assertEqual(self.track.read_bytes(), b'precious-music')
+
+    def test_staging_exception_is_exact(self):
+        stage = self.staging()
+        calls = [['-rf', str(stage) + '/'], ['-r', str(stage)], ['-f', '-r', str(stage)],
+                 ['-rf', '--', str(stage)], ['-rf', str(stage), str(self.music)],
+                 ['-rf', str(self.alias) + '/SNOWSKY_DISC_update_images'],
+                 ['-rf', str(stage / 'main_os')]]
+        for args in calls:
+            with self.subTest(args=args):
+                subprocess.run([str(self.guard), *args], check=True, capture_output=True, timeout=5)
+                self.assertTrue((stage / 'main_os' / 'part.enc').exists())
+                self.assertEqual(self.track.read_bytes(), b'precious-music')
+
+    def test_staging_name_as_link_or_file_is_kept(self):
+        link = self.mount / 'SNOWSKY_DISC_update_images'
+        link.symlink_to(self.music)
+        subprocess.run([str(self.guard), '-rf', str(link)], check=True, capture_output=True, timeout=5)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.track.read_bytes(), b'precious-music')
+        link.unlink(); link.write_bytes(b'not-a-folder')
+        subprocess.run([str(self.guard), '-rf', str(link)], check=True, capture_output=True, timeout=5)
+        self.assertTrue(link.exists())
+
+    def test_staging_needs_mounted_card_and_no_inner_mount(self):
+        stage = self.staging()
+        for table in ('', '/dev/mmcblk0p1 %s exfat rw 0 0\n/dev/sda1 %s vfat rw 0 0\n' % (self.mount, stage),
+                      '/dev/mmcblk0p1 %s exfat rw 0 0\n/dev/sda1 %s/main_os vfat rw 0 0\n' % (self.mount, stage)):
+            with self.subTest(table=table):
+                self.mounts.write_text(table)
+                subprocess.run([str(self.guard), '-rf', str(stage)], check=True, capture_output=True, timeout=5)
+                self.assertTrue((stage / 'main_os' / 'part.enc').exists())
+                self.assertEqual(self.track.read_bytes(), b'precious-music')
 
 
 def _diskos_selected(temp):
@@ -348,13 +397,14 @@ class InstallHookOutcomeTests(unittest.TestCase):
         for name in ('keyauthz', 'update.manifest'):
             openssl('dgst', '-sha256', '-sign', key, '-out', pending / (name + '.sig'), pending / name)
 
-    def run_worker(self, expected=0):
+    def run_worker(self, expected=0, *, read_log=True):
         result = subprocess.run(['/bin/sh', str(self.script), '__worker',
                                  str(self.runtime / 'pid'), str(self.runtime / 'done')],
                                 env=dict(os.environ, PATH=f'{self.bin}:' + os.environ['PATH']),
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stderr)
-        return (self.data / 'diskos_install.log').read_text()
+        if read_log:
+            return (self.data / 'diskos_install.log').read_text()
 
     def test_verified_trial_replaces_unverified_old_ui(self):
         self.signed_trial()
@@ -371,6 +421,143 @@ class InstallHookOutcomeTests(unittest.TestCase):
         self.assertTrue((self.runtime / '.diskos_ready').is_file())
         self.assertIn('BUILD=trial', (self.runtime / '.diskos_run').read_text())
         self.assertFalse((self.data / 'mq_ui.rejected').exists())
+
+    def test_ordinary_enospc_reclaims_only_quarantine(self):
+        (self.opt / 'mq_ui').write_bytes(self.ui)
+        keep = self.data / 'updates' / 'private'
+        keep.parent.mkdir()
+        keep.write_bytes(b'keep')
+        self.executable(self.bin / 'df', '''#!/bin/sh
+printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'test 10 7 3 70% test'
+''')
+        self.executable(self.bin / 'cp', '''#!/bin/sh
+echo copy >> "$2.calls"
+if [ -f "$(dirname "$2")/mq_ui.rejected" ]; then
+    printf partial > "$2"
+    echo "cp: write error: No space left on device" >&2
+    exit 1
+fi
+[ ! -e "$2" ] || exit 2
+exec /bin/cp "$@"
+''')
+        log = self.run_worker()
+        self.assertIn('No space left on device', log)
+        self.assertEqual((self.data / '.mq_ui.tmp.calls').read_text().splitlines(), ['copy', 'copy'])
+        self.assertEqual((self.data / 'mq_ui').read_bytes(), self.ui)
+        self.assertTrue((self.runtime / '.diskos_ready').is_file())
+        self.assertFalse((self.data / 'mq_ui.rejected').exists())
+        self.assertEqual(keep.read_bytes(), b'keep')
+        reports = list(self.runtime.glob('diskos-stage.*'))
+        self.assertEqual(len(reports), 1)
+        diagnostic = (f'(rc=1, size={len(self.ui)} bytes, available before copy=3 KiB): '
+                      'cp: write error: No space left on device')
+        self.assertIn(diagnostic, log)
+        self.assertIn(diagnostic, reports[0].read_text())
+
+    def test_reset_copy_failure_has_one_attempt_and_no_completion(self):
+        (self.opt / 'mq_ui').write_bytes(self.ui)
+        (self.data / 'mq_ui.rejected').write_bytes(b'older')
+        good = self.data / 'updates' / 'good'
+        good.mkdir(parents=True)
+        (good / 'mq_ui').write_bytes(b'previous')
+        self.executable(self.opt / 'bin/diskos-flashstate',
+                        '#!/bin/sh\n[ "$1" = check ] && exit 2\necho complete >&2\nexit 1\n')
+        self.executable(self.bin / 'cp', '''#!/bin/sh
+d=$(dirname "$2")
+for p in mq_ui mq_player mq_ui.rejected updates/good; do
+    [ ! -e "$d/$p" ] && [ ! -L "$d/$p" ] || exit 3
+done
+echo attempted >> "$2.calls"
+printf partial > "$2"
+echo "cp: write error: No space left on device" >&2
+exit 1
+''')
+        log = self.run_worker()
+        self.assertIn('reset incomplete', log)
+        self.assertNotIn('completion failed', log)
+        self.assertEqual((self.data / '.mq_ui.tmp.calls').read_text().splitlines(), ['attempted'])
+        self.assertFalse((self.runtime / '.diskos_ready').exists())
+        self.assertFalse((self.data / '.mq_ui.tmp').exists())
+        self.assertFalse((self.data / 'mq_player').is_symlink())
+        reports = list(self.runtime.glob('diskos-stage.*'))
+        self.assertEqual(len(reports), 1)
+        self.assertIn('No space left on device', reports[0].read_text())
+
+    def check_reclaim_refused(self):
+        (self.opt / 'mq_ui').write_bytes(self.ui)
+        self.executable(self.bin / 'cp', '''#!/bin/sh
+echo copy >> "$2.calls"
+printf partial > "$2"
+echo "cp: write error: No space left on device" >&2
+exit 1
+''')
+        log = self.run_worker()
+        self.assertEqual((self.data / '.mq_ui.tmp.calls').read_text().splitlines(), ['copy'])
+        self.assertFalse((self.data / '.mq_ui.tmp').exists())
+        self.assertFalse((self.runtime / '.diskos_ready').exists())
+        self.assertIn('final outcome -> stock UI will run', log)
+        return log
+
+    def test_enospc_preserves_symlink_or_irregular_quarantine(self):
+        rejected = self.data / 'mq_ui.rejected'
+        target = self.root / 'keep'
+        target.write_bytes(b'keep')
+        (self.data / 'mq_player').unlink()
+        (self.data / 'mq_ui').unlink()
+
+        rejected.symlink_to(target)
+        with self.subTest(kind='symlink'):
+            log = self.check_reclaim_refused()
+            self.assertEqual(rejected.readlink(), target)
+            self.assertEqual(target.read_bytes(), b'keep')
+            self.assertIn('No space left on device', log)
+
+        rejected.unlink()
+        (self.data / '.mq_ui.tmp.calls').unlink()
+        os.mkfifo(rejected)
+        with self.subTest(kind='fifo'):
+            log = self.check_reclaim_refused()
+            self.assertTrue(rejected.is_fifo())
+            self.assertIn('No space left on device', log)
+
+    def test_enospc_preserves_quarantine_if_source_cannot_be_verified(self):
+        self.executable(self.bin / 'sha256sum', '''#!/bin/sh
+case "$1" in */opt/mq_ui) echo "sha256sum: read error" >&2; exit 1;; esac
+exec /bin/sha256sum "$@"
+''')
+        log = self.check_reclaim_refused()
+        self.assertEqual((self.data / 'mq_ui.rejected').read_bytes(), b'old-unverified-build')
+        self.assertIn('sha256 mismatch', log)
+
+    def test_enospc_preserves_quarantine_if_unlink_fails(self):
+        self.executable(self.bin / 'rm', '''#!/bin/sh
+case "$2" in */mq_ui.rejected)
+    [ ! -e "$(dirname "$2")/.mq_ui.tmp" ] || exit 2
+    echo unlink >> "$2.calls"
+    exit 1;;
+esac
+exec /bin/rm "$@"
+''')
+        log = self.check_reclaim_refused()
+        rejected = self.data / 'mq_ui.rejected'
+        self.assertEqual(rejected.read_bytes(), b'old-unverified-build')
+        self.assertIn('No space left on device', log)
+        self.assertEqual(rejected.with_suffix('.rejected.calls').read_text().splitlines(), ['unlink'])
+
+    def test_reset_installs_and_completes_with_unopenable_log(self):
+        (self.opt / 'mq_ui').write_bytes(self.ui)
+        (self.data / 'diskos_install.log').mkdir()
+        (self.data / 'mq_ui.rejected').write_bytes(b'older')
+        self.executable(self.opt / 'bin/diskos-flashstate',
+                        '#!/bin/sh\n[ "$1" = check ] && exit 2\n'
+                        '[ "$1" = complete ] || exit 4\n'
+                        f'echo complete > "{self.data / "identity.calls"}"\n')
+        self.run_worker(read_log=False)
+        self.assertTrue((self.runtime / '.diskos_ready').is_file())
+        self.assertEqual((self.data / 'mq_ui').read_bytes(), self.ui)
+        self.assertEqual((self.data / 'mq_player').readlink(), self.data / 'mq_ui')
+        self.assertFalse((self.data / 'mq_ui.rejected').exists())
+        self.assertEqual((self.data / 'identity.calls').read_text(), 'complete\n')
 
     def test_no_verified_build_falls_back_to_stock(self):
         log = self.run_worker()
@@ -464,19 +651,33 @@ class BootHookValidatorOnRealFirmwareTests(unittest.TestCase):
 
     def test_extracted_block_keeps_helpers_and_all_launch_branches(self):
         # This also runs on hosts where namespace execution is unavailable.
-        block = _launch_block(self.patched().decode())
+        hook = self.patched().decode()
+        block = _launch_block(hook)
         self.assertIn(imagebuild._OTA_HELPERS, block)
         self.assertIn(imagebuild._OTA_BRANCH, block)
+        self.assertIn(imagebuild._RECOVERY, block)
         self.assertIn('el' + imagebuild._IF_LINE + '; then\n', block)
         gate = ('elif ' + imagebuild._SELECT_LINE +
                 ' && [ -f /tmp/.diskos_ready ] && [ "$COREDUMP_FLAG" == "1" ]; then\n')
         self.assertEqual(block.count(gate), 1)
         self.assertEqual(block.count('    /usr/data/mq_ui &\n'), 2)
         self.assertEqual(block.count('    /usr/data/mq_player &\n'), 3)
+        self.assertEqual(block.count('    diskos_supervise "$!"\n'), 2)
+        unset = 'unset DISKOS_STOCK_WATCHDOG\n'
+        export = '    export DISKOS_STOCK_WATCHDOG=1\n'
+        self.assertEqual(hook.count(unset), 1)
+        self.assertEqual(hook.count(export), 1)
+        self.assertIn(unset + imagebuild._BLOCK, hook)
+        self.assertIn('\nelse\n' + export, block)
         self.assertTrue(block.rstrip().endswith('    mq_ui &\n    sleep 2\n    mq_player &\nfi'))
         self.assertNotIn('while true', block)
         self.assertNotIn('PID_PLAYER=', block)
         subprocess.run(['/bin/sh', '-n', '-c', block], check=True)
+
+    def test_stock_debug_and_watchdog_tail_is_byte_identical(self):
+        start = b'\nif [ "$BUILD_TYPE" = "debug" ]; then\n'
+        stock = _STOCK_FIIO_INIT.read_bytes()
+        self.assertEqual(self.patched().split(start)[1], stock.split(start)[1])
 
     def test_patch_is_deterministic_and_keeps_the_guard_export_first(self):
         out = self.patched()
@@ -508,6 +709,8 @@ class BootHookValidatorOnRealFirmwareTests(unittest.TestCase):
             'primary launch loses the selection': t.replace('if ' + sel + ' && ', 'if ', 1),
             'coredump branch loses the selection': t.replace('elif ' + sel + ' && ', 'elif ', 1),
             'PATH export removed': t.replace(imagebuild._GUARD_PATH_LINE + '\n', '', 1),
+            'UI owner stops waiting for its own launch': t.replace('    wait "$1"\n', '    wait\n', 1),
+            'extra ungated recovery': t.replace(tail, 'diskos_supervise "$!"\n' + tail, 1),
             'extra ungated launch': t.replace(tail, '/usr/data/mq_ui &\n' + tail, 1),
             'exec launch': t.replace(tail, 'exec /usr/data/mq_ui\n' + tail, 1),
             'one-line if launch': t.replace(tail, 'if true; then /usr/data/mq_ui &\nfi\n' + tail, 1),
@@ -640,9 +843,11 @@ class BootHookExecutionTests(unittest.TestCase):
                     d.write_text(f'#!/bin/sh\necho DISKOS_{name} >> {log}\n')
                     d.chmod(0o755)
             block = (block or self.launch_block()).replace('/usr/data/', str(data) + '/')
-            # the witnesses exit at once; a real UI stays up. Disable the ran-normally window (covered by
-            # test_ota_boot.HookFallbackTests, which runs the same block with UIs that stay up).
-            block = block.replace('-ge %d ]' % imagebuild._NORMAL_RUN_SECS, '-ge 0 ]')
+            block = block.replace('while :; do', 'while false; do')
+            block = block.replace(
+                'while [ "$_retries" -lt 2 ]; do',
+                'while false; do',
+            )
             self.assertNotIn('/usr/data/', block)
             (t / 'block.sh').write_text('sleep() { :; }\nCOREDUMP_FLAG=' + coredump + '\n' + block + 'wait\n')
             setup = ['mount -t tmpfs none /tmp', 'mount -t tmpfs none /opt', 'mkdir -p /opt/diskos/bin',

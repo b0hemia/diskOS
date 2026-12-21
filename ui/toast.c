@@ -6,6 +6,7 @@
 #include "i18n.h"
 #include "screens.h"
 #include "theme.h"
+#include "theme_kit.h"
 
 static lv_obj_t   *g_toast;
 static lv_timer_t *g_toast_timer;
@@ -36,6 +37,7 @@ void ui_toast(const char *msg)
     if(g_toast_timer){ lv_timer_delete(g_toast_timer); g_toast_timer = NULL; }
 
     g_toast = lv_obj_create(lv_layer_top());
+    kit_tag_fill(g_toast, KIT_POPUP, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(g_toast);
     lv_obj_set_style_bg_color(g_toast, TC(SURFACE_RAISED), 0);
     lv_obj_set_style_bg_opa(g_toast, LV_OPA_COVER, 0);

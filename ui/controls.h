@@ -30,7 +30,7 @@ int  ctl_supported(void);
 int  ctl_rot_deg(int v);                /* stock value -> clockwise degrees applied to the frame (180,270,0,90); bad -> 180 */
 /* Logical (upright UI) pixel -> raw framebuffer pixel on a w x h frame; the quarter turns need w == h (else 180). */
 void ctl_rot_map(int v, int w, int h, int x, int y, int *rx, int *ry);
-/* Raw touch -> logical, as lv_evdev_set_swap_axes / lv_evdev_set_calibration arguments (size = panel edge in px). */
+/* Raw touch -> logical, as disc_touch_configure arguments (size = panel edge in px). */
 void ctl_rot_touch_cal(int v, int size, int *swap, int *min_x, int *min_y, int *max_x, int *max_y);
 /* Copy the logical area [x1..x2] x [y1..y2] (row-major XRGB8888 in src, stride = area width) into the raw frame. */
 void ctl_blit(uint8_t *base, uint32_t line_bytes, int w, int h, int v, const uint32_t *src, int x1, int y1, int x2, int y2);

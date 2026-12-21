@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "config.h"
@@ -107,34 +108,34 @@ static void refresh(void){
     if(g_on){
         char ip[40] = "";
         if(wlan_ip(ip, sizeof ip)) snprintf(b, sizeof b, "ssh root@%s", ip);
-        else                       snprintf(b, sizeof b, "SSH: connect to WiFi first");
+        else                       snprintf(b, sizeof b, "%s", tr("SSH: connect to WiFi first"));
         lv_label_set_text(g_ssh, b);
-        snprintf(b, sizeof b, "Password:  %s", g_pwtext);       lv_label_set_text(g_pw, b);
+        snprintf(b, sizeof b, tr("Password:  %s"), g_pwtext);       lv_label_set_text(g_pw, b);
         /* Only claim serial when the USB gadget actually exists (dev builds); public builds have no
          * ttyGS0, so don't advertise a serial shell that can't be reached. */
-        if(access("/dev/ttyGS0", F_OK) == 0) lv_label_set_text(g_serial, "Serial: USB-C (/dev/ttyACM0)");
-        else                                 lv_label_set_text(g_serial, "Serial: not available (SSH only)");
-        lv_label_set_text(g_warn, "This gives ROOT access to the device. Turn it OFF when finished.");
-        lv_label_set_text(g_btnlbl, "Disable Debug");
+        if(access("/dev/ttyGS0", F_OK) == 0) lv_label_set_text(g_serial, tr("Serial: USB-C (/dev/ttyACM0)"));
+        else                                 lv_label_set_text(g_serial, tr("Serial: not available (SSH only)"));
+        lv_label_set_text(g_warn, tr("This gives ROOT access to the device. Turn it OFF when finished."));
+        lv_label_set_text(g_btnlbl, tr("Disable Debug"));
         lv_obj_remove_flag(g_pw, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(g_serial, LV_OBJ_FLAG_HIDDEN);
     } else {
-        lv_label_set_text(g_ssh, "Debug access is OFF");
+        lv_label_set_text(g_ssh, tr("Debug access is OFF"));
         lv_obj_add_flag(g_pw, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(g_serial, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(g_warn, "Enables SSH over Wi-Fi with a fresh random password.");
-        lv_label_set_text(g_btnlbl, "Enable Debug");
+        lv_label_set_text(g_warn, tr("Enables SSH over Wi-Fi with a fresh random password."));
+        lv_label_set_text(g_btnlbl, tr("Enable Debug"));
     }
 }
 
 static void enable_dbg(void){
     char pw[16], salt[16], setting[24];
     if(rnd_alnum(pw, 10) != 0 || rnd_alnum(salt, 8) != 0){
-        lv_label_set_text(g_warn, "No secure random available - NOT enabled."); return;
+        lv_label_set_text(g_warn, tr("No secure random available - NOT enabled.")); return;
     }
     snprintf(setting, sizeof setting, "$6$%s$", salt);
     char *h = crypt(pw, setting);
-    if(!h || h[0] != '$'){ lv_label_set_text(g_warn, "Could not hash password - NOT enabled."); return; }
+    if(!h || h[0] != '$'){ lv_label_set_text(g_warn, tr("Could not hash password - NOT enabled.")); return; }
     strncpy(g_pwtext, pw, sizeof g_pwtext - 1); g_pwtext[sizeof g_pwtext - 1] = 0;
     char *a1[] = { DBG, "ssh-on", h, NULL };     ui_run_bounded(a1, 12000);
     char *a2[] = { DBG, "serial-on", NULL };     ui_run_bounded(a2, 5000);
@@ -148,9 +149,9 @@ static void enable_dbg(void){
     else { memset(g_pwtext, 0, sizeof g_pwtext); g_on = 0; }
     refresh();
     if(g_on && !g_pwtext[0])
-        lv_label_set_text(g_warn, "SSH did not start cleanly - press Disable to reset, then try again.");
+        lv_label_set_text(g_warn, tr("SSH did not start cleanly - press Disable to reset, then try again."));
     else if(!g_on)
-        lv_label_set_text(g_warn, "Could not start SSH - check WiFi and try again.");
+        lv_label_set_text(g_warn, tr("Could not start SSH - check WiFi and try again."));
 }
 
 static void disable_dbg(void){
@@ -165,7 +166,7 @@ static void disable_dbg(void){
     if(!ssh_running() && !overlay_mounted()){ unlink(PWFILE); memset(g_pwtext, 0, sizeof g_pwtext); g_on = 0; }
     else g_on = 1;
     refresh();
-    if(g_on) lv_label_set_text(g_warn, "SSH did not fully stop - still ON. Try Disable again.");
+    if(g_on) lv_label_set_text(g_warn, tr("SSH did not fully stop - still ON. Try Disable again."));
 }
 
 static void btn_cb(lv_event_t *e){ (void)e; if(g_on) disable_dbg(); else enable_dbg(); }
@@ -210,6 +211,7 @@ void debug_create(lv_obj_t *root){
     lv_obj_align(g_warn, LV_ALIGN_TOP_MID, 0, 190);
 
     lv_obj_t *btn = lv_button_create(root);
+    kit_tag_fill(btn, KIT_BUTTON, KIT_FILL_PRIMARY);
     lv_obj_set_size(btn, 190, 50);
     lv_obj_set_style_shadow_width(btn, 0, 0);   /* no LVGL default-theme drop shadow: every other button is flat */
     lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, -46);

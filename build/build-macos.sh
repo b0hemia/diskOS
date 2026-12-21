@@ -36,6 +36,8 @@ for path in files:
 subprocess.run(['/usr/bin/codesign', '--force', '--deep', '--sign', '-', str(app)], check=True)
 subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
 PY
+# Check the signed app before doctor and before packaging.
+"$PY" -B -I build/check_macos_minos.py "$APP"
 "$EXE" doctor
 "$PY" -B -I build/macos_release.py "$APP" "$RUN" "$2"
 echo "Built macOS $ARCH app and archive in $RUN"

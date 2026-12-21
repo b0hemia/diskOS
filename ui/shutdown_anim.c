@@ -369,7 +369,7 @@ int shutdown_anim_start(int screen_lit){
     memset(&g, 0, sizeof g);
     g.th = -1; g.hole = -1; g.lit = 1;
 
-    g.root = lv_obj_create(lv_layer_top());
+    g.root = lv_obj_create(power_chargeoff_active() ? lv_layer_sys() : lv_layer_top());   /* above the charge-off dialog */
     lv_obj_remove_style_all(g.root);
     kit_keep(g.root);
     lv_obj_remove_flag(g.root, LV_OBJ_FLAG_SCROLLABLE);
@@ -476,6 +476,11 @@ void shutdown_anim_cancel(void){
 }
 
 int shutdown_anim_active(void){ return g.root != NULL; }
+void shutdown_anim_above_chargeoff(void){
+    if(!g.root) return;
+    if(lv_obj_get_parent(g.root) != lv_layer_sys()) lv_obj_set_parent(g.root, lv_layer_sys());
+    lv_obj_move_to_index(g.root, -1);
+}
 int shutdown_anim_host_progress(void){ return g.p; }
 int shutdown_anim_host_state(void){ return g.mode; }
 int shutdown_anim_host_objects(void){ return g.n_obj; }

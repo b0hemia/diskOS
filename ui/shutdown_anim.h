@@ -21,6 +21,9 @@ void shutdown_anim_update(int phase, int screen_lit);
 
 void shutdown_anim_cancel(void);   /* the shutdown failed: the disc opens again onto the current screen, then it deletes itself */
 int  shutdown_anim_active(void);   /* 1 from start until the animation has deleted itself (cancel finished); 0 otherwise */
+/* The charge-off dialog (power.c) lives on lv_layer_sys: a running animation moves there too, as its last child, so the
+ * closing screen is never covered by "Charging". An animation started while the dialog is up is created there. */
+void shutdown_anim_above_chargeoff(void);
 
 /* The progress the light is steering to (0..1000) for a phase and the ms spent in it. Pure: the single place where
  * power.c phases become an angle. -1 for PW_OFF / PW_PROTECTED (no shutdown running). */

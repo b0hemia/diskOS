@@ -20,6 +20,8 @@ the MIT notice in that text:
 
 The corresponding source for the diskOS code in a release (installer, tools, UI) is this repository at
 that release's tag. Source for the bundled third-party GPL/LGPL programs is described below.
+The Linux onefile tarball includes the tagged tree under `source/`. Paths to
+source and build recipes in this notice are relative to that directory.
 
 The diskOS installer ships the third-party programs and libraries below. Each is invoked as a
 separate program or loaded as a library; this document provides the required attribution and points
@@ -40,7 +42,7 @@ no source-availability obligation, only its license text as noted above.) **For 
 corresponding source ships in-tree and in every release tarball**, so it travels from the same place
 as the binaries (GPL-2.0 section 3(a), plus the "same place" provision in section 3's final paragraph):
 `usbboot`'s own source is `src/usbboot/usbboot.c`;
-**Linux squashfs-tools 4.6.1** source is `corresponding-source/linux-squashfs-musl/squashfs-tools-4.6.1.tar.gz`. The macOS arm64 4.7.5 source, Homebrew patch, dependency sources and formulas are in `corresponding-source/macos-arm64/`. The Linux tools are rebuilt by
+**Linux squashfs-tools 4.6.1** source is `corresponding-source/linux-squashfs-musl/squashfs-tools-4.6.1.tar.gz`. The macOS arm64 build uses the pinned 4.7.5 archive, Darwin patch and dependency sources in `corresponding-source/macos-arm64/`. The Linux tools are rebuilt by
 `build/build-usbboot-pinned.sh` / `build/build-squashfs-static.sh`.
 
 **Static linking (Linux):** the prebuilt Linux `usbboot`, `mksquashfs`, and `unsquashfs` are shipped
@@ -134,20 +136,18 @@ licences (GCC Runtime Library Exception 3.1, ZPL-2.1, MIT and BSD-3-Clause) are 
 that; this is a reading of those licence texts, not legal advice. The licence
 texts govern their components.
 
-**Python runtime + libraries (Linux/macOS source releases).** The installer runs **from
-source** with **your own Python**. The four Python dependencies (`pyusb`, `pycryptodome`, `certifi`, `platformdirs`) are fetched
-from PyPI by *your* `pip` into a local `.venv` (created by `./install.sh`); CPython, `tkinter`, and
-their transitive native libraries (OpenSSL, Tk/Tcl, the X11 stack, freetype, fontconfig, zlib, etc.)
-all come from **your system's Python** - this project ships none of them, so their redistribution
-notices are not our obligation. Their license texts (for reference) are still listed in
-[`licenses/README.md`](licenses/README.md).
+**Linux x86-64 onefile.** The standalone installer bundles CPython, Tcl/Tk,
+PyUSB, PyCryptodome, certifi and platformdirs. The build records the native
+shared objects and ships the exact runtime package copyright files alongside
+the notices in this repository. FreeType uses the FTL option where collected.
+The 1.3.0 build bundles CPython 3.12.11, Tcl/Tk 8.6.11, FreeType 2.10.4 and the
+other libraries listed in the bundled notice index; libcap is not bundled. See [the Linux inventory recipe](build/ONEFILE_DEPENDENCIES.md)
+and [the bundled notice index](licenses/THIRD_PARTY_BUNDLED.md).
 
-> If you instead build a self-contained PyInstaller onefile yourself (`build/build.sh`), *that*
-> binary embeds CPython and its collected native libraries, which you redistribute - see
-> [`licenses/THIRD_PARTY_BUNDLED.md`](licenses/THIRD_PARTY_BUNDLED.md) for the enumeration and
-> obligations. The Linux/macOS source release distributes source + native flash tools.
-> A packaged Windows release does redistribute its Python runtime and libraries;
-> its packaging inventory must include their notices and licences as well.
+The Linux onefile excludes dynamic libudev and libusb. PyUSB uses the host
+libusb, and the udev rule configures host permissions. The libusb inside the
+static usbboot tool follows the corresponding-source and relink route above.
+The Windows and macOS frozen packages have their own runtime inventories.
 
 ## Bundled device blobs
 
@@ -156,21 +156,20 @@ notices are not our obligation. Their license texts (for reference) are still li
 | **my_write6_dram.bin** | the bad-block-aware DRAM NAND writer run on-device (checks the Disc's firmware before writing) | diskOS project code - source: `flash/my_write6.c`, built by `flash/build_nand.sh` |
 | **disc_spl_lpddr3.bin** | Ingenic X2000 USB stage-1 SPL (DRAM init) | **GPL-2.0** - built from source: Ingenic-community/uboot-xburst `1060b516` + our LPDDR3 patches. Corresponding source in `spl-src/`; see `SPL_SOURCE.md`. The binary also includes a roughly 332-byte DDR parameter block captured from the factory configuration. Its vendor-origin provenance remains an unresolved compliance item, as disclosed in `SPL_SOURCE.md`. (No vendor/USBCloner binary is redistributed.) |
 
-## Python dependencies (Linux/macOS source releases)
+## Python dependencies
 
-`./install.sh` installs these from PyPI into a local `.venv`; **CPython** comes from your own system
-Python. This project does not ship any of them, so their license texts are listed here only for
-reference. (**PyInstaller** is used *only* if you build the optional onefile yourself; it is not
-involved in the source release.)
+For source runs, `./install.sh` installs these packages from PyPI into a local
+`.venv` using your system Python. The frozen release recipes supply their own
+Python and dependency inputs.
 
 | Component | License |
 |---|---|
 | **pyusb** (USB device detection) | BSD-3-Clause; `licenses/BSD-3-Clause-pyusb.txt` matches the locked 1.3.1 wheel byte for byte |
 | **pycryptodome** (AES-decrypt of FiiO OTA chunks) | BSD-2-Clause + public-domain (Unlicense), with CC0 SipHash in native arithmetic. Windows wheel text: `licenses/PyCryptodome-3.23.0-Windows-LICENSE.rst`, with runtime-module notices and the wheel's OCB patent statement in `licenses/PyCryptodome-3.23.0-Windows-NOTICES.txt`. Native-source comments, including BLAKE2, Keccak, LibTomCrypt and SipHash: `licenses/PyCryptodome-3.23.0-Native-NOTICES.txt`; complete bundled LibTomCrypt dedication: `licenses/PyCryptodome-3.23.0-libtom-LICENSE.txt`; SipHash dedication: `licenses/CC0-1.0-SipHash.txt`. The existing `licenses/pycryptodome-LICENSE.txt` has the wheel's wording with LF instead of CRLF |
-| **certifi 2026.2.25** (CA bundle for verified HTTPS) | MPL-2.0; wheel bundle notice: `licenses/MPL-2.0-certifi.txt`; complete licence: `licenses/MPL-2.0.txt`. Unmodified package source is available from PyPI for certifi 2026.2.25. |
+| **certifi 2026.2.25** (CA bundle for verified HTTPS) | MPL-2.0; wheel bundle notice: `licenses/MPL-2.0-certifi.txt`; complete licence: `licenses/MPL-2.0.txt`. The unmodified source distribution is available from the [certifi 2026.2.25 release files](https://pypi.org/project/certifi/2026.2.25/#files). |
 | **platformdirs 4.2.2** (platform directory discovery) | MIT; `licenses/MIT-platformdirs.txt` preserves the wheel LICENSE |
 | **CPython** (system Python for source runs; 3.12.10 x64 in the Windows dependency inventory) | PSF-2.0 and historical Python terms; `licenses/PSF-Python.txt` plus the complete Windows distribution notice `licenses/CPython-3.12.10-Windows-LICENSE.txt` and exact-install incorporated-software section in `licenses/CPython-3.12.10-Incorporated-Software.txt` |
-| **PyInstaller** runtime bootloader (Windows package and self-built onefile) | GPL-2.0 **with a bootloader exception** permitting distribution of the packaged app under any license |
+| **PyInstaller** runtime bootloader (frozen installers) | GPL-2.0 **with a bootloader exception** permitting distribution of the packaged app under any license |
 
 ## Frozen Windows Python runtime
 
@@ -226,10 +225,10 @@ mapping are documented in `build/WINDOWS_FROZEN_DEPENDENCIES.md` and
 | **libzstd.1.5.7.dylib** (zstd 1.5.7) | BSD-3-Clause or GPL-2.0-only for the library; `licenses/BSD-3-Clause-zstd.txt`, `licenses/GPL-2.0-zstd.txt` |
 
 
-The exact macOS arm64 upstream archives, the squashfs Homebrew backport, and formula build
-recipes are in `corresponding-source/macos-arm64/` (see its `README.md`). `vendor/setup-macos.sh`
-builds `usbboot` against Homebrew libusb, copies Homebrew squashfs tools, and uses
-`dylibbundler` to copy and relocate these five libraries. LGPL-2.1 section 6 users can
+`vendor/setup-macos.sh` builds the five libraries and squashfs tools for macOS 11.0
+from the pinned archives and Darwin patch in `corresponding-source/macos-arm64/`
+(see its `README.md`). It builds `usbboot` against the resulting libusb and bundles
+the five libraries with `@loader_path` references. LGPL-2.1 section 6 users can
 rebuild and relink `usbboot` against a modified libusb using the included source and recipe.
 
 ## Website
@@ -273,8 +272,10 @@ in `site/fonts/`; see [the font index](licenses/README.md#website-fonts).
   binary shipped in the diskOS image at `/opt/diskos/bin/diskos-artdec`. It extracts and decodes album
   artwork for the UI. It is diskOS's own code (**GPL-3.0-or-later**) and statically embeds the unmodified
   `stb_image.h` v2.30 by Sean Barrett (dual licence, MIT or public domain, your choice; notice and licence
-  text at the end of `ui/tools/stb_image.h`, pinned in `ui/tools/stb_image.VERSION`) and the static musl C
-  runtime (MIT). stb_image is NOT part of `mq_ui`.
+  text at the end of `ui/tools/stb_image.h`, pinned in `ui/tools/stb_image.VERSION`), the static
+  `libmbedcrypto` from mbedTLS 3.6.7 (Apache-2.0; `licenses/Apache-2.0-mbedTLS.txt`) and the static musl C
+  runtime (MIT). `mq_ui` carries this helper unchanged inside its image and writes it out at run time, so
+  stb_image reaches the Disc only inside the helper.
 
   **`diskos-audiodec`** (source `ui/tools/diskos_audiodec.c`, new in 1.2.2) is a small helper that decodes audio
   for Cast and AirPlay sending. It is diskOS's own code (SPDX `MIT`, covered by `ui/tools/AUDIO_STOCK_LICENSE`; it stays MIT on purpose, see below) and is embedded inside the `mq_ui` binary, which is GPL-3.0-or-later; `mq_ui`
@@ -327,7 +328,7 @@ in `site/fonts/`; see [the font index](licenses/README.md#website-fonts).
   | **Nunito** (converted as `diskos_stone`) | SIL OFL 1.1 | `licenses/OFL-1.1-Nunito.txt` |
   | **Courier Prime** (converted as `diskos_zine`) | SIL OFL 1.1 | `licenses/OFL-1.1-CourierPrime.txt` |
   | **Rubik Glitch** (converted as `diskos_zine_glitch`) | SIL OFL 1.1 | `licenses/OFL-1.1-RubikGlitch.txt` |
-  | **Noto Sans** and, new in 1.2.2, **Noto Sans Hebrew** (converted as `font_intl_14` to `font_intl_20`; Latin-extended, Greek, Cyrillic and Hebrew glyphs) | SIL OFL 1.1 | `licenses/OFL-1.1-NotoSans.txt` |
+  | **Noto Sans** and, new in 1.2.2, **Noto Sans Hebrew** (converted as `font_intl_14` to `font_intl_20`; glyphs for Latin-extended, Greek, Cyrillic and Hebrew) | SIL OFL 1.1 | `licenses/OFL-1.1-NotoSans.txt` |
   | **Font Awesome Free** glyphs (via LVGL `LV_SYMBOL_*`) | OFL 1.1 (fonts) + CC-BY 4.0 (icons) | `licenses/OFL-1.1-FontAwesome.txt`, `licenses/CC-BY-4.0.txt` |
 
 **libplist (LGPL-2.1-or-later) is statically linked into `mq_ui`.** The `mq_ui` binary as a whole is distributed

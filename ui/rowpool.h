@@ -27,6 +27,7 @@ struct row_pool {
 };
 /* Clear before replacing any backing data. Presses and queued releases are cancelled. */
 void row_pool_clear(row_pool_t *pool);
+void row_pool_detach(row_pool_t *pool); /* before deleting the owning list */
 int row_pool_start(row_pool_t *pool, lv_obj_t *list, int count, int height,
                    int gap, int start, int x, int phase, int numbered_prefix, int two_line, row_bind_t bind);
 void row_pool_update(row_pool_t *pool);
@@ -39,6 +40,7 @@ int row_pool_number(const lv_obj_t *row);
 void row_slot_reset(row_slot_t *slot);
 void row_slot_style(row_slot_t *slot);
 #ifdef DISKOS_HOST
+int row_pool_host_count(void);
 lv_obj_t *row_pool_host_bind(row_pool_t *pool, int index);
 #endif
 #endif

@@ -14,6 +14,7 @@
 #define GAP        12      /* viewport to actions */
 #define ID_MAGIC   0x44470000u   /* tags our own objects through user_data */
 #define COL_GAP    8       /* between action buttons */
+#define TEXT_MIN   4.5f    /* WCAG 2 small text: a button's label against its fill */
 
 /* every live dialog, for the dirty-flag pass. `fp` = the quantities the last measurement came from. */
 typedef struct { int32_t pw, ch, ah, pt, pb, gap, bw, ext, avail, need, hidden; } fp_t;
@@ -149,6 +150,7 @@ lv_obj_t *ui_dialog_button(const ui_dialog_t *d, const char *text, theme_color_r
                            const char *action)
 {
     lv_obj_t *b = lv_button_create(d->actions);
+    kit_tag_fill(b, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(b);
     lv_obj_set_size(b, 108, 40);
     lv_obj_set_ext_click_area(b, 4);
@@ -157,11 +159,100 @@ lv_obj_t *ui_dialog_button(const ui_dialog_t *d, const char *text, theme_color_r
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     if(cb) ui_on(b, cb, LV_EVENT_CLICKED, NULL, action, UI_CORE);
     lv_obj_t *l = lv_label_create(b);
+    kit_tag(l, KIT_TEXT);
     lv_label_set_text(l, text);
     lv_obj_set_style_text_font(l, TF(UI_16), 0);
     lv_obj_set_style_text_color(l, theme_color(col), 0);
     lv_obj_center(l);
     return b;
+}
+
+/* WCAG 2 relative luminance and contrast (the same formula as theme.c's accent fitting) */
+static float lin(unsigned c)
+{
+    float v = c / 255.0f;
+    return v <= 0.03928f ? v / 12.92f : __builtin_powf((v + 0.055f) / 1.055f, 2.4f);
+}
+static float lum(uint32_t rgb)
+{
+    return 0.2126f * lin(rgb >> 16 & 255) + 0.7152f * lin(rgb >> 8 & 255) + 0.0722f * lin(rgb & 255);
+}
+static float contrast_ratio(float a, float b)
+{
+    return a > b ? (a + 0.05f) / (b + 0.05f)
+                 : (b + 0.05f) / (a + 0.05f);
+}
+
+static uint32_t readable_on(uint32_t fg, uint32_t fill)
+{
+    const float bg = lum(fill);
+    if(contrast_ratio(lum(fg), bg) >= TEXT_MIN) return fg;
+
+    const bool lighten = contrast_ratio(1.0f, bg) > contrast_ratio(0.0f, bg);
+    float r = (float)(fg >> 16 & 255);
+    float g = (float)(fg >> 8 & 255);
+    float b = (float)(fg & 255);
+
+    for(int i = 0; i < 200; i++){
+        if(lighten){
+            r += (255.0f - r) * 0.05f;
+            g += (255.0f - g) * 0.05f;
+            b += (255.0f - b) * 0.05f;
+        } else {
+            r *= 0.95f;
+            g *= 0.95f;
+            b *= 0.95f;
+        }
+        uint32_t c = ((uint32_t)(r + 0.5f) << 16)
+                   | ((uint32_t)(g + 0.5f) << 8)
+                   | (uint32_t)(b + 0.5f);
+        if(contrast_ratio(lum(c), bg) >= TEXT_MIN) return c;
+    }
+    return lighten ? 0xFFFFFFu : 0x000000u;
+}
+
+static uint32_t rgb_of(lv_color_t c){ return lv_color_to_u32(c) & 0xFFFFFFu; }
+
+/* the fill a see-through object shows: the nearest ancestor that paints at least half of its own */
+static uint32_t fill_behind(lv_obj_t *o)
+{
+    for(lv_obj_t *p = lv_obj_get_parent(o); p; p = lv_obj_get_parent(p))
+        if(lv_obj_get_style_bg_opa(p, 0) >= LV_OPA_50) return rgb_of(lv_obj_get_style_bg_color(p, 0));
+    return rgb_of(TC(CANVAS));
+}
+
+/* `top` at `opa` over `under`, per channel (0xRRGGBB) */
+static uint32_t over(uint32_t top, uint32_t under, unsigned opa)
+{
+    uint32_t out = 0;
+    for(int sh = 0; sh <= 16; sh += 8)
+        out |= (((top >> sh & 255) * opa + (under >> sh & 255) * (255 - opa) + 127) / 255) << sh;
+    return out;
+}
+
+void ui_dialog_fit_label(lv_obj_t *b)
+{
+    const lv_style_selector_t normal = LV_PART_MAIN | LV_STATE_DEFAULT;
+    lv_style_value_t color, opacity;
+    if(lv_obj_get_local_style_prop(b, LV_STYLE_BG_COLOR, &color, normal) != LV_STYLE_RES_FOUND ||
+       lv_obj_get_local_style_prop(b, LV_STYLE_BG_OPA, &opacity, normal) != LV_STYLE_RES_FOUND)
+        return;
+
+    const theme_kit_t *kit = theme_kit();
+    const uint32_t own = rgb_of(color.color);
+    uint32_t fill = own;
+    if(opacity.num < LV_OPA_COVER &&
+       !(kit->paints_button_bg && kit->paints_button_bg(b)))
+        fill = over(own, fill_behind(b), (unsigned)opacity.num);
+
+    for(uint32_t i = 0; i < lv_obj_get_child_count(b); i++){
+        lv_obj_t *label = lv_obj_get_child(b, (int32_t)i);
+        if(!lv_obj_check_type(label, &lv_label_class)) continue;
+        const uint32_t before = rgb_of(lv_obj_get_style_text_color(label, 0));
+        const uint32_t after = readable_on(before, fill);
+        if(after != before)
+            lv_obj_set_style_text_color(label, theme_color_from_rgb(after), 0);
+    }
 }
 
 lv_obj_t *ui_dialog_label(const ui_dialog_t *d, const char *text)
@@ -309,6 +400,9 @@ void ui_dialog_finalize(ui_dialog_t *d)
     /* 0. final theme first: classification by identity, font substitution and fallback, borders, the theme's external
      * drawing. Styled objects are skipped, so this is cheap when nothing new was added. */
     kit_pass(d->scrim ? d->scrim : d->panel);
+    /* every button's label reads at 4.5:1 on the fill the theme gave it (the palette colour when it already does) */
+    for(uint32_t i = 0; d->actions && i < lv_obj_get_child_count(d->actions); i++)
+        ui_dialog_fit_label(lv_obj_get_child(d->actions, (int32_t)i));
     lv_obj_update_layout(d->panel);
     d->width = lv_obj_get_width(d->panel);   /* the caller may have changed it */
 

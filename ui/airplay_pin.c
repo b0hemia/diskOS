@@ -49,6 +49,7 @@ static void key(lv_event_t *e){
 }
 static lv_obj_t *button(const char *s, int x, int y, int w, unsigned k){
     lv_obj_t *b = lv_button_create(P.root); lv_obj_remove_style_all(b);
+    kit_tag_fill(b, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_set_pos(b, x, y); lv_obj_set_size(b, w, 44); lv_obj_set_style_radius(b, 12, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0); lv_obj_set_style_bg_color(b, TC(SURFACE_RAISED), 0);
     lv_obj_set_style_bg_color(b, TC(RAISED_PRESSED), LV_STATE_PRESSED);
@@ -84,6 +85,7 @@ void airplay_pin_open(uint32_t attempt, const char *receiver, void (*done)(uint3
     P.pair = button("Pair", 214, 271, 56, 11); lv_obj_add_state(P.pair, LV_STATE_DISABLED);
     lv_obj_t *cancel = button("Cancel", 110, 315, 140, 12);
     lv_obj_set_style_bg_opa(cancel, LV_OPA_TRANSP, 0);
+    kit_tag(cancel, KIT_BUTTON);
     kit_pass(P.root);
     ui_headers_fit(title_area);
     /* Lift the fixed heading band without clipping its box above the screen.

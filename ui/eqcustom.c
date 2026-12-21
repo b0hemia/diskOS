@@ -367,6 +367,10 @@ static void flat_cb(lv_event_t *e){
 }
 
 static void band_press_cb(lv_event_t *e){ (void)e; g_drag_slot = g_slot; }
+static void band_reset_cb(lv_event_t *e){
+    (void)e;
+    if(fw_peq_band_edit()) peq_cancel_drag();
+}
 static void peq_delete_cb(lv_event_t *e){
     (void)e;
     if(g_peq_timer){ lv_timer_del(g_peq_timer); g_peq_timer = NULL; }
@@ -404,6 +408,7 @@ static void make_col(lv_obj_t *parent, int idx, const char *flabel,
     lv_obj_add_event_cb(sl, band_press_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(sl, band_release_cb, LV_EVENT_RELEASED, (void*)(intptr_t)idx);
     lv_obj_add_event_cb(sl, band_release_cb, LV_EVENT_PRESS_LOST, (void*)(intptr_t)idx);
+    lv_obj_add_event_cb(sl, band_reset_cb, LV_EVENT_INDEV_RESET, NULL);
 
     lv_obj_t *fl = lv_label_create(col);
     lv_obj_set_pos(fl, 0, 182 - g_eq_drop); lv_obj_set_width(fl, 42);
@@ -529,6 +534,7 @@ void eqcustom_create(lv_obj_t *root){
     lv_obj_add_event_cb(root, peq_delete_cb, LV_EVENT_DELETE, NULL);
 
     lv_obj_t *flat = lv_button_create(root);
+    kit_tag_fill(flat, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(flat);
     lv_obj_set_size(flat, 120, 34); lv_obj_align(flat, LV_ALIGN_TOP_MID, 0, 296);
     lv_obj_set_ext_click_area(flat, 6);   /* 34px pill -> ~46px touch target */
@@ -537,7 +543,7 @@ void eqcustom_create(lv_obj_t *root){
     lv_obj_set_style_bg_opa(flat, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(flat, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
     ui_on(flat, flat_cb, LV_EVENT_CLICKED, NULL, "eqcustom.flat", UI_CORE);
-    lv_obj_t *fll=lv_label_create(flat); lv_label_set_text(fll, "Flat");
+    lv_obj_t *fll=lv_label_create(flat); lv_label_set_text(fll, tr("Flat"));
     lv_obj_set_style_text_font(fll, TF(UI_14), 0);
     lv_obj_set_style_text_color(fll, TC(TEXT_PRIMARY), 0); lv_obj_center(fll);
     if(!fw_custom_peq_writable()){
@@ -545,7 +551,7 @@ void eqcustom_create(lv_obj_t *root){
          * Flat pill says why instead of offering a change the player would reject or repair. */
         for(int i=0;i<=NBAND;i++) view_only_slider(i < NBAND ? g_band[i] : g_master);
         lv_obj_set_width(flat, 196);   /* inside the round glass at this height (y 296..330), square corners too */
-        lv_label_set_text(fll, "Not on this firmware");
+        lv_label_set_text(fll, tr("Not on this firmware"));
         lv_obj_set_style_text_color(fll, TC(TEXT_MUTED), 0);
     }
 }

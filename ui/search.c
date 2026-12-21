@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
+#include "touch_scroll.h"
 #include "indic.h"
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
+#include "theme_engine.h"
 #include "theme_kit.h"
 #include "musicdb.h"
 #include <stdint.h>
@@ -25,7 +28,8 @@ static void search_layout(int active){
     if(active){
         lv_obj_set_size(g_bar, 240, 40);
         lv_obj_align(g_bar, LV_ALIGN_TOP_LEFT, 60, 76);
-        lv_obj_set_size(g_bar_lbl, 184, indic_text(lv_label_get_text(g_bar_lbl)) ? indic_line_height(lv_label_get_text(g_bar_lbl), lv_obj_get_style_text_font(g_bar_lbl, 0)) : 18);
+        lv_obj_set_width(g_bar_lbl, 184);
+        indic_stack_fit(g_bar_lbl, NULL, NULL);
         lv_obj_set_style_text_align(g_bar_lbl, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_align(g_bar_lbl, LV_ALIGN_LEFT_MID, 14, 0);
         if(g_clear) lv_obj_set_pos(g_clear, 264, 81);
@@ -60,23 +64,27 @@ static void result_cb(lv_event_t *e){
 static void back_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) screen_back(); }
 
 static void rebuild(const char *q){
+    touch_scroll_model_reset(g_results);
     lv_obj_clean(g_results);
     static const mdb_song_t *buf[MAX_RESULTS + 1];   /* +1 to detect "more than 80" vs "exactly 80" */
     int n = (q && q[0]) ? mdb_search(q, buf, MAX_RESULTS + 1) : 0;
     int shown = n > MAX_RESULTS ? MAX_RESULTS : n;
     if(n<=0){
         lv_obj_t *l = indic_label_create(g_results);
-        lv_label_set_text(l, (q && q[0]) ? "No results" : "Tap the bar to search");
+        lv_label_set_text(l, tr((q && q[0]) ? "No results" : "Tap the bar to search"));
         lv_obj_set_style_text_color(l, TC(TEXT_MUTED), 0);
         lv_obj_set_style_text_font(l, TF(UI_14), 0);
         if(q && q[0]) theme_kit()->empty_state(KIT_EMPTY_SEARCH, l);
         return;
     }
+    int ink_t, ink_b; theme_font_ink(TF(USER_14), &ink_t, &ink_b);
+    const int sub_y = theme_stack_y(TF(USER_16), 4, TF(USER_14), 26);   /* artist clear of the title's descenders */
     for(int i=0;i<shown;i++){
         const mdb_song_t *s = buf[i];
         lv_obj_t *row = lv_obj_create(g_results);
+        kit_tag(row, KIT_ROW);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, 268, 46);
+        lv_obj_set_size(row, 268, LV_MAX(46, sub_y + ink_b + 1));
         lv_obj_set_style_radius(row, 8, 0);
         lv_obj_set_style_bg_color(row, TC(LIST_PRESSED), LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_70, LV_STATE_PRESSED);
@@ -84,28 +92,32 @@ static void rebuild(const char *q){
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         ui_on(row, result_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)s->id, "search.result", UI_CORE);
         lv_obj_t *t = indic_label_create(row);
-        lv_label_set_text(t, s->title[0]?s->title:"Untitled");
-        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(t, 12, 5); lv_obj_set_size(t, 244, 19);
+        lv_label_set_text(t, s->title[0]?s->title:tr("Untitled"));
+        lv_obj_set_pos(t, 12, 4); lv_obj_set_width(t, 244); theme_label_one_line(t);
         lv_obj_set_style_text_font(t, TF(USER_16), 0);   /* CJK titles via Source Han Sans fallback */
         lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
         lv_obj_t *a = indic_label_create(row);
         lv_label_set_text(a, s->artist);
-        lv_label_set_long_mode(a, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(a, 12, 25); lv_obj_set_size(a, 244, 16);
+        lv_obj_set_pos(a, 12, sub_y);   /* title descenders (no longer cut) stay clear */ lv_obj_set_width(a, 244); theme_label_one_line(a);
         lv_obj_set_style_text_font(a, TF(USER_14), 0);
         lv_obj_set_style_text_color(a, TC(TEXT_SECONDARY), 0);
         indic_row_fit(row, t, a);
     }
     if(n > MAX_RESULTS){    /* genuinely truncated - tell the user to narrow down */
         lv_obj_t *f = indic_label_create(g_results);
-        lv_label_set_text(f, "Showing first 80 - refine to narrow");
+        lv_label_set_text(f, tr("Showing first 80 - refine to narrow"));
         lv_obj_set_style_text_color(f, TC(TEXT_MUTED), 0);
         lv_obj_set_style_text_font(f, TF(UI_14), 0);
     }
 }
 
 static lv_color_t query_color(int has_query){
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine){
+        const theme_controls_t *c = &engine->controls;
+        int v = theme_variant();
+        return theme_engine_ink(has_query ? c->search_query[v] : c->search_hint[v], ui_current_accent());
+    }
     /* Kits can turn a neutral field into paper: its foreground must follow that
      * surface when the query changes after the one-time styling pass. */
     if(lv_color_eq(lv_obj_get_style_bg_color(g_bar, 0), TC(TEXT_PRIMARY))) return TC(CANVAS);
@@ -114,7 +126,7 @@ static lv_color_t query_color(int has_query){
 static void on_query(const char *text){
     if(!text) return;
     snprintf(g_query, sizeof g_query, "%s", text);
-    if(g_bar_lbl) lv_label_set_text(g_bar_lbl, g_query[0] ? g_query : "Search library");
+    if(g_bar_lbl) lv_label_set_text(g_bar_lbl, g_query[0] ? g_query : tr("Search library"));
     if(g_bar_lbl) lv_obj_set_style_text_color(g_bar_lbl,
         query_color(g_query[0] != 0), 0);
     if(g_clear){
@@ -144,6 +156,7 @@ void search_create(lv_obj_t *root){
 
     /* search field - tap to open the keyboard modal. Position/size is set by search_layout(). */
     g_bar = lv_button_create(root);
+    kit_tag_fill(g_bar, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(g_bar);
     lv_obj_set_ext_click_area(g_bar, 2);
     lv_obj_set_style_radius(g_bar, 12, 0);
@@ -151,9 +164,8 @@ void search_create(lv_obj_t *root){
     lv_obj_set_style_bg_opa(g_bar, LV_OPA_COVER, 0);
     ui_on(g_bar, bar_cb, LV_EVENT_CLICKED, NULL, "search.bar", UI_CORE);
     g_bar_lbl = indic_label_create(g_bar);
-    lv_label_set_text(g_bar_lbl, "Search library");
-    lv_label_set_long_mode(g_bar_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_size(g_bar_lbl, 100, 18);   /* fixed height = ONE line: LONG_DOT truncates instead of wrapping */
+    lv_label_set_text(g_bar_lbl, tr("Search library"));
+    lv_obj_set_width(g_bar_lbl, 100); theme_label_one_line(g_bar_lbl);   /* ONE line, its font's height: dots, never wraps */
     lv_obj_set_style_text_font(g_bar_lbl, TF(USER_14), 0);   /* CJK/Cyrillic queries don't tofu in the pill */
     lv_obj_set_style_text_color(g_bar_lbl, TC(TEXT_MUTED), 0);
     lv_obj_align(g_bar_lbl, LV_ALIGN_LEFT_MID, 14, 0);
@@ -165,6 +177,7 @@ void search_create(lv_obj_t *root){
      * ~172.9px from center (180,180), inside the ~176px safe radius with a
      * few px to spare; ext_click_area below still gives a >=44px tap target. */
     g_clear = lv_button_create(root);
+    kit_tag(g_clear, KIT_ICON_BUTTON);
     lv_obj_remove_style_all(g_clear);
     lv_obj_set_pos(g_clear, 219, 31);      /* inside the centred bar's right edge (bar 105..255) */
     lv_obj_set_size(g_clear, 30, 30);
@@ -181,7 +194,7 @@ void search_create(lv_obj_t *root){
 
     /* sub-hint under the centred field (empty state only) */
     g_hint = indic_label_create(root);
-    lv_label_set_text(g_hint, "Songs, artists, albums");
+    lv_label_set_text(g_hint, tr("Songs, artists, albums"));
     lv_obj_set_style_text_font(g_hint, TF(UI_14), 0);
     lv_obj_set_style_text_color(g_hint, TC(TEXT_DISABLED), 0);
 
@@ -196,8 +209,8 @@ void search_create(lv_obj_t *root){
     lv_obj_set_style_pad_row(g_results, 6, 0);
     lv_obj_set_style_pad_bottom(g_results, 44, 0);   /* last rows scroll clear of the round bottom bezel */
     lv_obj_set_scroll_dir(g_results, LV_DIR_VER);
+    touch_scroll_attach(g_results);
     lv_obj_set_scrollbar_mode(g_results, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_results, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 
     search_layout(g_query[0] != 0);   /* centred empty state on first entry */
     rebuild(g_query);

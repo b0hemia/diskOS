@@ -102,14 +102,18 @@ def distro_name():
 
 
 LIBUSB_LOADED = None
+LIBUSB_ERROR = None
 
 
 def _bundled_libusb_backend():
     """A pyusb libusb1 backend pointed at OUR bundled libusb, so USB enumeration
     works in the frozen app even when the system has no libusb. Returns a backend
     or None (caller falls back to pyusb's default search)."""
-    global LIBUSB_LOADED
+    global LIBUSB_LOADED, LIBUSB_ERROR
+    LIBUSB_LOADED = None
+    LIBUSB_ERROR = None
     if host()[0] == "macos":
+        import ctypes
         import os
         import usb.backend.libusb1 as libusb1
         from . import bundle
@@ -119,7 +123,8 @@ def _bundled_libusb_backend():
         # A frozen release must never silently fall back to a host library.
         if not os.path.isfile(path):
             if getattr(sys, "frozen", False):
-                raise RuntimeError('Missing bundled libusb: ' + path)
+                LIBUSB_ERROR = f"Missing bundled libusb: {path}"
+                raise RuntimeError(LIBUSB_ERROR)
             import ctypes.util
             path = ctypes.util.find_library('usb-1.0')
             if not path:
@@ -128,9 +133,21 @@ def _bundled_libusb_backend():
                     if os.path.isfile(candidate):
                         path = candidate
                         break
-        backend = libusb1.get_backend(find_library=lambda _name: path) if path else None
+        if not path:
+            LIBUSB_ERROR = "macOS libusb not found"
+            raise RuntimeError(LIBUSB_ERROR)
+        backend = libusb1.get_backend(find_library=lambda _name: path)
         if backend is None:
-            raise RuntimeError('Cannot load macOS libusb: ' + str(path))
+            # PyUSB reports failure without returning the loader exception.
+            try:
+                ctypes.CDLL(path)
+            except OSError as exc:
+                # PyInstaller wraps the OS error and keeps it as the cause.
+                detail = exc.__cause__ or exc
+                LIBUSB_ERROR = f"Cannot load macOS libusb: {detail}"
+                raise RuntimeError(LIBUSB_ERROR) from exc
+            LIBUSB_ERROR = f"PyUSB could not start with macOS libusb: {path}"
+            raise RuntimeError(LIBUSB_ERROR)
         LIBUSB_LOADED = str(getattr(getattr(backend, 'lib', None), '_name', path))
         return backend
     try:
@@ -152,27 +169,34 @@ def _bundled_libusb_backend():
 def _maskrom_count_pyusb():
     """Count devices in Ingenic mask-ROM mode via pyusb. Returns int or None if
     pyusb/backend is unavailable."""
+    global LIBUSB_ERROR, LIBUSB_LOADED
+    macos = host()[0] == "macos"
     try:
         import usb.core  # pyusb (bundled)
-    except Exception:
+    except Exception as exc:
+        LIBUSB_LOADED = None
+        LIBUSB_ERROR = f"Cannot import PyUSB: {exc}" if macos else None
         return None
     try:
         backend = _bundled_libusb_backend()   # prefer our bundled libusb
         devs = list(usb.core.find(find_all=True, idVendor=MASKROM_VID,
                                   idProduct=MASKROM_PID, backend=backend))
         return len(devs)
-    except Exception:
+    except Exception as exc:
+        if macos and not LIBUSB_ERROR:
+            LIBUSB_ERROR = str(exc) or type(exc).__name__
         return None
 
 
 def _maskrom_count_lsusb():
-    """Fallback: parse `lsusb` if present (Linux)."""
+    """Linux fallback: parse a successful `lsusb` listing."""
     import shutil
     import subprocess
     if not shutil.which("lsusb"):
         return None
     try:
-        out = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=10,
+                             check=True).stdout
     except Exception:
         return None
     return sum(1 for ln in out.splitlines() if "a108:eaef" in ln.lower())
@@ -245,9 +269,11 @@ def maskrom_access(sys_root="/sys/bus/usb/devices", dev_root="/dev/bus/usb"):
 
 
 def maskrom_count():
-    """How many devices are currently in mask-ROM mode. Prefers pyusb, falls back
-    to lsusb, returns -1 if neither is available (caller should warn)."""
-    if host()[0] == "windows":
+    """Count devices in mask-ROM mode, or return -1 if the count is unknown.
+    Windows uses its own inventory. Linux falls back from PyUSB to lsusb."""
+    global LIBUSB_ERROR
+    os_name, _ = host()
+    if os_name == "windows":
         from .windows_usb import inventory
         try:
             return inventory()["count"]
@@ -256,7 +282,10 @@ def maskrom_count():
     n = _maskrom_count_pyusb()
     if n is not None:
         return n
+    if os_name != "linux":
+        return -1
     n = _maskrom_count_lsusb()
     if n is not None:
+        LIBUSB_ERROR = None
         return n
     return -1

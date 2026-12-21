@@ -1,41 +1,55 @@
-# Install diskOS 1.2.3
+# Install diskOS 1.3.0
 
 [Home](../README.md) | [Tour](TOUR.md) | [Privacy](PRIVACY.md)
 
 > [!CAUTION]
 > Flashing replaces the Disc's system software. Stored data is not wiped, and the SD card is not changed. Back up the card and keep a copy of the saved stock image on separate storage. Use a reliable USB cable, keep it connected, and keep the computer awake until flashing finishes. An interrupted flash may require [mask-ROM recovery](#restore-stock-and-recover).
 
-The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, and V2.57. 1.2.2 users can install the signed 1.2.3 app update from Settings > Device > Update diskOS if updates are allowed; fresh installs and older versions use the installer. The app includes its matching cover helper. The boot-log correction and newer image minimum require a full flash with the complete 1.2.3 installer. See [Upgrading to 1.2.3](#upgrading-to-123) for the update scope and earlier full-flash requirements.
+The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs, V2.73 Discs and older versions use the installer. The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer. See [Upgrading to 1.3.0](#upgrading-to-130) for the update scope and earlier full-flash requirements.
 
 ## Requirements
 
 - A **FiiO Snowsky Disc** with supported stock firmware.
-- The version already on your Disc: V2.09, V2.28, V2.40 or V2.57. **Get firmware** obtains
-  its matching official FiiO `.zip`; **Browse...** accepts a local copy for offline use.
+- The version already on your Disc: V2.09, V2.28, V2.40, V2.57 or V2.73. **Get firmware** obtains
+  its matching official FiiO `.zip` (for V2.73, FiiO's official update files); **Browse...**
+  accepts a local copy of the official ZIP for offline use.
   The installer decrypts and extracts its root filesystem locally.
 - A reliable USB cable and about 20 uninterrupted minutes.
-- **Python 3.8+** and the dependencies installed by `./install.sh` on Linux and source checkouts.
-  The macOS app and Windows release ZIP include Python and their tools.
+- **Python 3.8+** and the dependencies installed by `./install.sh` for source checkouts.
+  The Linux onefile, macOS app and Windows release ZIP include Python and their tools.
 - USB access to mask-ROM device `a108:eaef`.
 - **Linux x86-64** (Debian, Ubuntu, Arch, CachyOS, Fedora), **macOS**, or
   **Windows 10/11 x64**; see
   [Host support](#host-support).
 
 On Linux and macOS, do **not** run the installer with `sudo`. Its saved recovery image and state belong under your user
-account. On Linux, install the included udev rule once instead:
+account.
+
+## Linux
+
+Download `diskos-installer-linux-x86_64.tar.gz` from the release. The standalone
+installer targets **Linux x86-64 with glibc 2.31 or newer** (Debian 11 or Ubuntu
+22.04 and newer). The GUI needs a desktop session with X11 or XWayland. Device
+detection requires the system libusb-1.0 runtime. Install it if missing with
+`sudo apt install libusb-1.0-0` on Debian or Ubuntu, `sudo pacman -S libusb`
+on Arch or CachyOS, or `sudo dnf install libusb1` on Fedora. Python, Tk and
+the firmware tools are included.
 
 ```bash
-sudo cp udev/70-diskos-maskrom.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+tar -xzf diskos-installer-linux-x86_64.tar.gz
+cd diskos-installer
+chmod +x diskos-installer
+sudo ./install-udev.sh
+./diskos-installer
 ```
 
-Build, save, and flash run under your user account.
+Run `sudo ./install-udev.sh` once to grant USB access, then reconnect the Disc
+in mask-ROM mode. For the command line, run `./diskos-installer --help`.
 
 ## OS packages
 
-These packages and setup commands apply to Linux and source checkouts. For the
-macOS release app, follow [macOS](#macos). On Windows, follow [Windows](#windows).
+These setup packages are for source checkouts. Follow the release steps above
+for [Linux](#linux), or see [macOS](#macos) and [Windows](#windows).
 
 Install Python 3.8 or newer and the host packages before running setup. `tkinter` is needed for the graphical installer; the command line works without it. The setup script reports anything missing.
 
@@ -51,11 +65,18 @@ Install Python 3.8 or newer and the host packages before running setup. `tkinter
 1. Download `diskos-installer-macos-arm64.tar.gz` from the release for an Apple
    Silicon Mac. Double-click the archive, then drag **diskOS Installer.app** to
    Applications or another writable folder. Keep the accompanying source and
-   licence files with your download. No Python, Tk, Homebrew, libusb or LZO
-   installation is needed.
+   licence files with your download. The app bundles Python, Tk, libusb and LZO.
 2. Double-click the app. This distribution uses ad-hoc signing, without a verified
-   developer identity. If Gatekeeper blocks it, first try opening it once, then
-   use **System Settings > Privacy & Security > Open Anyway** and confirm Open.
+   developer identity. If Gatekeeper blocks it, use the steps for your version:
+   - **macOS 11 or 12:** Go to **System Preferences > Security & Privacy >
+     General**. If **Open Anyway** is grayed out, click the lock and
+     authenticate as an administrator. Then click **Open Anyway**.
+   - **macOS 13 or newer:** Go to **System Settings > Privacy & Security** and
+     scroll down to **Security**. If the entry for the app shows **Open**,
+     click it first. Then click **Open Anyway**.
+
+   Follow the confirmation prompts. On macOS 27, enter your login password
+   and click **OK** when prompted.
    Only do this for the package downloaded from the diskOS release page.
 3. Select the firmware version already on your Disc and press **Get firmware**.
    For a local download, use the original FiiO ZIP. If Safari already unpacked it,
@@ -77,7 +98,7 @@ Install Python from [python.org](https://www.python.org/downloads/macos/) with
 Tk >= 8.6. For Homebrew Python, install the matching `python-tk@<major.minor>`.
 `install.sh` checks Tk before selecting Python and refuses an existing environment
 that still uses old Tk; rename that `.venv` and rerun setup if instructed.
-With Homebrew and the Xcode command line tools available, run from the checkout:
+With the Xcode Command Line Tools available, run from the checkout:
 
 ```sh
 bash vendor/setup-macos.sh
@@ -86,14 +107,15 @@ bash vendor/setup-macos.sh
 ./diskos-installer gui
 ```
 
-Native setup installs LZO when missing and checks pinned tool versions. It may
-require installing/linking the recorded Homebrew versions. See
-[native tools](../build/NATIVE_TOOLS.md). Intel source builds need matching x86_64
-inputs; the Apple Silicon release is the packaged path.
+Native setup verifies the pinned archives in `corresponding-source/macos-arm64/`
+and builds the tools and their bundled libraries in a clean environment. It
+targets macOS 11.0 and treats unguarded calls to newer APIs as build errors.
+See [native tools](../build/NATIVE_TOOLS.md). Intel source builds need matching
+x86_64 inputs.
 
 ## Setup
 
-For Linux and source checkouts, run these commands from the installer directory.
+For source checkouts, run these commands from the installer directory.
 
 The installer runs with your own **Python 3.8+**. The setup script creates a local virtual
 environment and installs four Python dependencies into it; nothing is installed system-wide.
@@ -102,7 +124,9 @@ environment and installs four Python dependencies into it; nothing is installed 
 ./install.sh
 ```
 
-The setup check reports missing components. Release bundles include native tools. A source checkout needs native tools built or installed separately.
+The setup check reports missing components. A source checkout needs native tools built or
+installed separately. On Linux, install the USB rule once with
+`sudo ./install-udev.sh` from the checkout.
 
 After setup, run commands through `./diskos-installer`; it selects the local environment for you.
 
@@ -115,14 +139,14 @@ After setup, run commands through `./diskos-installer`; it selects the local env
 
 1. Run `./diskos-installer gui`.
 2. Under **Which firmware is on your Disc?**, select its current version, then press
-   **Get firmware**. V2.57 is preselected; change it if your Disc runs an older supported version.
-   Wait for verification and the filled path. You can do this before connecting the Disc.
+   **Get firmware**. V2.57 is preselected; change it if your Disc runs another supported version.
+   Wait for firmware verification to finish. You can do this before connecting the Disc.
    **Browse...** also verifies a matching official ZIP. Then select a variant:
    - **Public** *(recommended):* no always-on root shell. SSH can still be enabled temporarily
      from Debug Mode in the UI.
    - **Dev** (under **Advanced**): adds a passwordless USB-serial root shell on every boot. Use this only on a dedicated
      development device you control.
-   - **Allow diskOS updates over Wi-Fi:** checked by default in the 1.2.3 release package, which
+   - **Allow diskOS updates over Wi-Fi:** checked by default in the 1.3.0 release package, which
      includes the diskOS release key. Untick it to leave the key out. The box is disabled if a
      package has no key. Updates still require a tap on the Disc and accept only signed app bundles.
 3. Power the Disc off. Hold **Volume Down** and plug in USB to enter mask-ROM mode. The screen stays
@@ -135,13 +159,17 @@ After setup, run commands through `./diskos-installer`; it selects the local env
    screen. Tick **I understand and will keep the USB cable connected until it finishes.**, then
    select **Begin flash (~20 min)**. The run screen shows elapsed time and progress; **Details**
    opens the log. Do not disconnect the cable or let the host sleep. The result screen gives
-   the next step; an unknown flash result requires the 25-minute wait described below.
+   the next step. An unreadable-recovery refusal may offer a [confirmed retry](#unreadable-recovery-pages).
+   An unknown flash result requires the 25-minute wait described below.
 6. After verification succeeds, power-cycle the device. diskOS is embedded in the flashed image and
-   installs on first boot; no microSD installation step is needed.
+   installs on first boot; no microSD installation step is needed. The verified result also
+   explains what to do [if the Disc opens the FiiO interface](#restore-stock-and-recover).
 
 The flash replaces the system software, not the writable data area (`/usr/data`).
 On first boot, diskOS installs or updates its own files there; this is not a factory wipe.
-The installer does not change your SD card.
+Flashing leaves the SD card untouched. After a desktop install or app update that includes
+SD theme support, diskOS can create `Themes/Starter.disktheme` the first time it sees a writable
+card, at boot or on a later mount. Existing theme files are kept.
 
 ## Get firmware
 
@@ -162,6 +190,10 @@ selected version in your browser, then press **Check Downloads**, or use **Brows
 also offer these buttons. A browser failure leaves a selectable page address. For space or write
 errors, follow the displayed message and retry. See the [privacy disclosure](PRIVACY.md#the-installer-this-repo).
 
+These download, retry and Downloads steps apply to V2.09 through V2.57. For a failed V2.73
+download, press **Retry** to reuse any verified files already cached, or use **Browse...** with
+FiiO's official V2.73 ZIP.
+
 In the GUI, downloaded, cached and manually selected ZIPs must match the installer's recorded whole-file size
 and SHA-256 before use. The installer checks the selected file again on Install or Restore; a path
 alone is not verification. A changed archive is refused, with no override. The pins were measured
@@ -175,7 +207,8 @@ The cache uses FiiO's original filename under `firmware/` inside the installer s
 
 `DISKOS_INSTALLER_HOME` overrides that location. **Get firmware** can reuse a matching verified cache
 entry offline. **Browse...** works with a local ZIP without network access; the command line still
-requires `--firmware` for install and does not download automatically. Downloads need roughly
+requires `--firmware` for install and does not download automatically, except `--base 273`
+without `--firmware`, which downloads FiiO's V2.73 update files. Downloads need roughly
 99-128 MB for the ZIP plus headroom; extraction, building, temporary files and backup staging need
 additional free space, checked separately before building.
 
@@ -187,6 +220,22 @@ firmware images.
 HTTPS uses system certificate roots plus the bundled certifi roots, with hostname checking and
 TLS 1.2 or newer. An explicit `SSL_CERT_FILE` adds trusted certificates; an unreadable or invalid
 file fails visibly. Verification cannot be disabled. Normal HTTPS proxy settings are supported.
+
+## Installing on V2.73
+
+In **Which firmware is on your Disc?**, select **V2.73**, then press **Get firmware**. The installer downloads FiiO's official V2.73 update files, the same files the Disc reads for its own update, and checks every file against recorded checksums and FiiO's signature before use. The first download needs internet access. If the download fails, press **Retry**, or use **Browse...** with FiiO's official V2.73 ZIP. The ZIP must match its recorded size and SHA-256, and its V2.73 files must match the same recorded set.
+
+On the command line, run `./diskos-installer install --base 273 --variant public` to download, or `./diskos-installer install --firmware SNOWSKY_DISC_update_*.zip --variant public` with FiiO's V2.73 ZIP.
+
+If the installer finds unreadable recovery pages and asks for a reference, use **Get V2.57 ZIP** or **Browse for V2.57 or V2.73 ZIP...**, or rerun with `--recovery-zip /path/to/official.zip` (FiiO's V2.57 or V2.73 ZIP). The reference is used only to check recovery. When FiiO's V2.73 ZIP is the firmware, it is also the recovery reference.
+
+Choose the version the Disc reports. If the installer identifies a V2.57/V2.73 mismatch, it tells you which version to select and stops before writing. You do not need to update your Disc to V2.73 to use diskOS 1.3.0.
+
+To move a Disc with diskOS to stock V2.73, set Default UI to Stock, run stock's update, then install diskOS again with **V2.73** selected. From diskOS 1.3.0, stock can clear its staging folder on the mounted microSD card. If a failed update leaves a stale staging folder that stock cannot clear, move the `SNOWSKY_DISC_update_images` folder off the root of the card before retrying.
+
+For Restore stock firmware, select **V2.73**, or run `./diskos-installer restore-stock --base 273`. Restore Stock can reuse a valid saved V2.73 image with its matching backup record. Choosing FiiO's V2.73 ZIP rebuilds the stock image from that ZIP. With no ZIP selected and no usable backup, the installer rebuilds stock from FiiO's V2.73 update files. Use `--recovery-zip` only with `--base 273` without `--firmware`. Keep the saved image and its backup record together.
+
+On V2.73, Bluetooth headphone playback is available. Bluetooth codec choice and auto-next, Audio Source and output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving, the play/pause key controlling a Cast or AirPlay receiver while beaming and the power-key charging dialog are not available yet. This release also leaves out stock V2.73's third-party apps, NAS and FIIO Link. USB audio output is unavailable in this release on every firmware.
 
 ## Command line
 
@@ -223,7 +272,7 @@ from the Disc.
 ## Windows
 
 Use **Windows 10 or 11, x64**. Follow the [Windows install steps](../README.md#windows)
-with the official FiiO firmware ZIP matching the firmware already on your Disc.
+with the firmware already on your Disc: **Get firmware**, or FiiO's matching official ZIP.
 Linux setup commands (`./install.sh`, `sudo`, and the udev rule) do not apply to Windows.
 The Windows installer offers WinUSB setup for the Disc in mask-ROM mode; you do not need
 to install a separate driver package. Keep the app under your normal user account.
@@ -253,7 +302,7 @@ will not boot. Follow [RECOVERY.txt](../RECOVERY.txt), also included in the Wind
 
 | Code | What to do |
 |---|---|
-| E101 | The host, runtime or build does not support flashing. Use the public flash-enabled 1.2.3 Windows ZIP on native Windows x64. Source runs and disabled builds are not the public flashing package; use Linux if your host is unsupported. |
+| E101 | The host, runtime or build does not support flashing. Use the public flash-enabled 1.3.0 Windows ZIP on native Windows x64. Source runs and disabled builds are not the public flashing package; use Linux if your host is unsupported. |
 | E102 | A required bundled component is missing. Obtain the complete matching installer package; keep its files together. Keep the log if it still fails. |
 | E103 | A native tool could not start. Follow the message: use an executable filesystem, supply the required libraries, or rebuild the matching tools. |
 | E104 | The image tools lack required compression or archive support. On Linux, if the bundled tools fail this check, the installer checks a complete pair of system `mksquashfs` and `unsquashfs` from `PATH` the same way and uses them; installing squashfs-tools with LZO support fixes it there. Otherwise use the complete matching package; report the error if it persists. |
@@ -261,7 +310,7 @@ will not boot. Follow [RECOVERY.txt](../RECOVERY.txt), also included in the Wind
 | E106 | macOS could not safely prepare its bundled tools. Move the app to a writable folder and reopen it; if still blocked, download and extract a fresh complete release. |
 | E110 | No connected Disc was found in mask-ROM mode. Power it off, hold **Volume Down**, and connect USB; the screen stays black. |
 | E111 | More than one boot-mode device was found. Disconnect the other Ingenic devices and leave only the Disc connected. |
-| E112 | Windows could not list the USB devices. Reconnect the Disc in mask-ROM mode, then check USB access again. |
+| E112 | The installer could not confirm how many devices are in mask-ROM mode and stopped before flashing. Follow the error message and include the full E112 text when asking for help. |
 | E113 | The Disc was found but USB access failed. Select **Refresh** in the Ready checklist. Use **Set up USB driver...** only if offered; if WinUSB is already ready, close other USB tools and reconnect the Disc. |
 | E114 | The Disc is present but WinUSB is not ready. Select **Set up USB driver...** in the Ready checklist when offered and follow the message. |
 | E115 | The boot-mode USB check failed. Close other USB tools, power-cycle the Disc into mask-ROM mode, and check its driver and connection again. |
@@ -281,14 +330,19 @@ will not boot. Follow [RECOVERY.txt](../RECOVERY.txt), also included in the Wind
 | E144 / E145 | The backup record disagrees with the image or is damaged. Preserve the state folder and restore with the matching official firmware ZIP. |
 | E201-E226 | Firmware extraction or validation failed, or a required payload is unsuitable. Use the matching unmodified supported official ZIP and complete package. Do not bypass a version or hash refusal; keep the specific message if it persists. |
 | E230-E250 | Image construction or validation failed. Follow the specific message; use the standard Public variant and complete package. Do not flash an image that failed validation. |
+| E260-E268 | Getting FiiO's V2.73 update files failed: network, refused address, missing or wrong file, signature, reassembly, cache write or cancel. The Disc was not written. Press **Retry** or **Get firmware**, or use FiiO's official V2.73 ZIP. Do not use files from another source. |
+| E269 | This installer build has no boot support for the selected firmware. Use the complete release installer. |
+| E270 | The firmware source or boot script does not match the selected base. For V2.73, use FiiO's official update files or V2.73 ZIP. |
+| E271 | The V2.73 ZIP is not FiiO's original, complete V2.73 ZIP. Download it again from FiiO. |
 | E301 / E302 / E303 / E321 | The flash result is unknown or timed out. Follow the 25-minute wait and recovery steps above. |
 | E304 | Flashing could not start; nothing was sent to the Disc. Fix the problem shown in the message before retrying. |
 | E310 | Verification failed or the writer returned an unknown result. If completion is uncertain, follow the 25-minute wait first; then restore the complete stock image. |
 | E311 | The writer reported the wrong capacity after flashing. Treat the image as incomplete; restore using a complete matching installer package. |
-| E320 | The firmware base gate refused before writing. Read the full reason and follow the matching F201-F211 action in [RECOVERY.txt](../RECOVERY.txt); a NAND-state refusal requires a full power-off and fresh mask-ROM entry. |
+| E320 | The firmware base gate refused before writing: nothing was written and the Disc is unchanged. Read the reason on the line before the error and follow the matching F201-F212 action in [RECOVERY.txt](../RECOVERY.txt). F204 requires a full power-off and fresh mask-ROM entry. F212 can offer a [confirmed retry](#unreadable-recovery-pages) after verification. Power-cycling does not repair unreadable pages. Keep the log; see issue #40. |
 | F000 | The device result is unknown. Follow the 25-minute wait and recovery steps above. |
 | F101-F106 | The writer stopped with a flash-memory error. Return to mask-ROM mode and restore the complete stock image; keep the log if it fails again. |
 | F201-F211 | The writer refused before writing. Follow the specific code in [RECOVERY.txt](../RECOVERY.txt): firmware mismatch, damaged plan, NAND state, and unreadable partitions need different actions. Never bypass the gate. |
+| F212 | Nothing was written. Only a qualifying set of unreadable recovery-rootfs pages can be [confirmed for retry](#unreadable-recovery-pages). |
 
 ### Restore stock on Windows
 
@@ -298,7 +352,8 @@ The restore screen checks the saved stock image when you request restore. A usab
 no download. If it is missing or fails validation, choose the Disc's version and use **Get firmware**
 or **Browse...** to rebuild it. On the confirmation screen, tick the acknowledgement and select
 **Begin flash (~20 min)**. The installer verifies the saved stock image before writing. Keep the
-computer awake and wait for successful verification before power-cycling the Disc.
+computer awake and wait for successful verification before power-cycling the Disc. A qualifying
+unreadable-recovery refusal follows the same [confirmed retry](#unreadable-recovery-pages) as install.
 Restoring replaces the Disc's system software with FiiO's stock firmware and deactivates diskOS.
 It is not a factory wipe: stored data and inactive diskOS files under `/usr/data` remain,
 and the SD card is not changed. Keep the USB cable connected until it finishes.
@@ -324,6 +379,42 @@ The installer rebuilds and checks the stock image before writing. Never resume a
 guessed block or bypass a refusal. If you cannot establish the matching firmware version,
 keep the logs and get help. The Linux installer also accepts
 `restore-stock --firmware <zip>` with the same matching firmware.
+
+### Unreadable recovery pages
+
+Install and Restore Stock first stop before writing if the recovery system has unreadable
+pages. For F212, the desktop GUI and CLI can offer a retry after a survey verifies both kernels
+and every readable recovery-rootfs byte against the matching official firmware. If the installer
+asks for the official ZIP to verify recovery, supply that version and try again.
+
+Only up to eight unreadable pages after the first recovery-rootfs page can be left out of the
+comparison. Both kernels and the first recovery-rootfs page must pass the strict check.
+A mismatch or other nonqualifying result remains a refusal.
+
+Review the page list and warning. In the GUI, tick the acknowledgement and select **Continue**.
+Unplug the Disc, turn it fully off, then hold **Volume Down** and connect USB again. Select
+**Check again** and use **Begin flash (~20 min)** after the USB check. In the CLI, answer both
+prompts at the keyboard, including the prompt after reconnecting. `--yes` does not answer them.
+
+The writer checks the exact confirmed page set again before writing. If that set changes, the
+attempt refuses before writing; the GUI can ask for fresh confirmation if the new set qualifies.
+A verified result lists the excluded pages. Install and Restore Stock leave the recovery area
+in place. Avoid FiiO firmware updates on an affected Disc because they rewrite and boot from
+the recovery area, and the Disc could fail to start.
+
+## Upgrading to 1.3.0
+
+On diskOS 1.2.3 with stock firmware V2.57 or older, the signed 1.3.0 app update is available over Wi-Fi.
+Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
+Fresh installs, V2.73 Discs and older versions use the installer.
+App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
+The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer.
+With the default update settings, images built by the 1.3.0 installer reject app updates from before 1.3.0, including on V2.73.
+
+For a full flash, use the complete 1.3.0 installer and matching flash tools with your official
+firmware. Back up the card and keep your saved stock image first. Follow the installation
+steps above; the installer checks that the kernel and recovery match the selected firmware.
+Settings and music are kept, downloaded app updates are cleared, and the included UI starts.
 
 ## Upgrading to 1.2.3
 
@@ -355,19 +446,24 @@ saved stock image first. The installer accepts only unmodified official V2.09, V
 V2.57 firmware. Before writing, it checks that the Disc's kernel and recovery match the selected
 firmware. The saved stock image remains available for restore.
 
-The 1.2.3 release image includes the diskOS release key by default.
-Settings > Device > Update diskOS checks for a newer signed release and updates only the diskOS app,
-not stock firmware or the whole flashed image. After a trial update, choose Keep or Go back;
-a broken update rolls back automatically. Settings > Device > Allow diskOS Updates can stop
-downloads. Off still allows a release check, but nothing is downloaded or staged. Turning it off
+The 1.3.0 release image includes the diskOS release key by default.
+Update diskOS (Settings > Device, under Updates) checks for a newer signed release and updates only
+the diskOS app, not stock firmware or the whole flashed image. After a trial update, choose Keep or
+Go back; a broken update rolls back automatically. Allow diskOS Updates, in the same section, can
+stop downloads. Off still allows a release check, but nothing is downloaded or staged. Turning it off
 while an update is pending offers Discard or Cancel. An install without a key shows "Not supported
 on this install". Untick the GUI checkbox when flashing or use `--no-ota` to leave the key out.
+
+The rollback notice in an updated UI explains an automatic rollback when the boot hook leaves
+a readable record. The updated boot hook records verified crash-looped builds as rejected and
+prevents a staged duplicate from starting on the same boot. Those boot-side rules require a full
+flash of an image with the updated hook.
 
 ## Downgrading or installing your own build
 
 The installer can flash an older diskOS release, or your own build of the UI (`--ui PATH`), on top
 of supported stock firmware. The in-app update path is designed to accept only newer releases
-signed by the key in the image. A full flash with the complete 1.2.3 installer clears downloaded app updates and starts
+signed by the key in the image. A full flash with the complete 1.3.0 installer clears downloaded app updates and starts
 the UI included in that installer or supplied with `--ui`. Settings and music are kept.
 Older installers may retain a newer accepted app update, which can run at the next boot.
 
@@ -383,7 +479,7 @@ Choose how the image treats over-the-air updates when you build it:
 - `--ota-key PATH` bakes your own public key (PEM, ECDSA P-256). That image accepts only updates
   you sign with the matching private key. A private key is refused.
 - With neither option the installer uses `DISKOS_OTA_ROOTPUB` or a bundled key if one exists.
-  The 1.2.3 release package bundles the diskOS release key; a source checkout without a key
+  The 1.3.0 release package bundles the diskOS release key; a source checkout without a key
   builds without updates. `./diskos-installer doctor` and the confirmation before flashing both
   say which state the image will have.
 
@@ -393,10 +489,10 @@ when a new playlist is created. Keep a copy of important playlists before downgr
 
 ## Host support
 
-- **Linux x86-64:** supported.
-- **macOS, Apple Silicon:** use the self-contained release app; no separate runtime or tool installation.
-- **Windows 10/11 x64:** use the complete flash-enabled 1.2.3 release ZIP. It includes the runtime and native tools; only Disc driver setup asks for administrator approval. Source runs require a development opt-in to flash; use the release ZIP for normal installation.
-- **macOS, Intel:** build the native tools with `vendor/setup-macos.sh` (Homebrew build dependencies required).
+- **Linux x86-64:** the onefile targets glibc 2.31 or newer (Debian 11 or Ubuntu 22.04 and newer).
+- **macOS, Apple Silicon:** use the self-contained release app on macOS 11.0 or newer; no separate runtime or tool installation.
+- **Windows 10/11 x64:** use the complete flash-enabled 1.3.0 release ZIP. It includes the runtime and native tools; only Disc driver setup asks for administrator approval. Source runs require a development opt-in to flash; use the release ZIP for normal installation.
+- **macOS, Intel:** build the native tools with `vendor/setup-macos.sh` (Xcode Command Line Tools required).
 
 **Image builds work on the default case-insensitive macOS filesystem.** The installer creates
 a case-sensitive APFS scratch image with `hdiutil` for rootfs extraction and validation,
@@ -414,14 +510,15 @@ Settings > Network > Wi-Fi.
 
 ## Restore stock and recover
 
-`restore-stock` reflashes the checksum-verified stock root filesystem reconstructed and saved during
-installation. This is built from your official firmware archive, not a dump of the device's original
-partition. It deactivates diskOS, but it is not a factory wipe; inactive files under `/usr/data`
-remain until you remove them.
+`restore-stock` reflashes the checksum-verified stock root filesystem built from your matching
+official FiiO firmware: the copy saved during installation, or one rebuilt from FiiO's files. It is
+not a dump of the device's original partition. It deactivates diskOS, but it is not a factory wipe;
+inactive files under `/usr/data` remain until you remove them.
 
 The GUI validates the saved image before using it. When it cannot be used, the same version
 dropdown, **Get firmware** and **Browse...** controls rebuild it from matching official firmware.
 The command-line equivalent is `restore-stock --firmware <zip>`. A valid saved image is usable offline.
+For V2.73, see [Installing on V2.73](#installing-on-v273).
 
 Older, shorter saved stock images remain usable: restore creates a copy padded to the current
 768-block image size, then validates it before flashing. Keep your saved stock image on separate
@@ -429,11 +526,25 @@ storage.
 
 You can also switch without reflashing:
 
-- **Persistently:** Settings > Device > Default UI > Stock
+- **Persistently:** Settings > Device > Startup > Default UI > Stock
 - **Once:** hold **Volume Up** from power-on until the other UI appears
 
 Both keep the diskOS delete guard, because the diskOS image stays installed. Restoring the saved
 stock image removes the guard.
+
+If the Disc starts in the FiiO interface after an install or repair, a saved Default UI = Stock
+may be the reason. Hold **Volume Up** while powering on, then set
+**Settings > Device > Startup > Default UI** to **diskOS**.
+
+With the updated boot supervisor in the flashed image, a boot that selects diskOS and passes
+its readiness checks uses one recovery supervisor for the UI and player. It can restart the
+player independently, retry the verified UI from the flashed image, and start Stock if the UI
+keeps failing early. Deliberate Stock boots use stock recovery. Installing the supervisor
+requires a full flash.
+
+If boot repair hits a full data partition, the updated boot hook logs the copy error and
+available space. It can reclaim a quarantined diskOS UI copy and retry once. If repair still
+cannot publish a verified UI, the Disc can start Stock.
 
 On any host, if flashing may have started and the result is uncertain, leave the Disc powered
 and connected for **at least 25 minutes after the error**, with the computer awake. Do not
@@ -483,13 +594,17 @@ written even when the writer fails closed.
 | E201-E226 | Unsafe archive, OTA manifest, decrypt, rootfs, version, payload, hash, or firmware-base problem. E221/E224/E225 mean the firmware is not an unmodified supported version; install and build cannot override them |
 | E230-E250 | Squashfs extraction/build, size, validation, filesystem, symlink, partition, or variant problem |
 | E234 | Build filesystem could not be verified as case-sensitive, or scratch-volume setup failed; see the accompanying message |
+| E260-E268 | Getting or checking FiiO's V2.73 update files failed (network, address, file, signature, reassembly, cache or cancel); the Disc was not written |
+| E269 | This installer build has no boot support for the selected firmware |
+| E270 | The firmware source or boot script does not match the selected base. For V2.73, use FiiO's official update files or V2.73 ZIP. |
+| E271 | The V2.73 ZIP is not FiiO's original, complete one |
 | **E3xx** | Host-side flashing |
 | E301 / E302 | Missing or truncated result; outcome unknown |
 | E303 | Flash timed out; outcome unknown - leave the Disc connected and powered with the host awake for at least 25 minutes after the error before recovery |
 | E304 | The flash could not be started on this computer; nothing was sent to the Disc |
 | E310 | The writer reported a failure or an unknown result; if completion is uncertain, wait at least 25 minutes as above before recovery |
 | E311 | Writer capacity reported after flashing does not match the image; treat the flash as failed |
-| E320 | The firmware-base gate refused before writing; follow the specific F201-F211 action in [RECOVERY.txt](../RECOVERY.txt) |
+| E320 | The firmware-base gate refused before writing. Follow the specific F201-F212 action in [RECOVERY.txt](../RECOVERY.txt). A qualifying F212 survey may offer a [confirmed retry](#unreadable-recovery-pages). |
 | E321 | The writer refused after it had started erasing; outcome unknown |
 | **F1xx** | Device writer aborted; return to mask-ROM and reflash or restore |
 

@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
+#include "touch_scroll.h"
 #include "indic.h"
 #include "rowpool.h"
 #include "screens.h"
 #include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
+#include "theme_engine.h"
 #include "musicdb.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +23,7 @@ static long g_pid;
 static char g_name[160];
 static lv_obj_t *g_title_lbl, *g_song_list;
 static lv_obj_t *g_play_btn, *g_shuffle_btn;   /* LV_STATE_DISABLED when the playlist is empty */
+static bool g_transport_fitted;
 static lv_obj_t *g_menu, *g_dialog;   /* transient popups on lv_layer_top */
 
 /* Deletes async: callers run inside LV_EVENT_CLICKED handlers on descendants of *p, so a
@@ -47,7 +50,7 @@ static void pl_set_transport_enabled(int on){
 static void plv_reload(void);
 static row_pool_t g_rows;
 static mdb_playlist_display_t *g_songs;
-static int g_fill_n, g_two_line, g_row_height=46;
+static int g_fill_n, g_two_line, g_row_height=46, g_sub_y=26;   /* g_sub_y: the artist line, clear of title descenders */
 int playlistview_row_pos(lv_obj_t *row, int *rows, int *two_line){
     if(rows) *rows=g_fill_n;
     if(two_line) *two_line=g_two_line;
@@ -66,9 +69,7 @@ static void plv_song_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_SHORT_CLICKED) return;
     int i=row_slot_index(lv_event_get_user_data(e));
     if(i<0) return;
-    int pos=mdb_playlist_occurrence_pos(g_pid,g_songs[i].occurrence);
-    if(pos<=0){ ui_toast("Couldn't find that song"); return; }
-    if(ui_play_playlist(g_pid,pos)) screen_show(SCR_NOWPLAYING);
+    if(ui_play_playlist_occurrence(g_pid,g_songs[i].occurrence)) screen_show(SCR_NOWPLAYING);   /* resolved with the slot copy */
 }
 static void plv_bind(row_slot_t *s, int fresh){
     if(fresh){
@@ -80,24 +81,25 @@ static void plv_bind(row_slot_t *s, int fresh){
     }
     row_slot_reset(s);
     lv_obj_t *r=s->row,*t=s->label[0],*a=s->label[1],*d=s->label[2];
+    kit_tag(t, KIT_ROW_TEXT);
     mdb_playlist_display_t *song=&g_songs[s->index];
     lv_obj_set_size(r,268,g_row_height); lv_obj_set_style_radius(r,8,0);
     lv_obj_set_style_bg_color(r,TC(LIST_PRESSED),LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(r,LV_OPA_70,LV_STATE_PRESSED);
-    lv_label_set_text(t,song->title); lv_label_set_long_mode(t,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(t,12,5); lv_obj_set_size(t,244,19);
+    lv_label_set_text(t,song->title);
+    lv_obj_set_pos(t,12,4); lv_obj_set_width(t, 244); theme_label_one_line(t);
     lv_obj_set_style_text_font(t,TF(USER_16),0); lv_obj_set_style_text_color(t,TC(TEXT_PRIMARY),0);
-    lv_label_set_text(a,song->artist); lv_label_set_long_mode(a,LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(a,12,25); lv_obj_set_size(a,244,16);
+    lv_label_set_text(a,song->artist);
+    lv_obj_set_pos(a,12,g_sub_y); lv_obj_set_width(a, 244); theme_label_one_line(a);
     lv_obj_set_style_text_font(a,TF(USER_14),0); lv_obj_set_style_text_color(a,TC(TEXT_SECONDARY),0);
     lv_label_set_text(d,"");
-    if(!strcmp(theme_kit()->id,"terminal") && song->dur_ms>0){
+    if(song->dur_ms>0){
         long long sec=((long long)song->dur_ms+500)/1000;
         char dur[16]; snprintf(dur,sizeof dur,"%lld:%02lld",sec/60,sec%60);
-        lv_label_set_text(d,dur); lv_obj_set_pos(d,198,17); lv_obj_set_size(d,58,18);
-        lv_obj_set_style_text_font(d,TF(UI_14),0); lv_obj_set_style_text_color(d,TC(TEXT_SECONDARY),0);
+        lv_label_set_text(d,dur);
         kit_row_value(r,t,a,d,KIT_VALUE_DURATION);
-    } else lv_obj_add_flag(d,LV_OBJ_FLAG_HIDDEN);
+    }
+    if(song->dur_ms<=0 || !theme_kit()->row_value) lv_obj_add_flag(d,LV_OBJ_FLAG_HIDDEN);
     indic_row_fit(r,t,a); theme_list_row(r);
 }
 static int plv_reload_read(void){
@@ -105,6 +107,7 @@ static int plv_reload_read(void){
     mdb_playlist_display_t *songs=NULL;
     int n=mdb_playlist_display(g_pid,&songs);
     if(n<0){ ui_toast("Library busy - reopen to refresh"); return 0; }
+    touch_scroll_model_reset(g_song_list);
     row_pool_clear(&g_rows);
     free(g_songs); g_songs=songs;
     lv_obj_clean(g_song_list); lv_obj_scroll_to_y(g_song_list,0,LV_ANIM_OFF);
@@ -113,7 +116,7 @@ static int plv_reload_read(void){
     pl_set_transport_enabled(n>0);
     if(!n){
         lv_obj_t *l=indic_label_create(g_song_list);
-        lv_label_set_text(l,"Empty playlist\nAdd songs from Now Playing");
+        lv_label_set_text(l,tr("Empty playlist\nAdd songs from Now Playing"));
         lv_obj_set_style_text_color(l,TC(TEXT_MUTED),0); lv_obj_set_style_text_font(l,TF(UI_14),0);
         lv_obj_set_style_text_align(l,LV_TEXT_ALIGN_CENTER,0);
         return 1;
@@ -122,6 +125,11 @@ static int plv_reload_read(void){
     for(int i=0;i<n;i++){
         if(songs[i].title[0] && songs[i].artist[0]) g_two_line=1;
         scripts |= indic_scripts(songs[i].title) | indic_scripts(songs[i].artist);
+    }
+    {   /* the artist under the title's real descenders, the row tall enough for the artist's own (theme, text size) */
+        int t2, b2; theme_font_ink(TF(USER_14), &t2, &b2);
+        g_sub_y = theme_stack_y(TF(USER_16), 4, TF(USER_14), 26);
+        if(g_two_line) g_row_height = LV_MAX(g_row_height, g_sub_y + b2 + 1);
     }
     if(scripts) g_row_height=LV_MAX(g_row_height,5+indic_font_height_scripts(TF(USER_16),scripts)+
         1+indic_font_height_scripts(TF(USER_14),scripts)+5);
@@ -159,7 +167,7 @@ static void play_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     int count=mdb_playlist_count(g_pid);
     if(count < 1){ ui_toast(count<0 ? "Library busy - try again" : "Playlist is empty"); return; }
-    ui_set_workmode(0);
+    ui_set_workmode(ui_inorder_mode());       /* the saved mode, Shuffle -> Sequential */
     if(ui_play_playlist(g_pid, 1)) screen_show(SCR_NOWPLAYING);
 }
 static void shuffle_cb(lv_event_t *e){
@@ -222,7 +230,7 @@ static lv_obj_t *card_btn(lv_obj_t *p, int y, int w, const char *txt, lv_color_t
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     ui_on(b, cb, LV_EVENT_CLICKED, NULL, "playlistview.cb", UI_CORE);
     lv_obj_t *l = indic_label_create(b);
-    lv_label_set_text(l, txt);
+    lv_label_set_text(l, tr(txt));
     lv_obj_set_style_text_font(l, TF(UI_16), 0);
     lv_obj_set_style_text_color(l, fg, 0);
     lv_obj_center(l);
@@ -232,12 +240,12 @@ static void show_delete_confirm(void){
     close_pop(&g_menu);
     lv_obj_t *dc = card(264, 200);   /* card() sets g_dialog = the full-screen backdrop; content goes on dc */
     lv_obj_t *t = indic_label_create(dc);
-    lv_label_set_text(t, "Delete playlist?");
+    lv_label_set_text(t, tr("Delete playlist?"));
     lv_obj_set_style_text_font(t, TF(UI_20), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 26);
     lv_obj_t *s = indic_label_create(dc);
-    lv_label_set_text(s, "The songs are kept.");
+    lv_label_set_text(s, tr("The songs are kept."));
     lv_obj_set_style_text_font(s, TF(UI_14), 0);
     lv_obj_set_style_text_color(s, TC(TEXT_MUTED), 0);
     lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 54);
@@ -272,7 +280,7 @@ static void export_cb(lv_event_t *e){   /* L37: write the playlist to /tmp/sdcar
     close_pop(&g_menu);
     char fn[112];
     if(mdb_playlist_export(g_pid, g_name, fn, sizeof fn)){
-        char msg[160]; snprintf(msg, sizeof msg, "Exported to %s", fn);
+        char msg[200]; snprintf(msg, sizeof msg, tr("Exported to %s"), fn);
         ui_toast(msg);
     } else ui_toast("Couldn't export playlist");
 }
@@ -307,6 +315,7 @@ static void back_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) s
 static lv_obj_t *icon_btn(lv_obj_t *root, int x, int y, int w, const char *sym,
                           lv_color_t fg, lv_event_cb_t cb){
     lv_obj_t *b = lv_button_create(root);
+    kit_tag_fill(b, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(b);
     lv_obj_set_pos(b, x, y);
     lv_obj_set_size(b, w, 40);
@@ -317,15 +326,29 @@ static lv_obj_t *icon_btn(lv_obj_t *root, int x, int y, int w, const char *sym,
     lv_obj_set_style_bg_color(b, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
     ui_on(b, cb, LV_EVENT_CLICKED, NULL, "playlistview.cb", UI_CORE);
     lv_obj_t *l = indic_label_create(b);
-    lv_label_set_text(l, sym);
     lv_obj_set_width(l, w - 8);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_label_set_text(l, sym);
+    theme_label_one_line(l);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(l, fg, 0);
     lv_obj_center(l);
     return b;
 }
+static void fit_transport_caption(lv_obj_t *button, const char *text){
+    lv_obj_t *label = lv_obj_get_child(button, 0);
+    int width = lv_obj_get_style_width(label, 0);
+    theme_label_fit(label, text, lv_obj_get_style_text_font(label, 0), width);
+}
+
+void plview_fit_transport(void){
+    if(g_transport_fitted) return;
+    g_transport_fitted = true;
+    fit_transport_caption(g_play_btn, tr_sym(LV_SYMBOL_PLAY, "Play"));
+    fit_transport_caption(g_shuffle_btn, tr_sym(LV_SYMBOL_SHUFFLE, "Shuffle"));
+}
+
 void plview_create(lv_obj_t *root){
+    g_transport_fitted = false;
     lv_obj_set_style_bg_color(root, TC(CANVAS), 0);
     lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
 
@@ -336,7 +359,7 @@ void plview_create(lv_obj_t *root){
     /* Play / Shuffle / 3-dots row */
     /* 84 + 6 + 108 + 6 + 36 = 240, centred (60..300): Shuffle is the longer word, and holds it in a monospace face */
     /* Play is the go colour: Default's green, a unique theme's own accent */
-    g_play_btn    = icon_btn(root, 60,  68, 84,  tr_sym(LV_SYMBOL_PLAY, "Play"),   theme_def() ? TC(ACCENT_PRIMARY) : TC(STATUS_SUCCESS), play_cb);
+    g_play_btn    = icon_btn(root, 60,  68, 84,  tr_sym(LV_SYMBOL_PLAY, "Play"),   theme_positive_color(), play_cb);
     g_shuffle_btn = icon_btn(root, 150, 68, 108, tr_sym(LV_SYMBOL_SHUFFLE, "Shuffle"), TC(TEXT_PRIMARY), shuffle_cb);
     /* disabled (empty playlist): one neutral colour for both - 40% of a dark accent read as dead while
      * 40% of white still read as live, so the pair looked mismatched */
@@ -369,8 +392,8 @@ void plview_create(lv_obj_t *root){
     lv_obj_set_flex_align(g_song_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(g_song_list, 6, 0);
     lv_obj_set_scroll_dir(g_song_list, LV_DIR_VER);
+    touch_scroll_attach(g_song_list);
     lv_obj_set_scrollbar_mode(g_song_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_song_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 }
 
 lv_obj_t *playlistview_scroller(void){ return g_song_list; }

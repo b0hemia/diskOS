@@ -41,6 +41,7 @@ static struct {
     lv_obj_t *root, *face, *rim, *rim_hl, *lobe[2], *slice[2][SP_SLICE], *streak, *shade[2], *gap[2][(SP_GAPS + 1) / 2],
              *glow[SP_GLOW], *hub, *hub_edge, *word;
     int th, warm, opened, frames;
+    int first_ms, started;
     uint32_t t0;
 } g_sp;
 
@@ -242,7 +243,7 @@ static void splash_done(lv_anim_t *a){
     memset(&g_sp, 0, sizeof g_sp);
 }
 
-void splash_start(void){
+static void splash_prepare(int first_ms){
     if(g_sp.root) return;                                           /* one splash at a time */
     static const theme_color_role_t BAND[SP_SLICE] = { THEME_CLR_FIXED_SPLASH_BAND_5, THEME_CLR_FIXED_SPLASH_BAND_4,
         THEME_CLR_FIXED_SPLASH_BAND_3, THEME_CLR_FIXED_SPLASH_BAND_2, THEME_CLR_FIXED_SPLASH_BAND_1 };   /* violet..red */
@@ -309,14 +310,29 @@ void splash_start(void){
     lv_obj_set_x(g_sp.word, SP_CX - lv_obj_get_width(g_sp.word) / 2);
 
     g_sp.th = -1;
+    g_sp.first_ms = first_ms;
+    splash_frame(first_ms);
+}
+
+void splash_prepare_visible(void){
+    splash_prepare(450);
+}
+
+void splash_start(void){
+    if(g_sp.started) return;
+    splash_prepare(0);
+    g_sp.started = 1;
+
+    lv_obj_move_foreground(g_sp.root);
     g_sp.t0 = lv_tick_get();
-    lv_display_add_event_cb(lv_display_get_default(), splash_drawn_cb, LV_EVENT_RENDER_READY, NULL);
-    splash_frame(0);
+    lv_display_add_event_cb(lv_display_get_default(), splash_drawn_cb,
+                            LV_EVENT_RENDER_READY, NULL);
+
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, g_sp.root);
-    lv_anim_set_values(&a, 0, SP_MS);
-    lv_anim_set_duration(&a, SP_MS);
+    lv_anim_set_values(&a, g_sp.first_ms, SP_MS);
+    lv_anim_set_duration(&a, SP_MS - g_sp.first_ms);
     lv_anim_set_exec_cb(&a, splash_anim_cb);
     lv_anim_set_completed_cb(&a, splash_done);
     lv_anim_start(&a);

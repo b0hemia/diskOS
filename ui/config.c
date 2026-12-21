@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "config.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 
 /* Paths are overridable at compile time (-D...) so the off-device host test can point them at a
  * temp file; the device build uses these defaults. */
@@ -28,7 +30,7 @@
  * first 64 entries back to diskos.conf, permanently deleting the rest. */
 #define CFG_MAX      256
 #define KLEN         28
-#define VLEN         48
+#define VLEN         CFG_VALUE_CAP
 
 typedef struct { char k[KLEN]; char v[VLEN]; } cfg_entry_t;
 static cfg_entry_t g_cfg[CFG_MAX];
@@ -66,8 +68,10 @@ static int rewrite(void){
     if(g_load_failed){ g_save_err = 1; return -1; }   /* never persist an unloaded/partial config over a good file */
     g_renamed = 0;
     if(!g_dirty) return 0;   /* the file already holds exactly this set, durably: nothing to write */
-    char tmp[64];
-    snprintf(tmp, sizeof tmp, "%s.tmp", CFG_PATH);
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp", CFG_PATH);
+    if(n < 0){ g_save_err = 1; return -1; }
+    if((size_t)n >= sizeof tmp){ errno = ENAMETOOLONG; g_save_err = 1; return -1; }
     FILE *f = fopen(tmp, "w");
     if(!f){ g_save_err = 1; return -1; }
     int ok = 1;
@@ -87,13 +91,21 @@ static int rewrite(void){
     return 0;
 }
 
+int cfg_save_error_pending(void){
+    return g_save_err;
+}
 int cfg_take_save_error(void){ int e = g_save_err; g_save_err = 0; return e; }
 
 /* Returns 0 on success, -1 if the key/value is too long or the store is full. Rejects WITHOUT
  * mutating, so a bad set never half-writes an entry (was: silently dropped/truncated). Marks g_dirty
  * only when it actually changes a stored value. */
 static int put(const char *key, const char *val){
-    if(strlen(key) >= KLEN || strlen(val) >= VLEN){ if(g_txn) g_txn_err = 1; return -1; }  /* too long -> reject, no mutation */
+    const bool selection_value = !strcmp(key, "theme_sel") ||
+                                 !strcmp(key, "theme_before");
+    if (strlen(key) >= KLEN || strlen(val) >= (selection_value ? VLEN : 48)) {
+        if (g_txn) g_txn_err = 1;
+        return -1;
+    }
     cfg_entry_t *e = find(key);
     int isnew = 0;
     if(!e){
@@ -191,6 +203,22 @@ int cfg_set_int(const char *key, int v){
     char b[16]; snprintf(b,sizeof(b),"%d",v);
     if(put(key, b) < 0){ g_save_err = 1; return -1; }   /* too long / store full -> report, don't persist a bad set */
     return rewrite();
+}
+int cfg_unset(const char *key){
+    if(g_load_failed || g_txn){ g_save_err = 1; return -1; }
+    cfg_unset_deferred(key);
+    return rewrite();
+}
+int cfg_unset_deferred(const char *key){
+    if(g_load_failed){ g_save_err = 1; return -1; }
+    cfg_entry_t *entry = find(key);
+    if(entry){
+        int i = (int)(entry - g_cfg);
+        memmove(entry, entry + 1, (size_t)(g_n - i - 1) * sizeof *entry);
+        --g_n;
+        g_dirty = 1;
+    }
+    return 0;
 }
 /* Batched set: update the in-memory value only, NO flash write. Follow a run of these
  * with a single cfg_flush() so bulk updates (e.g. EQ "Flat" = 11 bands) do ONE atomic

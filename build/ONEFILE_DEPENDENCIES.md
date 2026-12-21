@@ -1,53 +1,45 @@
-# Dependency inventory - generated from a self-built onefile artifact
+# Linux onefile dependency inventory
 
-> **Scope:** this is a Linux PyInstaller onefile inventory. Linux/macOS source
-> release tarballs run with your Python and do not bundle that runtime. The
-> Windows package bundles Python and has its own inventory in
-> [`WINDOWS_FROZEN_DEPENDENCIES.md`](WINDOWS_FROZEN_DEPENDENCIES.md). See
-> [`NOTICE.md`](../NOTICE.md) and
-> [`licenses/THIRD_PARTY_BUNDLED.md`](../licenses/THIRD_PARTY_BUNDLED.md).
+The x86-64 release recipe freezes the GUI and CLI together. It uses the
+official Python 3.12.11 Debian 11 image index pinned in
+[`build-linux-onefile.sh`](build-linux-onefile.sh) and selects `linux/amd64`. Debian 11 gives the
+[glibc 2.31 floor](https://packages.debian.org/bullseye/libs/libc6).
+The build uses the locked Linux and universal wheels in
+[`linux-build.lock`](linux-build.lock). For PyInstaller and PyCryptodome the
+hashes identify the x86-64 wheels in the upstream release file lists.
+[PyInstaller 6.16.0](https://pypi.org/project/pyinstaller/6.16.0/) ·
+[PyCryptodome 3.23.0](https://pypi.org/project/pycryptodome/3.23.0/)
 
-The Linux onefile inventory contains ~93 distinct native `.so` entries from
-the CPython, Tkinter, pycryptodome and pyusb dependency chains. The libraries
-below are grouped by licence obligation. Collection varies with the build
-host; inventory the extracted shared objects before redistributing a build.
+Prepare the tools with `build/build-squashfs-static.sh` and
+`build/build-usbboot-pinned.sh`. From `vendor/linux-x86_64/`, record the
+qualified outputs with `sha256sum usbboot mksquashfs unsquashfs` and commit
+those lines as `build/linux-native.sha256`. Keep the tools and usbboot
+manifest under `vendor/linux-x86_64/`. Run
+`build/build-linux-onefile.sh --wheelhouse DIRECTORY` from the release revision.
+For staging, set `DISKOS_LINUX_PYTHON` to the Python executable in a maintainer
+environment with PyInstaller 6.16.0 installed from the locked wheelhouse.
 
-## Copyleft - obligations to satisfy (priority)
-| Library | Bundled as | License | Obligation |
-|---|---|---|---|
-| **libudev** (systemd) | `libudev.so.1` | **LGPL-2.1** | ship license text + section 6 relink materials (or drop it) |
-| **FreeType** | `libfreetype.so.6` | **FTL or GPLv2 (dual)** | ship FTL text (permissive path) + attribution |
-| **libcap** | `libcap.so.2` | BSD-3 / GPLv2 (dual) | permissive path: BSD text |
+`dist/linux-onefile-inventory.json` lists the shared objects in the finished
+PyInstaller CArchive, including aliases, by archive path. ELF entries record
+their SHA-256 and notice filename, with the project PyCryptodome notices used
+for the wheel's native modules. The inventory also records the executable hash,
+source revision, bundled native tool and payload hashes, and generated notice
+hashes. Staging verifies these against the release inputs and puts the generated
+notices under `licenses/linux-runtime/`.
+[PyInstaller archive inspection](https://pyinstaller.org/en/stable/advanced-topics.html)
 
-> The Tkinter X/font dependency chain brings in `libudev`. A CLI build needs a
-> modified spec that excludes `tkinter`; the current recipe includes the GUI.
-> Check the resulting dependency inventory before omitting notices or libraries.
+| Component | Recipe and notice |
+|---|---|
+| **CPython** | The spec collects CPython and its extensions. The recipe copies the installed 3.12.11 `LICENSE.txt` and stages the repo's [PSF text](../licenses/PSF-Python.txt). The 1.3.0 build ships it as `licenses/linux-runtime/CPython-3.12.11-LICENSE.txt`. |
+| **Tcl/Tk** | The build requires Tcl/Tk libraries, `_tkinter` and startup scripts. The generated notices carry the Debian package versions and copyright files. The 1.3.0 build collects Tcl/Tk 8.6.11 (`libtcl8.6_8.6.11+dfsg-1.copyright`, `libtk8.6_8.6.11-2.copyright`). |
+| **FreeType** | For a collected `libfreetype.so`, use the FTL option. Stage [FTL-FreeType.txt](../licenses/FTL-FreeType.txt) and the exact Debian package copyright file with attribution. The 1.3.0 build collects FreeType 2.10.4 (`libfreetype6_2.10.4+dfsg-1+deb11u2.copyright`). |
+| **libcap** | If collected, carry the exact Debian copyright file and apply the BSD terms to code offered under those terms. The 1.3.0 build does not collect `libcap.so`. |
+| **PyCryptodome 3.23.0** | The spec collects native AES modules and excludes SelfTest imports. Stage the [base licence](../licenses/pycryptodome-LICENSE.txt), [native notices](../licenses/PyCryptodome-3.23.0-Native-NOTICES.txt), LibTomCrypt dedication and CC0 SipHash text. The 1.3.0 Linux wheel carries the same native modules, and its `LICENSE.rst` is identical to the staged base licence. |
+| **PyUSB 1.3.1** | The spec imports PyUSB and the libusb backend. The Linux lock uses the same universal wheel as the Windows lock. Stage [BSD-3-Clause-pyusb.txt](../licenses/BSD-3-Clause-pyusb.txt). |
+| **libudev and dynamic libusb** | Excluded from Analysis and rejected by the archive inventory. Device detection uses host libusb. The static `usbboot` contains libusb 1.0.27 and uses its existing source and relink route, with [LGPL-2.1-libusb.txt](../licenses/LGPL-2.1-libusb.txt) alongside it. |
+| **PyInstaller, certifi, platformdirs** | Stage [PyInstaller's COPYING](../licenses/PyInstaller-COPYING.txt), [certifi's notice](../licenses/MPL-2.0-certifi.txt) and the [platformdirs licence](../licenses/MIT-platformdirs.txt). |
 
-## Permissive - attribution/notice only (ship license texts)
-| Library | Bundled as | License |
-|---|---|---|
-| OpenSSL 3 | `libssl.so.3`, `libcrypto.so.3` | Apache-2.0 |
-| Tcl / Tk 8.6 | `libtcl8.6.so`, `libtk8.6.so` | TCL/Tk (BSD-style) |
-| libpng | `libpng16.so.16` | PNG Reference License |
-| zlib | `libz.so.1` | zlib |
-| xz / liblzma | `liblzma.so.5` | 0BSD / public-domain |
-| bzip2 | `libbz2.so.1.0` | bzip2 (BSD-style) |
-| libffi | `libffi.so.8` | MIT |
-| fontconfig | `libfontconfig.so.1` | MIT-style |
-| expat | `libexpat.so.1` | MIT |
-| brotli | `libbrotlicommon/dec` | MIT |
-| X11 client libs | `libX11/Xext/Xrender/Xft/Xau/Xdmcp/Xss` | MIT (X11) |
-| BLT | `libBLT*` | BSD-style |
+The 1.3.0 build was inventoried: besides the components above it collects Tcl 8.6.11, Tk 8.6.11, FreeType 2.10.4, fontconfig, libpng, brotli, OpenSSL 1.1.1w, expat, libffi, bzip2, xz (liblzma), zlib, libuuid, libbsd, libmd and the X11 client libraries libX11, libXau, libXdmcp, libXext, libXft, libXrender and libXss from Debian 11. `linux-onefile-inventory.json` lists the bundled shared objects and records hashes for selected embedded inputs. The exact Debian package copyright files are staged under `licenses/linux-runtime/`. Check the inventory again whenever the build image or the wheel lock changes.
 
-## Already in NOTICE.md (direct deps)
-CPython (PSF), pyusb (BSD-3), pycryptodome (BSD-2 + public-domain), certifi (MPL-2.0; pure
-Python plus the cacert.pem data file), platformdirs (MIT), PyInstaller bootloader
-(GPL-2.0 + bootloader exception). The pycryptodome `_raw_*`/`_ghash_*` etc. modules are part of it.
-
-## If you build and redistribute the onefile yourself
-
-A onefile from `build/build.sh` embeds its collected runtime. Redistributing
-it requires satisfying those licences, including LGPL libudev relink materials
-and FreeType's FTL attribution and text if using that licence option. Map each
-extracted shared object back to its distribution package to establish the
-complete notice and source obligations.
+See [NOTICE.md](../NOTICE.md) for the static Linux flash tools and
+[THIRD_PARTY_BUNDLED.md](../licenses/THIRD_PARTY_BUNDLED.md) for the notice index.

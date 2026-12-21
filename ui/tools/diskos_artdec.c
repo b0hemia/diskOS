@@ -10,9 +10,10 @@
  * Usage:
  *   diskos-artdec art   <input> <outdir>   writes <outdir>/c.bmp (148x148), t.bmp (42x42), b.bmp (360x360 blurred)
  *   diskos-artdec saver <input> <outfile>  writes 360x360 top-down BGRA (518400 bytes), for the vinyl screensaver
- * <input> is an audio file with an embedded picture (MP3/ID3v2.2-2.4, FLAC, MP4/M4A, WAV with an ID3 chunk) or a
- * plain JPEG/PNG/BMP/GIF picture, recognised by content, not by name. <outdir> must be an existing directory made
- * for this request; outputs are created exclusively (never overwritten) and the caller validates them.
+ * <input> is an audio file with an embedded picture (MP3/ID3v2.2-2.4, FLAC, MP4/M4A, WAV with an ID3 chunk, Ogg
+ * Opus/Vorbis/FLAC) or a plain JPEG/PNG/BMP/GIF picture, recognised by content, not by name. <outdir> must be an
+ * existing directory made for this request; outputs are created exclusively (never overwritten) and the caller
+ * validates them.
  *
  * Exit status: 0 done, 2 usage, 3 no picture, 4 unsupported picture format, 5 malformed input, 6 over a resource
  * limit, 7 I/O error. Nothing is written unless all outputs were produced; a partial output is removed.
@@ -150,6 +151,7 @@ typedef struct {
     int front;                  /* 1 = picture type 3 (front cover) */
     const unsigned char *mem;   /* bytes already in memory (ID3), or NULL */
     uint64_t off; uint32_t len; /* else: where they are in the file */
+    int ogg;                    /* 1 = off is an Ogg picture ordinal (base64 has no file offset) */
 } cand_t;
 static cand_t g_cand[MAX_CANDIDATES];
 static int g_ncand, g_saw_picture, g_malformed, g_limited;
@@ -158,8 +160,8 @@ static void add_cand(int front, const unsigned char *mem, uint64_t off, uint64_t
     g_saw_picture = 1;
     if(len == 0) return;
     if(g_ncand >= MAX_CANDIDATES) return;
-    if(len > MAX_PIC_BYTES){ g_cand[g_ncand++] = (cand_t){ front, NULL, 0, 0 }; return; }   /* len 0 = over the size limit */
-    g_cand[g_ncand++] = (cand_t){ front, mem, off, (uint32_t)len };
+    if(len > MAX_PIC_BYTES){ g_cand[g_ncand++] = (cand_t){ front, NULL, 0, 0, 0 }; return; }   /* len 0 = over the size limit */
+    g_cand[g_ncand++] = (cand_t){ front, mem, off, (uint32_t)len, 0 };
 }
 
 /* ------------------------------------------------------------------ ID3v2 (2.2, 2.3, 2.4) */
@@ -360,6 +362,429 @@ static int parse_wav(void){
         off = body + len + (len & 1);
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ Ogg: Opus, Vorbis, FLAC-in-Ogg */
+/* Opus and Vorbis keep pictures in the comment header as METADATA_BLOCK_PICTURE=<base64 of a FLAC PICTURE block>
+ * (the field name is case-insensitive); Ogg FLAC keeps native PICTURE metadata packets (that comment form is also
+ * read in its VORBIS_COMMENT block). Base64 text split over pages has no file offset, so a survey pass streams the
+ * header packets once, keeping only each picture's type and length, and decode() streams them again to copy out
+ * just the picture it tries (its candidate offset is the picture's ordinal). Every page must pass its CRC, sequence
+ * and continuation checks, and only the first known audio stream is read. A comment header that does not end
+ * exactly as declared publishes no candidate at all; a damaged picture in a sound header is skipped. Bounds:
+ * OGG_PASS_BYTES of pages per pass, OGG_TOTAL_BYTES over all passes, OGG_MAX_PAGES pages per pass, MAX_WALK
+ * FLAC header packets; memory is one page buffer plus the picture being tried. */
+#define OGG_PAGE_MAX    (27 + 255 + 255 * 255)
+#define OGG_MAX_PAGES   16384u
+#define OGG_PASS_BYTES  (24u << 20)          /* an 8 MiB picture is ~11 MiB of base64 */
+#define OGG_TOTAL_BYTES (64u << 20)
+static uint64_t g_ogg_total;
+static uint32_t g_ogg_crc[256];
+static uint32_t ogg_crc(const unsigned char *p, size_t n){   /* polynomial 0x04C11DB7, CRC field read as zero */
+    if(!g_ogg_crc[1])
+        for(uint32_t i = 0; i < 256; i++){
+            uint32_t r = i << 24;
+            for(int k = 0; k < 8; k++) r = (r & 0x80000000u) ? (r << 1) ^ 0x04C11DB7u : r << 1;
+            g_ogg_crc[i] = r;
+        }
+    uint32_t crc = 0;
+    for(size_t i = 0; i < n; i++) crc = (crc << 8) ^ g_ogg_crc[(crc >> 24) ^ ((i >= 22 && i < 26) ? 0 : p[i])];
+    return crc;
+}
+
+enum { OC_NONE, OC_OPUS, OC_VORBIS, OC_FLAC };
+enum { VC_VLEN, VC_VENDOR, VC_COUNT, VC_LEN, VC_KEY, VC_VALUE, VC_SKIP, VC_DONE, VC_FRAMED };
+enum { PB_TYPE, PB_MLEN, PB_MIME, PB_DLEN, PB_DESC, PB_DIMS, PB_PLEN, PB_DATA, PB_TAIL };
+#define MBP_KEY "METADATA_BLOCK_PICTURE="
+#define MBP_KEYLEN 23u
+typedef struct {
+    int64_t want;                 /* -1: survey; else the ordinal of the picture to copy into dst */
+    unsigned char *dst; uint32_t dcap;
+    int stop, bad, limited, copied;
+    int codec; uint32_t npkt, nhdr;
+    unsigned char head[52];
+    unsigned headn;
+    unsigned pfx; unsigned char bh[4]; uint32_t bleft; int btype, blast;     /* packet prefix / FLAC block */
+    int vc; uint32_t vleft, count, cleft; unsigned have; unsigned char word[MBP_KEYLEN];   /* comment list */
+    uint32_t acc; unsigned b64n, b64pad; int b64bad;                         /* base64 */
+    int pb, pcopy, purl; uint32_t pleft, ptype, mlen, plen, pgot, ord;       /* picture block */
+    unsigned phave; unsigned char pword[16], mime[3];
+} ogg_t;
+
+static void pic_begin(ogg_t *o){
+    o->pb = PB_TYPE; o->phave = 0; o->purl = 0; o->pgot = 0; o->plen = 0; memset(o->mime, 0, sizeof o->mime);
+    o->acc = 0; o->b64n = o->b64pad = 0; o->b64bad = 0;
+    o->pcopy = o->want == (int64_t)o->ord;
+}
+static void pic_feed(ogg_t *o, const unsigned char *p, uint32_t n){
+    while(n && !o->bad){
+        if(o->pb == PB_MIME || o->pb == PB_DESC || o->pb == PB_DATA){
+            uint32_t take = o->pleft < n ? o->pleft : n;
+            if(o->pb == PB_MIME)
+                for(uint32_t i = 0; i < take; i++){
+                    uint32_t at = o->mlen - o->pleft + i;
+                    if(at < 3) o->mime[at] = p[i];
+                }
+            if(o->pb == PB_DATA && o->pcopy){ memcpy(o->dst + o->pgot, p, take); }
+            if(o->pb == PB_DATA) o->pgot += take;
+            o->pleft -= take; p += take; n -= take;
+            if(o->pleft) continue;
+            if(o->pb == PB_MIME){ o->purl = o->mlen == 3 && !memcmp(o->mime, "-->", 3); o->pb = PB_DLEN; }
+            else if(o->pb == PB_DESC) o->pb = PB_DIMS;
+            else o->pb = PB_TAIL;
+            continue;
+        }
+        if(o->pb == PB_TAIL) return;                          /* ignored, like trailing bytes of a FLAC block */
+        unsigned need = o->pb == PB_DIMS ? 16 : 4;            /* width, height, depth, colours */
+        unsigned take = need - o->phave; if(take > n) take = n;
+        memcpy(o->pword + o->phave, p, take); o->phave += take; p += take; n -= take;
+        if(o->phave < need) continue;
+        o->phave = 0;
+        uint32_t v = be32(o->pword);
+        switch(o->pb){
+        case PB_TYPE: o->ptype = v; o->pb = PB_MLEN; break;
+        case PB_MLEN: o->mlen = o->pleft = v; o->pb = PB_MIME; break;
+        case PB_DLEN: o->pleft = v; o->pb = PB_DESC; break;
+        case PB_DIMS: o->pb = PB_PLEN; break;
+        default:                                              /* PB_PLEN */
+            o->plen = o->pleft = v; o->pb = v ? PB_DATA : PB_TAIL;
+            if(o->pcopy && v != o->dcap){ o->bad = 1; return; } /* not the picture the survey measured */
+        }
+    }
+}
+/* A picture's bytes have all arrived: record it (survey) or finish the copy (extraction). */
+static void pic_end(ogg_t *o){
+    int ok = o->pb == PB_TAIL && !o->b64bad;
+    if(o->want < 0){
+        if(!ok) g_malformed = 1;
+        else if(o->purl) g_saw_picture = 1;                   /* a URL: nothing to decode, never fetched */
+        else {
+            int n = g_ncand;
+            add_cand(o->ptype == 3, NULL, o->ord, o->plen);
+            if(g_ncand > n) g_cand[n].ogg = 1;
+        }
+    } else if(o->pcopy){
+        o->copied = ok && !o->purl && o->pgot == o->dcap;
+        o->stop = 1;
+    }
+    o->ord++;
+}
+
+static int b64v(unsigned c){
+    if(c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if(c >= 'a' && c <= 'z') return (int)(c - 'a') + 26;
+    if(c >= '0' && c <= '9') return (int)(c - '0') + 52;
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+static unsigned b64_tail(ogg_t *o, unsigned char *out){      /* the bytes of a short final quad */
+    unsigned k = 0;
+    if(o->b64n == 2) out[k++] = (unsigned char)(o->acc >> 4);
+    if(o->b64n == 3){ out[k++] = (unsigned char)(o->acc >> 10); out[k++] = (unsigned char)(o->acc >> 2); }
+    o->b64n = 0; o->acc = 0;
+    return k;
+}
+/* Standard alphabet. '=' only completes the last quad; nothing may follow it. Unpadded endings are accepted. */
+static void b64_feed(ogg_t *o, const unsigned char *p, uint32_t n){
+    unsigned char out[768];
+    unsigned k = 0;
+    for(uint32_t i = 0; i < n && !o->b64bad; i++){
+        unsigned c = p[i];
+        if(c == '='){
+            if(o->b64n < 2 || o->b64n + o->b64pad >= 4){ o->b64bad = 1; break; }
+            if(o->b64n + ++o->b64pad == 4) k += b64_tail(o, out + k);
+        } else {
+            int v = b64v(c);
+            if(v < 0 || o->b64pad){ o->b64bad = 1; break; }
+            o->acc = (o->acc << 6) | (uint32_t)v;
+            if(++o->b64n == 4){
+                out[k++] = (unsigned char)(o->acc >> 16); out[k++] = (unsigned char)(o->acc >> 8);
+                out[k++] = (unsigned char)o->acc; o->b64n = 0; o->acc = 0;
+            }
+        }
+        if(k > sizeof out - 3){ pic_feed(o, out, k); k = 0; }
+    }
+    if(k) pic_feed(o, out, k);
+}
+static void b64_finish(ogg_t *o){
+    unsigned char out[2];
+    if(o->b64pad ? o->b64n != 0 : o->b64n == 1){ o->b64bad = 1; return; }
+    unsigned k = b64_tail(o, out);
+    if(k && !o->b64bad) pic_feed(o, out, k);
+}
+
+static void vc_next(ogg_t *o){ o->have = 0; o->vc = --o->count ? VC_LEN : VC_DONE; }
+static int mbp_key(const unsigned char *w){
+    for(unsigned i = 0; i < MBP_KEYLEN; i++){
+        unsigned c = w[i];
+        if(c >= 'a' && c <= 'z') c -= 32;
+        if(c != (unsigned char)MBP_KEY[i]) return 0;
+    }
+    return 1;
+}
+static void value_end(ogg_t *o){ if(o->want < 0 || o->pcopy){ b64_finish(o); pic_end(o); } else o->ord++; }
+/* Vorbis comment list: vendor, count, then count x (length, "NAME=value"). Bytes after the last comment (Opus
+ * padding, the Vorbis framing bit) are ignored. */
+static void vc_feed(ogg_t *o, const unsigned char *p, uint32_t n){
+    while(n && !o->stop && !o->bad){
+        uint32_t take;
+        switch(o->vc){
+        case VC_VLEN: case VC_COUNT: case VC_LEN:
+            take = 4 - o->have; if(take > n) take = n;
+            memcpy(o->word + o->have, p, take); o->have += take; p += take; n -= take;
+            if(o->have < 4) break;
+            o->have = 0;
+            if(o->vc == VC_VLEN){ o->vleft = le32(o->word); o->vc = VC_VENDOR; }
+            else if(o->vc == VC_COUNT){ o->count = le32(o->word); o->vc = o->count ? VC_LEN : VC_DONE; }
+            else { o->cleft = le32(o->word); o->vc = VC_KEY; if(!o->cleft) vc_next(o); }
+            break;
+        case VC_VENDOR:
+            take = o->vleft < n ? o->vleft : n;
+            o->vleft -= take; p += take; n -= take;
+            if(!o->vleft) o->vc = VC_COUNT;
+            break;
+        case VC_KEY:
+            take = MBP_KEYLEN - o->have; if(take > o->cleft) take = o->cleft; if(take > n) take = n;
+            memcpy(o->word + o->have, p, take); o->have += take; o->cleft -= take; p += take; n -= take;
+            if(o->have == MBP_KEYLEN && mbp_key(o->word)){
+                if(!o->cleft){ o->ord++; vc_next(o); break; }
+                o->vc = VC_VALUE;
+                if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o); else o->pcopy = 0;
+            } else if(o->have == MBP_KEYLEN || !o->cleft){
+                o->vc = VC_SKIP;
+                if(!o->cleft) vc_next(o);
+            }
+            break;
+        case VC_VALUE: case VC_SKIP:
+            take = o->cleft < n ? o->cleft : n;
+            if(o->vc == VC_VALUE && (o->want < 0 || o->pcopy)) b64_feed(o, p, take);
+            o->cleft -= take; p += take; n -= take;
+            if(o->cleft) break;
+            if(o->vc == VC_VALUE) value_end(o);
+            if(!o->stop && !o->bad) vc_next(o);
+            break;
+        case VC_DONE:
+            if(o->codec == OC_VORBIS){
+                if(!(*p & 1)) o->bad = 1;
+                else o->vc = VC_FRAMED;
+            }
+            return;
+        default: return;                                      /* VC_FRAMED */
+        }
+    }
+}
+
+/* Bytes of the current packet of the chosen stream. Packet 0 is the codec's identification header; Opus and Vorbis
+ * then have one comment packet; Ogg FLAC has one native metadata block per header packet. */
+static void ogg_feed(ogg_t *o, const unsigned char *p, uint32_t n){
+    if(o->npkt == 0){
+        while(n && o->headn < sizeof o->head){ o->head[o->headn++] = *p++; n--; }
+        return;
+    }
+    if(o->codec != OC_FLAC){
+        const char *magic = o->codec == OC_OPUS ? "OpusTags" : "\003vorbis";
+        unsigned need = o->codec == OC_OPUS ? 8 : 7;
+        while(n && o->pfx < need){
+            if(*p != (unsigned char)magic[o->pfx]){ o->bad = 1; return; }
+            o->pfx++; p++; n--;
+        }
+        if(n) vc_feed(o, p, n);
+        return;
+    }
+    while(n && o->pfx < 4){
+        o->bh[o->pfx++] = *p++; n--;
+        if(o->pfx < 4) continue;
+        o->btype = o->bh[0] & 0x7F; o->blast = o->bh[0] >> 7; o->bleft = be24(o->bh + 1);
+        if(o->btype == 127){ o->bad = 1; return; }            /* invalid type; also an audio frame's sync byte */
+        if(o->btype == 4){ o->vc = VC_VLEN; o->have = 0; }
+        else if(o->btype == 6){ if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o); else o->pcopy = 0; }
+    }
+    if(!n) return;
+    if(n > o->bleft){ o->bad = 1; return; }                   /* bytes after the block */
+    if(o->btype == 4) vc_feed(o, p, n);
+    else if(o->btype == 6 && (o->want < 0 || o->pcopy)) pic_feed(o, p, n);
+    o->bleft -= n;
+}
+static void ogg_packet_end(ogg_t *o){
+    if(o->stop) return;
+
+    if(o->npkt == 0){
+        const unsigned char *h = o->head;
+
+        switch(o->codec){
+        case OC_OPUS:
+            if(o->headn < 19 || !h[9] || (!h[18] && h[9] > 2)){
+                o->bad = 1;
+                return;
+            }
+            break;
+
+        case OC_VORBIS:
+            if(o->headn < 30 || le32(h + 7) != 0 ||
+               !h[11] || !le32(h + 12) || !(h[29] & 1)){
+                o->bad = 1;
+                return;
+            }
+            break;
+
+        case OC_FLAC:
+            /* Mapping prefix, native marker, block header, 34-byte STREAMINFO.
+             * The mandatory comment follows, including when its count is unknown. */
+            if(o->headn != 51 || h[5] != 1 || memcmp(h + 9, "fLaC", 4) ||
+               h[13] != 0 || be24(h + 14) != 34){
+                o->bad = 1;
+                return;
+            }
+            o->nhdr = (uint32_t)h[7] << 8 | h[8];
+            break;
+
+        default:
+            o->bad = 1;
+            return;
+        }
+    } else if(o->codec != OC_FLAC){
+        int end = o->codec == OC_VORBIS ? VC_FRAMED : VC_DONE;
+        if(o->vc != end){
+            o->bad = 1;
+            return;
+        }
+        o->stop = 1;
+    } else {
+        if(o->pfx < 4 || o->bleft){
+            o->bad = 1;
+            return;
+        }
+        if(o->btype == 0 || ((o->npkt == 1) != (o->btype == 4))){
+            o->bad = 1;
+            return;
+        }
+        if(o->nhdr && o->blast != (o->npkt == o->nhdr)){
+            o->bad = 1;
+            return;
+        }
+        if(o->btype == 4 && o->vc != VC_DONE){
+            o->bad = 1;
+            return;
+        }
+        if(o->btype == 6){
+            if(o->want < 0 || o->pcopy) pic_end(o);
+            else o->ord++;
+        }
+        if(o->stop) return;
+        if(o->blast) o->stop = 1;
+        else if(o->npkt >= MAX_WALK){
+            o->limited = 1;
+            o->stop = 1;
+        }
+    }
+    o->npkt++;
+    o->pfx = 0;
+}
+static int ogg_codec(const unsigned char *p, size_t n){
+    if(n >= 8 && !memcmp(p, "OpusHead", 8)) return OC_OPUS;
+    if(n >= 7 && !memcmp(p, "\001vorbis", 7)) return OC_VORBIS;
+    if(n >= 5 && !memcmp(p, "\177FLAC", 5)) return OC_FLAC;
+    return OC_NONE;
+}
+/* One pass over the pages until the chosen stream's header packets end (stop). ST_OK, or why it could not. */
+static int ogg_read(uint64_t off, void *dst, size_t n){
+    if(off > g_fsize || n > g_fsize - off) return ST_MALFORMED;
+    if(off > OGG_PASS_BYTES || n > OGG_PASS_BYTES - off ||
+       n > OGG_TOTAL_BYTES - g_ogg_total) return ST_LIMIT;
+    g_ogg_total += n;
+    if(rd(off, dst, n)) return g_ioerr ? ST_IO : ST_MALFORMED;
+    return ST_OK;
+}
+static int ogg_pass(ogg_t *o){
+    unsigned char *pg = bmalloc(OGG_PAGE_MAX);
+    if(!pg) return ST_LIMIT;
+
+    uint64_t off = 0;
+    uint32_t serial = 0, seq = 0;
+    int chosen = 0, pending = 0, rc = ST_MALFORMED;
+
+    for(uint32_t pages = 0;; pages++){
+        if(pages && !chosen && off == g_fsize){
+            rc = ST_NOPIC;
+            break;
+        }
+        if(g_fsize - off < 27) break;
+        if(pages >= OGG_MAX_PAGES){
+            rc = ST_LIMIT;
+            break;
+        }
+
+        int rr = ogg_read(off, pg, 27);
+        if(rr != ST_OK){ rc = rr; break; }
+        if(memcmp(pg, "OggS", 4) || pg[4] || (pg[5] & ~7)) break;
+
+        unsigned ns = pg[26];
+        rr = ogg_read(off + 27, pg + 27, ns);
+        if(rr != ST_OK){ rc = rr; break; }
+
+        size_t body = 0;
+        for(unsigned i = 0; i < ns; i++) body += pg[27 + i];
+        size_t size = 27 + ns + body;
+        rr = ogg_read(off + 27 + ns, pg + 27 + ns, body);
+        if(rr != ST_OK){ rc = rr; break; }
+        if(ogg_crc(pg, size) != le32(pg + 22)) break;
+        off += size;
+
+        unsigned flags = pg[5];
+        uint32_t s = le32(pg + 14);
+        uint32_t page_seq = le32(pg + 18);
+        const unsigned char *b = pg + 27 + ns;
+        int first = 0;
+        if(!chosen){
+            if(!(flags & 2)){
+                rc = pages ? ST_NOPIC : ST_MALFORMED;
+                break;
+            }
+            if((flags & 1) || page_seq != 0) break;
+            if(!ns || !(o->codec = ogg_codec(b, pg[27]))) continue;
+            if(flags != 2) break;
+            chosen = first = 1;
+            serial = s;
+        } else if(s != serial) continue;
+        else if(flags & 2) break;
+
+        if(page_seq != seq++ || !!(flags & 1) != pending) break;
+        if(o->codec == OC_OPUS && (flags & 4)) break;
+
+        for(unsigned i = 0; i < ns && !o->stop && !o->bad; i++){
+            unsigned len = pg[27 + i];
+            if(len < 255 && i + 1 != ns &&
+               (first || (o->codec == OC_OPUS && o->npkt == 1))){
+                o->bad = 1;
+                break;
+            }
+            ogg_feed(o, b, len);
+            b += len;
+            pending = len == 255;
+            if(!pending && !o->bad) ogg_packet_end(o);
+        }
+        if(o->bad) break;
+        if(o->limited){ rc = ST_LIMIT; break; }
+        if(o->stop){ rc = ST_OK; break; }
+        if(first && (o->npkt != 1 || pending)) break;
+    }
+
+    bfree(pg);
+    return rc;
+}
+static void parse_ogg(void){
+    ogg_t o; memset(&o, 0, sizeof o); o.want = -1;
+    int rc = ogg_pass(&o);
+    if(rc == ST_OK) return;
+    g_ncand = 0;                                              /* a header that does not validate publishes nothing */
+    if(rc == ST_LIMIT) g_limited = 1;
+    else if(rc == ST_MALFORMED) g_malformed = 1;
+}
+static int ogg_extract(uint32_t ord, unsigned char *dst, uint32_t len){
+    ogg_t o; memset(&o, 0, sizeof o); o.want = ord; o.dst = dst; o.dcap = len;
+    int rc = ogg_pass(&o);
+    if(rc == ST_IO || g_ioerr) return ST_IO;
+    if(rc == ST_LIMIT) return ST_LIMIT;
+    return rc == ST_OK && o.copied ? ST_OK : ST_MALFORMED;   /* the file changed since the survey */
 }
 
 /* ------------------------------------------------------------------ image helpers */
@@ -668,7 +1093,8 @@ static int decode(const cand_t *c, pic_t *out){
     if(!bytes){
         owned = bmalloc(c->len);
         if(!owned) return ST_LIMIT;
-        if(rd(c->off, owned, c->len)){ bfree(owned); return ST_IO; }
+        int r = c->ogg ? ogg_extract((uint32_t)c->off, owned, c->len) : rd(c->off, owned, c->len) ? ST_IO : ST_OK;
+        if(r != ST_OK){ bfree(owned); return r; }
         bytes = owned;
     }
     int rc;
@@ -806,6 +1232,7 @@ int main(int argc, char **argv){
     else if(hn >= 4 && !memcmp(head, "fLaC", 4)) parse_flac(0);
     else if(hn >= 8 && !memcmp(head + 4, "ftyp", 4)) mp4_walk(0, g_fsize, 0, 0);
     else if(hn >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4)) parse_wav();
+    else if(hn >= 4 && !memcmp(head, "OggS", 4)) parse_ogg();
     else if(img_sig(head, hn)) add_cand(1, NULL, 0, g_fsize);
     else if(hn == 0) return ST_MALFORMED;
     else if(g_fsize > 3 && (head[0] == 0xFF && (head[1] & 0xE0) == 0xE0)) return ST_NOPIC;   /* bare MPEG audio */

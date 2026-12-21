@@ -1,3 +1,4 @@
+#include "touch_scroll.h"
 #include "indic.h"
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
@@ -51,11 +52,11 @@ static void books_covers_cleanup(void){
 
 /* Human progress line: "Finished", "Not started", "3h 12m in" / "7m in". */
 static void progress_text(const book_t *b, char *out, size_t len){
-    if(b->completed){ snprintf(out, len, "Finished"); return; }
-    if(b->position_ms <= 0){ snprintf(out, len, "Not started"); return; }
+    if(b->completed){ snprintf(out, len, "%s", tr("Finished")); return; }
+    if(b->position_ms <= 0){ snprintf(out, len, "%s", tr("Not started")); return; }
     long s = b->position_ms / 1000, h = s / 3600, m = (s / 60) % 60;
-    if(h > 0) snprintf(out, len, "%ldh %ldm in", h, m);
-    else      snprintf(out, len, "%ldm in", m > 0 ? m : 1);
+    if(h > 0) snprintf(out, len, tr("%ldh %ldm in"), h, m);
+    else      snprintf(out, len, tr("%ldm in"), m > 0 ? m : 1);
 }
 
 static void book_row_cb(lv_event_t *e){
@@ -115,6 +116,7 @@ static void books_add_cover(lv_obj_t *row, const book_t *b, int i){
 
 static void books_rebuild_read(void){
     if(!g_list) return;
+    touch_scroll_model_reset(g_list);
     lv_obj_clean(g_list);
     books_covers_cleanup();
     g_cover_gen++;
@@ -122,7 +124,7 @@ static void books_rebuild_read(void){
     if(rc < 0){                                  /* DB read error (not "empty") -> a retryable failure, not "add files" */
         g_nbooks = 0;
         lv_obj_t *l = lv_label_create(g_list);
-        lv_label_set_text(l, "Couldn't read audiobooks\nReopen to try again");
+        lv_label_set_text(l, tr("Couldn't read audiobooks\nReopen to try again"));
         lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(l, 260);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
@@ -133,7 +135,7 @@ static void books_rebuild_read(void){
     g_nbooks = rc;
     if(g_nbooks <= 0){
         lv_obj_t *l = lv_label_create(g_list);
-        lv_label_set_text(l, "No audiobooks\nAdd .m4b files to the card");
+        lv_label_set_text(l, tr("No audiobooks\nAdd .m4b files to the card"));
         lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(l, 260);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
@@ -144,6 +146,7 @@ static void books_rebuild_read(void){
     for(int i = 0; i < g_nbooks; i++){
         book_t *b = &g_books[i];
         lv_obj_t *r = lv_button_create(g_list);
+        kit_tag(r, KIT_ROW);
         lv_obj_remove_style_all(r);
         lv_obj_set_size(r, 268, 58);
         lv_obj_set_style_radius(r, 10, 0);
@@ -156,20 +159,18 @@ static void books_rebuild_read(void){
         books_add_cover(r, b, i);                               /* 42px cover / glyph on the left */
 
         lv_obj_t *t = indic_label_create(r);                       /* title (book names may be non-Latin) */
-        lv_label_set_text(t, b->title[0] ? b->title : "Untitled");
-        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(t, 64, 8); lv_obj_set_size(t, 190, 20);
+        lv_label_set_text(t, b->title[0] ? b->title : tr("Untitled"));
+        lv_obj_set_pos(t, 64, 8); lv_obj_set_width(t, 190); theme_label_one_line(t);
         lv_obj_set_style_text_font(t, TF(USER_16), 0);
         lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
 
-        char prog[32]; progress_text(b, prog, sizeof prog);
+        char prog[64]; progress_text(b, prog, sizeof prog);   /* a translated line can pass 32 bytes (Russian: 36) */
         char sub[224];
         if(b->author[0]) snprintf(sub, sizeof sub, "%s - %s", b->author, prog);
         else             snprintf(sub, sizeof sub, "%s", prog);
         lv_obj_t *s = indic_label_create(r);                       /* author - progress */
         lv_label_set_text(s, sub);
-        lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(s, 64, 32); lv_obj_set_size(s, 190, 18);
+        lv_obj_set_pos(s, 64, 32); lv_obj_set_width(s, 190); theme_label_one_line(s);
         lv_obj_set_style_text_font(s, TF(USER_14), 0);
         lv_obj_set_style_text_color(s, TC(TEXT_MUTED), 0);
         indic_row_fit(r,t,s);
@@ -196,8 +197,8 @@ void books_create(lv_obj_t *root){
     lv_obj_set_flex_align(g_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(g_list, 6, 0);
     lv_obj_set_scroll_dir(g_list, LV_DIR_VER);
+    touch_scroll_attach(g_list);
     lv_obj_set_scrollbar_mode(g_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 }
 
 void books_open(void){
@@ -219,9 +220,9 @@ static char      g_chlist_path[1024];   /* the book these chapters belong to (a 
 static void chap_fmt_dur(long ms, char *out, size_t n){
     if(ms < 0) ms = 0;
     long s = ms / 1000, h = s / 3600, m = (s / 60) % 60;
-    if(h > 0)      snprintf(out, n, "%ldh %02ldm", h, m);
-    else if(m > 0) snprintf(out, n, "%ldm", m);
-    else           snprintf(out, n, "%lds", s % 60);
+    if(h > 0)      snprintf(out, n, tr("%ldh %02ldm"), h, m);
+    else if(m > 0) snprintf(out, n, tr("%ldm"), m);
+    else           snprintf(out, n, tr("%lds"), s % 60);
 }
 
 static void chap_row_cb(lv_event_t *e){
@@ -278,6 +279,7 @@ void chapters_update(const track_state_t *current){
        g_chlist_state == state && shown_chapter == cur &&
        shown_duration == st.duration_ms) return;
     shown_chapter = cur; shown_duration = st.duration_ms;
+    touch_scroll_model_reset(g_chap_list);
     lv_obj_clean(g_chap_list);
     g_chlist_n = 0;
     snprintf(g_chlist_path, sizeof g_chlist_path, "%s", st.path);
@@ -296,9 +298,10 @@ void chapters_update(const track_state_t *current){
     lv_obj_t *cur_row = NULL;
     for(int i = 0; i < g_chlist_n; i++){
         long endms = (i + 1 < g_chlist_n) ? g_chlist[i+1].start_ms : (dur > 0 ? dur : g_chlist[i].start_ms);
-        char durbuf[16]; chap_fmt_dur(endms - g_chlist[i].start_ms, durbuf, sizeof durbuf);
+        char durbuf[32]; chap_fmt_dur(endms - g_chlist[i].start_ms, durbuf, sizeof durbuf);
 
         lv_obj_t *r = lv_button_create(g_chap_list);
+        kit_tag(r, KIT_ROW);
         lv_obj_remove_style_all(r);
         lv_obj_set_size(r, 268, 52);
         lv_obj_set_style_radius(r, 10, 0);
@@ -316,18 +319,31 @@ void chapters_update(const track_state_t *current){
         lv_obj_set_style_text_color(num, (i == cur ? TC(STATUS_INFO) : TC(TEXT_MUTED)), 0);
 
         lv_obj_t *t = indic_label_create(r);                       /* chapter title (may be non-Latin) */
-        lv_label_set_text(t, g_chlist[i].title);
-        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(t, 50, 16); lv_obj_set_size(t, 148, 20);
+        if(g_chlist[i].generated_title){
+            char chapter[CHAP_TITLE];
+            snprintf(chapter, sizeof chapter, tr("Chapter %d"), i + 1);
+            lv_label_set_text(t, chapter);
+        } else {
+            lv_label_set_text(t, g_chlist[i].title);
+        }
+        lv_obj_set_pos(t, 50, 16); lv_obj_set_width(t, 148); theme_label_one_line(t);
         lv_obj_set_style_text_font(t, TF(USER_16), 0);
         lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
 
         lv_obj_t *d = lv_label_create(r);                       /* chapter duration, right-aligned */
         lv_label_set_text(d, durbuf);
-        lv_obj_set_pos(d, 200, 16); lv_obj_set_size(d, 56, 20);
+        lv_label_set_long_mode(d, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_align(d, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_set_style_text_font(d, TF(UI_12), 0);
         lv_obj_set_style_text_color(d, TC(TEXT_MUTED), 0);
+        lv_point_t dur_size;
+        lv_text_get_size(&dur_size, durbuf, lv_obj_get_style_text_font(d, 0),
+                         lv_obj_get_style_text_letter_space(d, 0), 0,
+                         LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        int32_t dur_width = LV_MAX(56, dur_size.x);
+        int32_t dur_x = 256 - dur_width;
+        lv_obj_set_pos(d, dur_x, 16); lv_obj_set_size(d, dur_width, 20);
+        lv_obj_set_width(t, LV_MIN(148, dur_x - 52));
 
         indic_row_fit(r,t,NULL);
         if(i == cur) cur_row = r;
@@ -350,8 +366,8 @@ void chapters_create(lv_obj_t *root){
     lv_obj_set_flex_align(g_chap_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(g_chap_list, 6, 0);
     lv_obj_set_scroll_dir(g_chap_list, LV_DIR_VER);
+    touch_scroll_attach(g_chap_list);
     lv_obj_set_scrollbar_mode(g_chap_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_chap_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 }
 
 void chapters_open(void){

@@ -143,7 +143,7 @@ def cmd_doctor(args):
             platform_probe._bundled_libusb_backend()
             ui.info(f"libusb     : {platform_probe.LIBUSB_LOADED}")
         except Exception as exc:
-            ui.err(f"libusb     : cannot load ({exc})")
+            ui.err(f"libusb     : {exc}")
             all_ok = False
 
     def _tool_ok(path, need_exec):
@@ -191,7 +191,8 @@ def cmd_doctor(args):
             all_ok = False
     n = platform_probe.maskrom_count()
     if n < 0:
-        ui.warn("device: cannot enumerate USB (pyusb/lsusb unavailable)")
+        reason = "Windows USB inventory failed" if o == "windows" else platform_probe.LIBUSB_ERROR
+        ui.warn(f"device: cannot enumerate USB ({reason or 'no count available'})")
     elif n == 0:
         ui.info("device: none in mask-ROM mode (normal unless you're about to flash)")
     else:
@@ -235,6 +236,20 @@ def _cli_confirm(yes):
     """Build a service `confirm` callback for the CLI (prints the summary, then
     y/N - or auto-yes with --yes)."""
     def confirm(summary):
+        if summary.get("action") in (service.RECOVERY_PAGES_ACTION, service.RECOVERY_RECONNECT_ACTION):
+            # Issue #40: unreadable recovery pages. --yes never answers this: it needs a y typed at the keyboard.
+            first = summary["action"] == service.RECOVERY_PAGES_ACTION
+            ui.step("Unreadable recovery pages - your decision" if first else "Second run")
+            lines = summary["text"].split("\n")
+            for line in (lines[:-2] if first else lines):
+                ui.info(line)
+            if not sys.stdin.isatty():
+                ui.err("This needs your answer at the keyboard (--yes does not answer it). Nothing was written; "
+                       "run the same command again in a terminal.")
+                return False
+            if first:
+                return ui.confirm(lines[-2] + " " + lines[-1], default=False)
+            return ui.confirm("Is the Disc connected in boot mode now?", default=False)
         ui.step("Ready - please confirm")
         for k in ("action", "variant", "image", "ota", "duration", "consequence", "requires"):
             if summary.get(k):
@@ -242,32 +257,62 @@ def _cli_confirm(yes):
         if yes:
             return True
         return ui.confirm("Proceed?", default=False)
+    confirm.recovery_pages = True          # this front end can ask both recovery questions
     return confirm
+
+
+def _source_plan(args):
+    """The shared source plan for --base/--firmware/--stock/--recovery-zip, or False after printing why not."""
+    from diskos_installer import firmware_resolve
+    try:
+        return firmware_resolve.source_plan(args.base, args.firmware, getattr(args, "stock", None),
+                                            args.recovery_zip)
+    except errors.DiskOSError as e:
+        ui.err(str(e))
+        return False
+
+
+def _base_params(plan, args):
+    """Service params: V2.73 passes base + recovery ZIP; an explicit base is always forwarded; omitted passes nothing."""
+    if plan.main == "ota_set":
+        return {"base": plan.base, "recovery_zip": args.recovery_zip}
+    return {"base": plan.base} if plan.base is not None else {}
 
 
 def cmd_install(args):
     if not flasher.flash_eligible():
         ui.err(f"[E101] unsupported host {platform_probe.host_tag()} - {platform_probe.host_status()}")
         return 2
-    if not args.firmware and not args.stock:
-        ui.err("[E140] need --firmware <FiiO official update .zip> (or --stock <rootfs.squashfs>).")
+    plan = _source_plan(args)
+    if plan is False:
+        return 2
+    if plan.main != "ota_set" and not args.firmware and not args.stock:
+        ui.err("[E140] need --firmware <FiiO official update .zip> (or --stock <rootfs.squashfs>), or --base 273.")
         return 2
     params = {"firmware": args.firmware, "stock": args.stock,
               "ui_binary": args.ui, "variant": args.variant,
               "ota_rootpub": args.ota_key, "no_ota": args.no_ota}
+    params.update(_base_params(plan, args))
     if flasher._WINDOWS_DEV_FLASH.get():
         ui.warn("DEVELOPMENT Windows flash: owner supervision required.")
         ui.info(f"Stock backup generations: {os.path.join(state.state_dir(), 'stock')}")
     r = service.do_install(params, CLIReporter(), _cli_confirm(args.yes))
     if r.get("ok"):
         ui.info("Reboot the device and diskOS installs itself automatically on first boot.")
+        if r.get("startup_note"):
+            ui.info(r["startup_note"])
         ui.info("To deactivate diskOS later (reflash your saved stock rootfs):  diskos-installer restore-stock")
         return 0
     return 3 if r.get("aborted") else 1
 
 
 def cmd_restore_stock(args):
-    r = service.do_restore({"firmware": args.firmware}, CLIReporter(), _cli_confirm(args.yes))
+    plan = _source_plan(args)
+    if plan is False:
+        return 2
+    params = {"firmware": args.firmware}
+    params.update(_base_params(plan, args))
+    r = service.do_restore(params, CLIReporter(), _cli_confirm(args.yes))
     return 0 if r.get("ok") else (3 if r.get("aborted") else 1)
 
 
@@ -291,6 +336,15 @@ def cmd_remove(args):
         return 1   # partial-removal errors already reported by the service
     ui.info("aborted; nothing removed.")
     return 3
+
+
+def _base_args(parser):
+    parser.add_argument("--base", choices=["257", "273"],
+                        help="firmware the Disc runs; 273 fetches FiiO's signed V2.73 update (internet needed) unless "
+                             "you pass FiiO's V2.73 ZIP with --firmware")
+    parser.add_argument("--recovery-zip", metavar="PATH",
+                        help="with --base 273 (without --firmware): FiiO's official V2.57 or V2.73 ZIP, used only to check "
+                             "unreadable recovery pages")
 
 
 def build_parser():
@@ -319,6 +373,7 @@ def build_parser():
                     help="build WITHOUT over-the-air updates: no OTA root key is baked, even if $DISKOS_OTA_ROOTPUB or a bundled key exists")
     og.add_argument("--ota-key", metavar="PATH",
                     help="bake YOUR OWN OTA root PUBLIC key (PEM, ECDSA P-256); the image then accepts only updates signed by it")
+    _base_args(i)
     i.add_argument("-y", "--yes", action="store_true", help="don't prompt before flashing")
     if not getattr(sys, "frozen", False):
         i.add_argument("--windows-dev-flash", action="store_true",
@@ -328,6 +383,7 @@ def build_parser():
 
     r = sub.add_parser("restore-stock", help="deactivate diskOS (reflash your saved stock rootfs)")
     r.add_argument("--firmware", help="FiiO update .zip (only needed if no stock image is saved)")
+    _base_args(r)
     r.add_argument("-y", "--yes", action="store_true", help="don't prompt before flashing")
     if not getattr(sys, "frozen", False):
         r.add_argument("--windows-dev-flash", action="store_true",
@@ -381,4 +437,6 @@ def _main(argv=None):
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     sys.exit(main())

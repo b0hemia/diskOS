@@ -4,6 +4,7 @@
 #ifndef CUSTOM_OV_MODEL_ONLY
 #include "i18n.h"
 #include "theme.h"
+#include "theme_engine.h"
 #include "indic.h"
 #include "screens.h"   /* ui_font_cjk */
 #endif
@@ -152,28 +153,34 @@ void custom_ov_draft_discard(void){ g_has_draft = 0; }
 /* Supporting text sizes as the theme's role names: the same faces Settings and Now Playing use at Medium. */
 static const theme_font_role_t SIZE_ROLE[CUSTOM_OV_SIZE_COUNT] = { THEME_FONT_UI_14, THEME_FONT_UI_16, THEME_FONT_UI_20 };
 static const int SIZE_PX[CUSTOM_OV_SIZE_COUNT] = { 14, 16, 20 };
-/* Explicit choices borrow another theme's saver clock and text faces without activating it. */
-static const char *const EXPLICIT_THEME[CUSTOM_OV_FONT_COUNT] = { NULL, NULL, "hi-fi", "blueprint", "stone" };
-/* caller storage for the fallback-chained copies: [choice][0 = clock, 1 + size = text] */
-static lv_font_t g_face[CUSTOM_OV_FONT_COUNT][1 + CUSTOM_OV_SIZE_COUNT], g_face_ft[CUSTOM_OV_FONT_COUNT][1 + CUSTOM_OV_SIZE_COUNT];
+static const struct { const char *clock; const char *text[CUSTOM_OV_SIZE_COUNT]; } explicit_faces[] = {
+    [CUSTOM_OV_FONT_DIGITAL] = {"dseg7-bold-64", {"inter-semibold-14", "inter-semibold-16", "inter-semibold-20"}},
+    [CUSTOM_OV_FONT_MONO] = {"plexmono-regular-56", {"plexsans-medium-14", "plexsans-medium-16", "plexsans-medium-20"}},
+    [CUSTOM_OV_FONT_ROUNDED] = {"nunito-extrabold-64", {"nunito-bold-14", "nunito-bold-16", "nunito-bold-20"}},
+};
+static const lv_font_t *overlay_face(const char *id){
+    theme_face_t face;
+    return theme_face_lookup(id, &face) ? theme_face_font(face, true) : NULL;
+}
 
 custom_ov_faces_t custom_ov_faces(int font, int size){
     custom_ov_faces_t f = { NULL, NULL };
     if(font < 0 || font >= CUSTOM_OV_FONT_COUNT || size < 0 || size >= CUSTOM_OV_SIZE_COUNT) return f;
     if(font == CUSTOM_OV_FONT_THEME){
         f.clock = theme_font_fixed(THEME_FONT_SAVER_CLOCK);
-        /* a unique theme's faces already carry the chain; Default and a custom palette use bare Montserrat in English,
-         * which cannot draw a CJK title or an accented tag, so they take the same chain Plain uses */
-        f.text = theme_def() ? theme_font_fixed(SIZE_ROLE[size]) : ui_font_cjk(SIZE_PX[size]);
+        const theme_engine_t *engine = theme_engine_active();
+        if(engine){
+            f.text = theme_face_font(engine->faces[SIZE_ROLE[size]], true);
+        } else {
+            f.text = theme_def() ? theme_font_fixed(SIZE_ROLE[size]) : ui_font_cjk(SIZE_PX[size]);
+        }
     } else if(font == CUSTOM_OV_FONT_PLAIN){
-        f.clock = theme_font_fixed(THEME_FONT_UI_40);   /* Montserrat 40, the Default saver clock; no theme defines UI_40 */
+        f.clock = theme_face_font((theme_face_t){.px = 40, .role = -1}, false);
         f.text = ui_font_cjk(SIZE_PX[size]);
     } else {
-        const theme_def_t *d = theme_def_find(EXPLICIT_THEME[font]);
-        f.clock = theme_font_chain(d, THEME_FONT_SAVER_CLOCK, &g_face[font][0], &g_face_ft[font][0]);
-        f.text = theme_font_chain(d, SIZE_ROLE[size], &g_face[font][1 + size], &g_face_ft[font][1 + size]);
+        f.clock = overlay_face(explicit_faces[font].clock);
+        f.text = overlay_face(explicit_faces[font].text[size]);
     }
-    indic_font_register(f.text,SIZE_PX[size]);
     return f;
 }
 
@@ -230,6 +237,7 @@ static const char *const DATE_PATTERN[LANG_COUNT] = {
     [LANG_DE] = "%W %d. %M",                     /* Fr. 17. Okt */
     [LANG_FR] = "%W %d %M",                      /* ven. 17 oct. */
     [LANG_RU] = "%W, %d %M",                     /* ru: weekday, day, month */
+    [LANG_PL] = "%W %d %M",                      /* pl: weekday day month */
 };
 static const char *const WDAY_KEY[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 static const char *const MON_KEY[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };

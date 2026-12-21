@@ -4,6 +4,7 @@
  * then Set: the system clock (settimeofday) and the battery-backed RTC (hwclock -w, off the UI thread). Parity with
  * stock, whose UI sets the time itself the same way. The time zone is chosen separately (Settings > Device > Time Zone). */
 #include "theme.h"
+#include "i18n.h"
 #include "theme_kit.h"
 #include "screens.h"
 #include "config.h"
@@ -17,7 +18,8 @@
 
 static lv_obj_t *g_root, *r_day, *r_mon, *r_year, *r_hour, *r_min;
 
-static const char MONTHS[] = "Jan\nFeb\nMar\nApr\nMay\nJun\nJul\nAug\nSep\nOct\nNov\nDec";
+static const char *const MONTHS[12] = { N_("Jan"), N_("Feb"), N_("Mar"), N_("Apr"), N_("May"), N_("Jun"), N_("Jul"), N_("Aug"),
+                                        N_("Sep"), N_("Oct"), N_("Nov"), N_("Dec") };   /* the catalog's short month names (shared with the lock-screen overlay) */
 
 static int days_in(int mon0, int year){
     static const int D[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -76,16 +78,17 @@ void datetime_refresh(void){
     ui_header_cb(g_root, "Date & Time", back_cb);
     time_t now = time(NULL);
     struct tm lt; localtime_r(&now, &lt);
-    static char days[31 * 3], years[YEARS * 5], hours[24 * 3], mins[60 * 3];
+    static char days[31 * 3], years[YEARS * 5], hours[24 * 3], mins[60 * 3], months[12 * 24];
     char *p = days;   for(int i = 1; i <= 31; i++) p += sprintf(p, i < 31 ? "%d\n" : "%d", i);
     p = years;        for(int i = 0; i < YEARS; i++) p += sprintf(p, i < YEARS - 1 ? "%d\n" : "%d", YEAR0 + i);
     p = hours;        for(int i = 0; i < 24; i++) p += sprintf(p, i < 23 ? "%02d\n" : "%02d", i);
     p = mins;         for(int i = 0; i < 60; i++) p += sprintf(p, i < 59 ? "%02d\n" : "%02d", i);
+    p = months;       for(int i = 0; i < 12; i++) p += snprintf(p, months + sizeof months - p, i < 11 ? "%s\n" : "%s", tr(MONTHS[i]));
     int y = lt.tm_year + 1900 - YEAR0; if(y < 0) y = 0; if(y >= YEARS) y = YEARS - 1;
     /* rows laid out from the rollers' real height (it depends on the theme's font) */
     const int y0 = 66;
     r_day  = roller(g_root, days,   lt.tm_mday - 1, 62,  -80, y0);
-    r_mon  = roller(g_root, MONTHS, lt.tm_mon,      74,    0, y0);
+    r_mon  = roller(g_root, months, lt.tm_mon,      74,    0, y0);
     r_year = roller(g_root, years,  y,              82,   84, y0);
     lv_obj_update_layout(r_day);
     int h = lv_obj_get_height(r_day), y1 = y0 + h + 8;
@@ -98,6 +101,7 @@ void datetime_refresh(void){
     lv_obj_align(colon, LV_ALIGN_TOP_MID, 0, y1 + h / 2 - 12);
 
     lv_obj_t *b = lv_button_create(g_root);
+    kit_tag_fill(b, KIT_BUTTON, KIT_FILL_PRIMARY);
     lv_obj_remove_style_all(b);
     lv_obj_set_size(b, 120, 40);
     lv_obj_align(b, LV_ALIGN_TOP_MID, 0, y1 + h + 10);
@@ -107,7 +111,7 @@ void datetime_refresh(void){
     lv_obj_set_style_opa(b, LV_OPA_80, LV_STATE_PRESSED);
     ui_on(b, set_cb, LV_EVENT_CLICKED, NULL, "datetime.set", UI_CORE);
     lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, "Set");
+    lv_label_set_text(l, tr("Set"));
     lv_obj_set_style_text_font(l, TF(UI_18), 0);
     lv_obj_set_style_text_color(l, TC(ON_ACCENT), 0);
     lv_obj_center(l);

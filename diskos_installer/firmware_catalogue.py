@@ -9,7 +9,7 @@ import tempfile
 from types import MappingProxyType
 from typing import NamedTuple
 
-from . import basegate, imagebuild, state
+from . import basegate, imagebuild, otaset_pins, state
 
 
 class Firmware(NamedTuple):
@@ -32,15 +32,39 @@ CATALOGUE = MappingProxyType({
     '257': Firmware(
         'https://fiio-firmware.fiio.net/DISC/SNOWSKY_DISC_update_20260909_v257.zip',
         105680009, '2bfad000609440bcbf492468e9e5f8f3d5e0bade797323431a15b5755688bfcf', 'FiiO V2.57'),
+    # Official V2.73 ZIP: a known file the user may supply (install/restore --firmware, Browse). It carries the same
+    # signed OTA set the installer downloads, which otaset.stock_rootfs_from_zip re-checks member by member. It is
+    # never downloaded as a ZIP (see downloadable()); "Get firmware" for V2.73 stays the OTA-set download.
+    '273': Firmware(
+        'https://fiio-firmware.fiio.net/DISC/SNOWSKY_DISC_update_20261216_v273.zip',
+        106704739, 'ea48a14a4867495ed0867ce7c123819b64db42a98fbe29f5a36c097cf5cd8b63', 'FiiO V2.73'),
 })
+
+
+# Versions whose stock rootfs "Get firmware" still takes from the signed OTA set (otaset.py), not from a ZIP download.
+# Each also has a ZIP pin above, accepted only when the user supplies the file.
+OTA_SET_VERSIONS = frozenset({otaset_pins.VERSION})
+# Recovery check references: official ZIPs whose recovery system is identical (basegate.py recovery pins) to the
+# OTA-set version's. The first is the one "Get V2.57 ZIP" downloads; the V2.73 ZIP works too.
+RECOVERY_REFERENCE = '257'
+RECOVERY_REFERENCES = ('257', '273')
+
+
+def downloadable(version):
+    """True only for versions whose ZIP is fetched from FiiO; OTA-set versions are never downloaded as a ZIP."""
+    return version in CATALOGUE and version not in OTA_SET_VERSIONS
 
 
 def check_consistency():
     supported = (set(imagebuild.INSTALL_FW) & set(imagebuild.PINNED_ROOTFS)
                  & set(basegate.CATALOGUE))
-    if set(CATALOGUE) != supported:
-        raise RuntimeError('firmware catalogue version drift: ZIP=%s, supported intersection=%s'
-                           % (sorted(CATALOGUE), sorted(supported)))
+    # Every supported version has a ZIP pin; the OTA-set versions are exactly the pinned set's version and are
+    # a subset of those (they used to be disjoint, before FiiO published the V2.73 ZIP).
+    if (set(CATALOGUE) != supported or set(OTA_SET_VERSIONS) != {otaset_pins.VERSION}
+            or not set(OTA_SET_VERSIONS) <= set(CATALOGUE)
+            or not set(RECOVERY_REFERENCES) <= set(CATALOGUE)):
+        raise RuntimeError('firmware catalogue version drift: ZIP=%s, OTA set=%s, supported intersection=%s'
+                           % (sorted(CATALOGUE), sorted(OTA_SET_VERSIONS), sorted(supported)))
 
 
 check_consistency()
@@ -76,6 +100,16 @@ def verify(path, version):
     pin = _pin(version)
     with open(path, 'rb') as stream:
         _verify_stream(stream, pin)
+
+
+@contextlib.contextmanager
+def verified_zip(path, version, workdir):
+    pin = _pin(version)
+    with tempfile.TemporaryFile(dir=workdir) as snapshot:
+        with open(path, 'rb') as source:
+            _verify_stream(source, pin, output=snapshot)
+        snapshot.seek(0)
+        yield snapshot
 
 
 @contextlib.contextmanager

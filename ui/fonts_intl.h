@@ -3,6 +3,11 @@
 #ifndef FONTS_INTL_H
 #define FONTS_INTL_H
 #include "lvgl/lvgl.h"
+LV_FONT_DECLARE(font_pl_12)
+LV_FONT_DECLARE(font_pl_22)
+LV_FONT_DECLARE(font_pl_24)
+LV_FONT_DECLARE(font_pl_28)
+LV_FONT_DECLARE(font_pl_32)
 LV_FONT_DECLARE(font_intl_14)
 LV_FONT_DECLARE(font_intl_16)
 LV_FONT_DECLARE(font_intl_18)

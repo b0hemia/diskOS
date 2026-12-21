@@ -2,10 +2,14 @@
 /* Copyright (C) 2026 diskOS contributors */
 #include "indic.h"
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "musicdb.h"   /* mdb_is_book_path: this page doubles as "Book details" for an audiobook */
 #include "scanner.h"   /* scan_read_narrator */
 #include "playback.h"   /* playback_source: Cast rows */
+#include "art.h"
+#include "sdio.h"
+#include "system.h"
 #include "ui.h"
 #include <stdio.h>
 #include <string.h>
@@ -28,12 +32,13 @@ int ui_label_set_changed(lv_obj_t *obj, const char *txt);
  * one DB lookup) so the UI thread never waits on the SD card; a row shows only once its value is known.
  * For an audiobook the page relabels to "Book details" and shows reading progress. */
 
-enum { F_TITLE, F_ARTIST, F_NARRATOR, F_ALBUM, F_GENRE, F_FORMAT, F_RATE, F_DEPTH, F_BITRATE, F_CHANNELS, F_DURATION, F_SIZE, F_FOLDER, F_FILE, F_COUNT };
-static const char *KEYS[F_COUNT] = { "Title","Artist","Narrated by","Album","Genre","Format","Sample Rate","Bit Depth","Bit Rate","Channels","Duration","File Size","Folder","File" };
+enum { F_TITLE, F_ARTIST, F_NARRATOR, F_ALBUM, F_GENRE, F_FORMAT, F_RATE, F_DEPTH, F_BITRATE, F_CHANNELS, F_DURATION, F_SIZE, F_FOLDER, F_FILE, F_COVER, F_COUNT };
+static const char *KEYS[F_COUNT] = { N_("Title"),N_("Artist"),N_("Narrated by"),N_("Album"),N_("Genre"),N_("Format"),N_("Sample Rate"),N_("Bit Depth"),N_("Bit Rate"),N_("Channels"),N_("Duration"),N_("File Size"),N_("Folder"),N_("File"),N_("Cover") };
 static lv_obj_t *g_val[F_COUNT];
 static lv_obj_t *g_key[F_COUNT];
 static lv_obj_t *g_cell[F_COUNT];   /* whole rows, so a not-applicable one (e.g. Narrated by for music) can be hidden */
 static lv_obj_t *g_header;
+static lv_obj_t *g_cover_reason;
 
 /* ---- value formatting (pure; ASCII only) ---------------------------------------------------------------------- */
 typedef struct {
@@ -241,6 +246,109 @@ static int si_poll(const char *path, int track, si_tech_t *out, int *changed){
     return got;
 }
 
+/* Cover evidence is independent of the once-per-track technical metadata.
+ * Check only while this page is visible, including while playback is paused. */
+#define SI_COVER_RECHECK_MS 1000
+#define SI_COVER_MAX_AGE_MS 2000
+static char g_cover_track[TRACK_PATH_MAX];
+static uint64_t g_cover_token;
+static unsigned g_cover_player, g_cover_epoch;
+static int g_cover_active;
+static lv_timer_t *g_cover_timer;
+
+static pthread_mutex_t g_cover_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_cover_running;
+static struct {
+    char path[TRACK_PATH_MAX];
+    unsigned epoch;
+    uint32_t started;
+} g_cover_request;
+static struct {
+    struct stat revision;
+    uint64_t media;
+    unsigned epoch;
+    uint32_t started;
+    int valid;
+} g_cover_result;
+
+static void *si_cover_worker(void *arg){
+    (void)arg;
+    pthread_mutex_lock(&g_cover_mu);
+    typeof(g_cover_request) request = g_cover_request;
+    pthread_mutex_unlock(&g_cover_mu);
+
+    struct stat revision = {0};
+    uint64_t media = 0;
+    int valid = 0;
+    if(sd_io_begin()){
+        media = sd_io_generation();
+        valid = stat(request.path, &revision) == 0 && S_ISREG(revision.st_mode);
+        sd_io_end();
+    }
+
+    pthread_mutex_lock(&g_cover_mu);
+    g_cover_result = (typeof(g_cover_result)){ revision, media, request.epoch, request.started, valid };
+    g_cover_running = 0;
+    pthread_mutex_unlock(&g_cover_mu);
+    return NULL;
+}
+
+static void si_set_cover(const char *path, const struct stat *revision,
+                         uint64_t revision_generation);
+
+static int si_cover_visible(void){
+    return screen_current() == SCR_SONGINFO && ui_screen_backlight_on();
+}
+
+static void si_cover_update(lv_timer_t *timer){
+    (void)timer;
+    int active = si_cover_visible();
+    if(active != g_cover_active){
+        g_cover_active = active;
+        g_cover_epoch++;
+        if(g_cover_timer){
+            if(active) lv_timer_resume(g_cover_timer);
+            else lv_timer_pause(g_cover_timer);
+        }
+    }
+    struct stat revision;
+    uint64_t revision_generation = 0;
+    int valid = 0;
+    if(g_cover_active && g_cover_track[0] && pthread_mutex_trylock(&g_cover_mu) == 0){
+        uint32_t age = lv_tick_elaps(g_cover_result.started);
+        if(g_cover_result.epoch == g_cover_epoch && g_cover_result.valid &&
+           age < SI_COVER_MAX_AGE_MS){
+            revision = g_cover_result.revision;
+            revision_generation = g_cover_result.media;
+            valid = 1;
+        }
+        if(!g_cover_running && (g_cover_result.epoch != g_cover_epoch || age >= SI_COVER_RECHECK_MS)){
+            snprintf(g_cover_request.path, sizeof g_cover_request.path, "%s", g_cover_track);
+            g_cover_request.epoch = g_cover_epoch;
+            g_cover_request.started = lv_tick_get();
+            pthread_t th;
+            if(pthread_create(&th, NULL, si_cover_worker, NULL) == 0){
+                pthread_detach(th);
+                g_cover_running = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_cover_mu);
+    }
+    si_set_cover(g_cover_track, valid ? &revision : NULL, revision_generation);
+}
+
+/* The screen manager shows panels within one LVGL screen. Observe the page
+ * change before layout and pause the timer while it is off-screen. */
+static void si_cover_visibility(lv_event_t *e){
+    (void)e;
+    if(si_cover_visible() != g_cover_active) si_cover_update(NULL);
+}
+
+static void si_cover_scroll(lv_event_t *e){
+    (void)e;
+    si_cover_update(NULL);
+}
+
 void songinfo_create(lv_obj_t *root)
 {
     lv_obj_set_style_bg_color(root, TC(CANVAS), 0);
@@ -254,6 +362,7 @@ void songinfo_create(lv_obj_t *root)
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_bottom(list, 44, 0);   /* round bottom bezel */
     lv_obj_set_style_pad_row(list, 12, 0);
+    lv_obj_add_event_cb(list, si_cover_scroll, LV_EVENT_SCROLL_BEGIN, NULL);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);   /* cells on the centre line */
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
@@ -268,11 +377,11 @@ void songinfo_create(lv_obj_t *root)
         lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
         /* centred on the round glass: a left edge would be cut where the circle narrows as the list scrolls */
         lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         g_cell[i] = cell;
 
         lv_obj_t *k = indic_label_create(cell);
-        lv_label_set_text(k, KEYS[i]);
+        lv_label_set_text(k, tr(KEYS[i]));
         lv_obj_set_style_text_font(k, TF(UI_14), 0);
         lv_obj_set_style_text_color(k, TC(TEXT_MUTED), 0);
         g_key[i] = k;
@@ -285,7 +394,20 @@ void songinfo_create(lv_obj_t *root)
         lv_obj_set_style_text_color(v, TC(TEXT_PRIMARY), 0);
         lv_label_set_text(v, "-");
         g_val[i] = v;
+        if(i == F_COVER){
+            lv_obj_set_style_max_height(v, lv_font_get_line_height(TF(USER_16)), 0);
+            lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
+            lv_obj_t *hint = g_cover_reason = indic_label_create(cell);
+            lv_obj_set_style_text_font(hint, TF(UI_12), 0);
+            lv_obj_set_style_text_color(hint, TC(TEXT_MUTED), 0);
+            lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_width(hint, 208);
+            lv_obj_add_flag(cell, LV_OBJ_FLAG_HIDDEN);
+        }
     }
+    g_cover_timer = lv_timer_create(si_cover_update, 100, NULL);
+    if(g_cover_timer) lv_timer_pause(g_cover_timer);
+    lv_display_add_event_cb(lv_obj_get_display(root), si_cover_visibility, LV_EVENT_REFR_START, NULL);
 }
 
 /* A row shown or hidden only when that changes: each flag change marks the shared screen for a layout pass. */
@@ -296,9 +418,34 @@ static void si_show(lv_obj_t *cell, int on)
     }
 }
 
+static void si_set_cover(const char *path, const struct stat *revision,
+                         uint64_t revision_generation){
+    const char *folder_cover;
+    int show = art_cover_hint(path, revision, revision_generation, &folder_cover);
+    if(show){
+        char value[128];
+        if(folder_cover){
+            snprintf(value, sizeof value, tr("From folder: %s"), folder_cover);
+            ui_label_set_changed(g_val[F_COVER], value);
+        }else ui_label_set_changed(g_val[F_COVER], tr("None"));
+        ui_label_set_changed(g_cover_reason, tr("This song's own cover is in a format the Disc can't show."));
+    }
+    si_show(g_cell[F_COVER], show);
+}
+
 void songinfo_set(const track_state_t *st)
 {
     if(!g_val[0]) return;
+    const char *path = st && st->have_track ? st->path : "";
+    uint64_t token = st && st->have_track ? st->playback_token : 0;
+    unsigned player = st && st->have_track ? st->player_generation : 0;
+    if(strcmp(g_cover_track, path) || g_cover_token != token || g_cover_player != player){
+        snprintf(g_cover_track, sizeof g_cover_track, "%s", path);
+        g_cover_token = token;
+        g_cover_player = player;
+        g_cover_epoch++;
+    }
+    si_cover_update(NULL);
     if(!st || !st->have_track){
         for(int i=0;i<F_COUNT;i++) if(g_val[i]) ui_label_set_changed(g_val[i], "-");
         si_show(g_cell[F_NARRATOR], 0);
@@ -308,7 +455,7 @@ void songinfo_set(const track_state_t *st)
     }
 
     /* every playback update lands here: a value is set only when it changed (the Album slot is set below) */
-    ui_label_set_changed(g_val[F_TITLE],  st->title_ready ? (st->title[0] ? st->title : "Untitled") : "");
+    ui_label_set_changed(g_val[F_TITLE],  st->title_ready ? (ipc_display_title(st)[0] ? ipc_display_title(st) : tr("Untitled")) : "");
     ui_label_set_changed(g_val[F_ARTIST], st->artist[0]?st->artist:"-");
 
     /* tech rows: the rate is the player's own (a2 frame); the rest comes from the worker (bounded header read + stat +
@@ -368,19 +515,21 @@ void songinfo_set(const track_state_t *st)
 
     /* Audiobook: relabel to "Book details" and turn the Album slot into reading progress. */
     int book = ui_view_is_book(st->path);   /* never the book page for a Cast track */
-    if(ui_label_input_changed(g_header, book ? "Book details" : "Song Info")) theme_title_text(g_header, book ? "Book details" : "Song Info");
-    ui_label_set_changed(g_key[F_ARTIST],   book ? "Author" : "Artist");
-    ui_label_set_changed(g_key[F_ALBUM],    book ? "Progress" : "Album");
-    ui_label_set_changed(g_key[F_DURATION], book ? "Total length" : "Duration");
+    const char *head = tr(book ? "Book details" : "Song Info");
+    if(ui_label_input_changed(g_header, head)) theme_title_text(g_header, head);
+    ui_label_set_changed(g_key[F_ARTIST],   tr(book ? "Author" : "Artist"));
+    ui_label_set_changed(g_key[F_ALBUM],    tr(book ? "Progress" : "Album"));
+    ui_label_set_changed(g_key[F_DURATION], tr(book ? "Total length" : "Duration"));
     if(book){
-        char pg[56]="-";
+        char pg[120]="-", left[96];
         if(st->duration_ms>0){
             long pos = st->position_ms<0 ? 0 : st->position_ms;
             if(pos>st->duration_ms) pos=st->duration_ms;
             int pct = (int)((long long)pos*100/st->duration_ms);
             long rem = (st->duration_ms-pos)/1000, rh=rem/3600, rm=(rem/60)%60;
-            if(rh>0) snprintf(pg,sizeof pg,"%d%%  \xC2\xB7  %ldh %02ldm left", pct, rh, rm);
-            else     snprintf(pg,sizeof pg,"%d%%  \xC2\xB7  %ldm left", pct, rm>0?rm:1);
+            if(rh>0) snprintf(left,sizeof left,tr("%ldh %02ldm left"), rh, rm);
+            else     snprintf(left,sizeof left,tr("%ldm left"), rm>0?rm:1);
+            snprintf(pg,sizeof pg,"%d%%  \xC2\xB7  %s", pct, left);
         }
         ui_label_set_changed(g_val[F_ALBUM], pg);
     } else {

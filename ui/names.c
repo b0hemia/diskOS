@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "names.h"
+#include "i18n.h"   /* N_(): the reasons are catalog keys, translated where they are shown */
 #include <string.h>
 
 names_result_t names_check(names_field_t field, const char *text, const char *stored){
@@ -48,15 +49,15 @@ names_result_t names_bt_normalize(const char *text, char out[NAMES_MAX_BYTES + 1
 const char *names_reason(names_result_t result){
     switch(result){
     case NAMES_OK: return NULL;
-    case NAMES_EMPTY: return "Enter a name";
-    case NAMES_TOO_LONG: return "Use 1 to 32 bytes";
-    case NAMES_ASCII: return "Use ASCII characters";
-    case NAMES_CONTROL: return "Remove control characters";
-    case NAMES_HOST_CHARS: return "Use letters, digits or -";
-    case NAMES_HOST_EDGE: return "Start/end: a letter or digit";
-    case NAMES_WORDS: return "Use at most 9 words";
+    case NAMES_EMPTY: return N_("Enter a name");
+    case NAMES_TOO_LONG: return N_("Use 1 to 32 bytes");
+    case NAMES_ASCII: return N_("Use ASCII characters");
+    case NAMES_CONTROL: return N_("Remove control characters");
+    case NAMES_HOST_CHARS: return N_("Use letters, digits or -");
+    case NAMES_HOST_EDGE: return N_("Start/end: a letter or digit");
+    case NAMES_WORDS: return N_("Use at most 9 words");
     }
-    return "Invalid name";
+    return N_("Invalid name");
 }
 
 /* Bounded D-Bus Alias writes and readback live in btalias.c. */

@@ -73,6 +73,7 @@ void playback_display_state(track_state_t *out, const track_state_t *raw){
     out->position_ms = v->position_ms; out->duration_ms = v->duration_ms;
     out->state = v->playing ? 2 : 1;
     out->pos_id = 0; out->sample_rate = 0; out->is_dsd = out->is_favorite = out->is_cue = out->is_sacd = 0;
+    out->title_is_filename = 0; out->filename_title[0] = 0;
     out->title_ready = 1; out->provisional = 0;
 }
 

@@ -380,7 +380,7 @@ class FlashIdentityBuildTests(unittest.TestCase):
     def test_repacker_identity_corruption_prevents_finalization(self):
         for host in ('linux', 'windows'):
             if host == 'linux' and os.name == 'nt':
-                continue
+                continue  # The tree backend requires a POSIX host filesystem.
             for corruption in (None, b'broken\n', b'f' * 32 + b'\n'):
                 with self.subTest(host=host, corruption=corruption):
                     with self.build_environment(host, None, corruption) as (root, stock, ui, calls):

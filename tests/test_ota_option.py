@@ -57,13 +57,13 @@ class OtaOptionTests(unittest.TestCase):
         with self._payload(self.payload_key):
             cfg = imagebuild.resolve_ota_config()
         self.assertEqual(cfg["epochs"],
-                         b"MIN_KEY_EPOCH=1\nMIN_UI_EPOCH=8\n")
+                         b"MIN_KEY_EPOCH=1\nMIN_UI_EPOCH=9\n")
 
     def test_floor_overrides_keep_their_precedence(self):
-        os.environ["DISKOS_MIN_UI_EPOCH"] = "9"
+        os.environ["DISKOS_MIN_UI_EPOCH"] = "10"
         with self._payload(self.payload_key):
             self.assertEqual(imagebuild.resolve_ota_config()["epochs"],
-                             b"MIN_KEY_EPOCH=1\nMIN_UI_EPOCH=9\n")
+                             b"MIN_KEY_EPOCH=1\nMIN_UI_EPOCH=10\n")
             for floor in (1, 5, 6, 7):
                 with self.subTest(floor=floor):
                     cfg = imagebuild.resolve_ota_config(min_ui_epoch=floor)

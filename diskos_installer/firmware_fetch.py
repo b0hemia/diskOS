@@ -104,7 +104,7 @@ def helper_main(argv=None, stdin_fd=None, out=None, exit_fn=os._exit):
         cfg = json.loads(next(lines, ""))
         op, version = cfg["op"], cfg["version"]
         timeout, deadline = float(cfg["timeout"]), float(cfg["deadline"])
-        if (type(op) is not int or version not in firmware_catalogue.CATALOGUE
+        if (type(op) is not int or not firmware_catalogue.downloadable(version)
                 or not 0 < timeout <= 120 or not 0 < deadline <= 7200):
             return 2
         reserved = cfg.get("partial")

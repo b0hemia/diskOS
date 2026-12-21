@@ -318,7 +318,7 @@ class WindowsPathTests(unittest.TestCase):
                 for obj, name, value in ((bundle, 'resource_root', root), (bundle, 'vendor_dir', vendor),
                         (bundle, 'native_env', {}), (bundle, 'verify_windows_flash_bundle', None),
                         (basegate, 'build_plan', b'plan'), (flasher, 'preflight', None),
-                        (flasher, '_writer_descriptor', (768, basegate.BLOB_SCHEMA))):
+                        (flasher, '_writer_descriptor', (768, basegate.WRITER_SCHEMAS))):
                     stack.enter_context(mock.patch.object(obj, name, return_value=value))
                 stack.enter_context(mock.patch.object(bundle, 'native', side_effect=native_path))
                 stack.enter_context(mock.patch.object(flasher, 'windows_dev_flash', return_value=ExitStack()))
@@ -444,7 +444,7 @@ class BundleAuthorizationTests(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(platform_probe, 'windows_dev_runtime', return_value=True))
         self.stack.enter_context(mock.patch.dict(os.environ, DISKOS_WINDOWS_DEV_FLASH='1'))
         self.stack.enter_context(mock.patch.object(flasher, 'IMG_SIZE', 4096))
-        self.desc = self.stack.enter_context(mock.patch.object(flasher, '_writer_descriptor', return_value=(0, basegate.BLOB_SCHEMA)))
+        self.desc = self.stack.enter_context(mock.patch.object(flasher, '_writer_descriptor', return_value=(0, basegate.WRITER_SCHEMAS)))
         self.probes = self.stack.enter_context(mock.patch.object(flasher, '_probe_helpers'))
         self.stack.enter_context(mock.patch.object(flasher.windows_usb, 'inventory', return_value={}))
         self.stack.enter_context(mock.patch.object(flasher.windows_usb, 'require_target'))

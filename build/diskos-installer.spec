@@ -1,7 +1,7 @@
 # PyInstaller spec - Windows onedir, macOS app bundle, Linux onefile.
 # Bundles the native flashing tools (vendor/<os>-<arch>/) and the payload
 # (mq_ui + on-device init scripts) as data, plus pyusb. The result needs no
-# system Python and no system packages.
+# system Python.
 import os
 import sys
 import argparse
@@ -28,13 +28,17 @@ TAG = f"{_os}-{_arch}"
 from diskos_installer import __version__, platform_probe
 options = argparse.ArgumentParser()
 options.add_argument("--enable-windows-flash", action="store_true")
+options.add_argument("--linux-release", action="store_true")
 options.add_argument("--source-commit", default="")
 capability = options.parse_args()
+if capability.linux_release and (TAG != "linux-x86_64"
+        or not re.fullmatch(r"[0-9a-f]{40}", capability.source_commit)):
+    raise SystemExit("REFUSING to build: Linux release requires x86-64 and a full source commit SHA")
 if capability.enable_windows_flash and (
-        not platform_probe.windows_native_runtime() or __version__ != "1.2.3"
+        not platform_probe.windows_native_runtime() or __version__ != "1.3.0"
         or not re.fullmatch(r"[0-9a-f]{40}", capability.source_commit)):
     raise SystemExit("REFUSING to enable Windows flash: native x64 Windows CPython, "
-                     "version 1.2.3 and a full source commit SHA are required")
+                     "version 1.3.0 and a full source commit SHA are required")
 
 if capability.enable_windows_flash:
     def repository_git(*args):
@@ -60,9 +64,9 @@ if capability.enable_windows_flash:
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         raise SystemExit(f"REFUSING to enable Windows flash: cannot verify a clean installer revision: {exc}") from exc
 
-# Refuse the fixed fetch-note marker in every Windows build, including development.
+# Refuse the fixed fetch-note marker in Windows and Linux builds.
 # A build must carry the licence text before it can produce a distributable tree.
-if _os == "windows":
+if _os in ("windows", "linux"):
     _copying = os.path.join(ROOT, "licenses", "PyInstaller-COPYING.txt")
     try:
         with open(_copying, encoding="utf-8") as notice:
@@ -233,7 +237,9 @@ if _missing_assets:
     raise SystemExit(f"REFUSING to build: missing installer assets: {_missing_assets}")
 datas += [(os.path.join(_assets, n), "diskos_installer/assets") for n in _asset_files]
 libdir = os.path.join(vend, "lib")           # bundled dylibs (macOS), built by vendor/setup-macos.sh
-if _os not in ("windows", "macos") and os.path.isdir(libdir):
+if capability.linux_release and os.path.lexists(libdir):
+    raise SystemExit(f"REFUSING to build: static Linux tools must not have {libdir}")
+if _os == "linux" and os.path.isdir(libdir):
     for fn in sorted(os.listdir(libdir)):
         if os.path.isfile(os.path.join(libdir, fn)):
             datas.append((os.path.join(libdir, fn), f"vendor/{TAG}/lib"))
@@ -351,6 +357,18 @@ if _os == "windows":
     if len(_libusb_entries) != 1:
         raise SystemExit("REFUSING to build: expected exactly one pinned libusb-1.0.dll in Analysis.binaries")
     verify_libusb_file(_libusb_dll, _libusb["dll_sha256"], _libusb["dll_size"])
+if capability.linux_release:
+    from linux_onefile import HOST_USB, check_native_pins, write_inventory
+    check_native_pins(Path(ROOT))
+    # This contributed runtime hook replaces PyUSB's default loader with a
+    # lookup restricted to _MEIPASS. Keep PyUSB's own host lookup on Linux.
+    a.scripts = [entry for entry in a.scripts if Path(entry[1]).stem != "pyi_rth_usb"]
+    # Keep these LGPL libraries host-replaceable. usbboot carries its own
+    # static libusb; PyUSB uses the host libusb for device detection.
+    a.binaries = [entry for entry in a.binaries if not any(
+        HOST_USB.match(Path(name).name) for name in entry[:2])]
+    a.datas = [entry for entry in a.datas if not any(
+        HOST_USB.match(Path(name).name) for name in entry[:2])]
 pyz = PYZ(a.pure)
 if _os == "windows":
     # Keep every runtime hook in each executable, followed by its sole entry.
@@ -402,3 +420,5 @@ else:
         debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
         console=True,
     )
+    if capability.linux_release:
+        write_inventory(Path(exe.name), a.binaries, capability.source_commit)

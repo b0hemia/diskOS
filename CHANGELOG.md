@@ -4,6 +4,168 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
+## [1.3.0] - 2026-12-21
+
+Adds support for Discs on FiiO stock firmware V2.73, Polish as a 12th language, themes loaded
+from theme files with an SD card theme picker, embedded cover art for Ogg Opus, Vorbis and
+FLAC-in-Ogg files, tap-to-seek lyrics, touch that follows your finger, folder play in the
+player's own order, a Shut down option and Linux and macOS installer improvements. It also
+updates Settings pickers, Bluetooth device ordering, Wi-Fi scanning and dialog contrast, and fixes
+ReplayGain, Opus titles, genres, Play Mode, Up Next, Max Volume, Wi-Fi password retry and lost
+addresses, Bluetooth staying off, list touches, SD card handling at Restart and Shut down, FAT32
+file names, Favourites, Weather, app-update rollbacks, display freezes, the stock interface
+starting beside diskOS and translations.
+
+Choose the stock firmware already on your Disc. The installer builds a matching image for V2.09,
+V2.28, V2.40, V2.57 or V2.73. Discs on V2.57 or older get an image built from their own firmware,
+and V2.73 Discs get one built from V2.73. If the installer detects a V2.57/V2.73 mismatch, it
+tells you which version to select and stops before writing. You do not need to update your Disc
+to V2.73 to use 1.3.0. Some features are not available on V2.73 yet (see Changed).
+
+On diskOS 1.2.3 with stock firmware V2.57 or older, the signed 1.3.0 app update is available over
+Wi-Fi. Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on
+the Update diskOS row. Fresh installs, V2.73 Discs and older versions use the installer. App
+updates do not replace the boot script or the image's minimum update epoch; the boot changes in
+this release come with a full flash using the 1.3.0 installer.
+
+### Added
+
+- V2.73 support: select V2.73 in the installer to build a diskOS image from FiiO's V2.73 firmware.
+  **Get firmware** downloads FiiO's official V2.73 update files and checks them against recorded
+  checksums and FiiO's signature before use. FiiO's official V2.73 ZIP also works, through
+  **Browse...** or `--firmware`. The command line takes `--base 273` for install and
+  restore-stock; use `--recovery-zip` only with `--base 273` without `--firmware`. Restore Stock
+  can reuse a valid saved V2.73 image with its matching backup record. Choosing FiiO's V2.73 ZIP
+  rebuilds the stock image from that ZIP. With no ZIP selected and no usable backup, the installer
+  rebuilds stock from FiiO's V2.73 update files.
+- On V2.73, diskOS reads the player's library report, routes playback to Bluetooth headphones
+  and returns the player to local mode before starting a local queue. A track report with no file
+  path counts as no track. Beam to AirPlay can convert AAC, ALAC, Opus, Ogg Vorbis, WMA, APE and
+  DSD files with the V2.73 system's decoder.
+- Boot recovery on V2.73: if diskOS exits while the player is still running, the boot hook
+  restarts the interface alone. Repeated early UI failures can fall back to the stock interface.
+- Polish as the 12th interface language.
+- Themes: all eight built-in themes are now drawn from theme files. Settings > Display > Theme
+  lists the built-in themes first, followed by themes from the SD card's `Themes` folder. You can
+  preview a theme before applying it. On startup with a writable SD card and room available,
+  diskOS creates `Themes/Starter.disktheme` if needed and preserves existing files.
+- Embedded cover art for Ogg Opus, Ogg Vorbis and FLAC-in-Ogg files, falling back to the folder's
+  cover image if a file is damaged or unusual (#37).
+- Lyrics: tap a timed lyric during local playback to seek to it. A paused song stays paused.
+- Touch that follows your finger: Back (including inside Library levels and the A-Z grid) pulls
+  the screen back from the left edge, a left swipe on Home opens Apps under the finger, the Quick
+  Settings sheet follows a pull from the top edge, and Library and Settings lists scroll and coast
+  under one controller.
+- Now Playing: pressing the top of the seek ring now seeks, and the queue number stays visible
+  next to a long album name.
+- Files: on V2.28, V2.40 and V2.57, Files uses the player's folder order when it can verify the
+  listing. A tap can wait for that listing so Next follows the folder (#35, #48). If verification
+  fails, a playable file can still play by itself and show "Folder queue unavailable - try
+  again". V2.57 also adds Play All to playable folders.
+- Battery & Power settings: V2.57 and V2.73 add Shut down with confirmation.
+- Display settings: an Appearance Auto option. At UI startup, Auto picks Light from 07:00 to
+  19:00 local time and Dark outside those hours.
+- Song Info: a Cover note explaining why a track's own embedded cover was not used.
+- Linux: the x86-64 installer is a single executable for glibc 2.31 or newer. It includes Python
+  and Tk and uses the system libusb.
+- Installer: after a successful install or repair, a note explains how to set Default UI to
+  diskOS if the Disc was saved on Stock.
+- Installer: on macOS, USB detection reports why libusb failed to load. On Linux, USB detection
+  can fall back to `lsusb`.
+
+### Changed
+
+- V2.73: these are not available on V2.73 Discs yet: Bluetooth codec choice, Audio Source and
+  output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving,
+  the play/pause key controlling a Cast or AirPlay receiver while beaming, the power-key charging
+  dialog and Bluetooth auto-next. Stock V2.73's new features, such as third-party apps, NAS and
+  FIIO Link, are not available under diskOS in this release. USB audio output is unavailable in
+  this release on every firmware.
+- With the default update settings, images built by the 1.3.0 installer reject app updates from
+  before 1.3.0, including on V2.73.
+- Settings: multi-option choices open a list picker, while Now Playing and Album View choices
+  stay inline.
+- Settings: the DAC Filter help line shows the selected filter's full name.
+- Bluetooth: paired Bluetooth devices appear immediately. Discovery adds nearby audio devices in
+  the background without moving the row under your finger. Quick Settings follows stock Bluetooth
+  power behaviour (#50).
+- Wi-Fi: the network list retries a lost scan and keeps the current rows if a scan fails, and
+  Bluetooth Disconnect re-reads the real link state so the check mark clears.
+- Text fit: labels across Home, Library, Now Playing menus, Up Next, playlists, books, search,
+  the screensaver and Quick Settings fit or shorten to their room on one line.
+- Shared dialog buttons adjust their label colours to reach 4.5:1 against their resting fill in
+  the built-in themes.
+- Automatic update checks and notices can run during a confirmed pause in local playback when
+  other audio sources are idle.
+- App updates: a crash-looping app build is blocked from reinstalling until a full flash. The
+  updated UI shows a one-time notice after an automatic rollback and names the version now
+  running.
+- App update recovery: a trial you send back or leave unconfirmed can be installed again. A copy
+  queued before the rollback cannot restart the rolled-back build on that boot.
+- Touch and display: the Hi-Fi minute marks and Now Playing progress ticks stay fixed as pages
+  move. An empty faceplate preview shows the resting bezel, and Song Info metadata rows no longer
+  react to taps.
+- Volume: the overlay no longer hides under a held dial, and the startup splash paints first.
+- macOS installer: the macOS build now uses pinned sources for its native tools and targets
+  macOS 11.0 or newer (#64).
+
+### Fixed
+
+- ReplayGain: corrected the Track and Album ReplayGain settings for the V2.40 and V2.57 player
+  (#38).
+- Opus and Ogg titles: when diskOS cannot read a usable title, Now Playing and other track
+  displays use the file name without its extension (#43).
+- Genres: numeric ID3 genre codes use their standard stock names, ID3v1 genres are read only when
+  the stock player would, semicolon-separated tags split into separate genres, playing from a
+  genre keeps to the songs shown, adding a genre to a playlist adds the songs shown for that genre,
+  tapping a playlist track keeps the intended selection even if the playlist is edited at the same
+  time, list playback starts in the expected order, and genre scanning matches stock behaviour
+  (#46).
+- Play Mode: Play All, hold-to-play, Cover Flow play and playlist Play keep your saved Play Mode
+  (Repeat All, Repeat One or Single), switching Shuffle to Sequential (#45).
+- Up Next: tapping a song, or returning playback from Cast or AirPlay, starts the chosen song
+  even when the queue has gaps. Under Repeat All, Up Next only mentions Play Through Folders when
+  it applies to the current queue.
+- Files: tapping a track in a folder keeps to that folder when the listing can be verified (#35,
+  #48), and shows "Queue is updating" if the player is not ready.
+- Volume: the Max Volume limit holds on the touch volume dial and in Settings.
+- Wi-Fi: entering a wrong password shows a dialog with a Try again option, and after a reconnect,
+  a roam or a network switch the Disc asks for a new address instead of staying connected but
+  offline.
+- Wi-Fi: diskOS no longer restarts Wi-Fi just after it restores the saved radio state.
+- Stock updates: allow stock's updater to clear its stale staging folder on the mounted microSD card
+  before retrying.
+- Bluetooth: when saved as Off, Bluetooth stays off after the Disc starts, and the Quick Settings
+  tile follows the real radio state (#51).
+- Touch: pressing or flicking on a list stays with the list and no longer triggers a Home swipe,
+  and Back with the A-Z grid open only closes the grid (#50). Lost touches cancel a seek, Back
+  drag or volume dial instead of leaving it armed. The theme preview pages with a finger swipe.
+- Power: Restart and Shut down now close the SD card (flush, then remount read-only) before the
+  Disc restarts or turns off, instead of leaving it mounted read-write. This includes a fresh boot
+  before anything has played. If the card is busy or the close times out, diskOS cancels the
+  action and shows the reason. On V2.57, opening the Charging or Charged dialog during a held
+  touch cancels that touch.
+- SD card: on V2.40 and V2.57, diskOS requests UTF-8 file names when it mounts a FAT32 card and
+  retries with the default charset if the kernel rejects that option.
+- Library: a playlist sync that finds nothing to change skips the write lock, avoiding a spurious
+  "Library busy" message.
+- Favourites: read errors are shown as an error.
+- Weather: retries stale readings and refreshes the reading age after waking the screen.
+- Stability: a persistent graphics memory error no longer freezes the interface.
+- Boot: on a diskOS boot with the older firmware hook, diskOS supervises the player and interface
+  so the stock interface and diskOS no longer start alongside each other (#57). A full flash
+  installs the updated boot hook.
+- Installer: boot repair logs a full data partition and retries once if it can reclaim a
+  quarantined UI copy. The Disc can start in Stock if repair still fails (#54).
+- Installer: for qualifying unreadable recovery pages, the desktop and command-line installers
+  can verify the readable pages against official firmware and ask before retrying. The prompt
+  warns against using FiiO firmware updates on that Disc (#40, #56). Other E320 refusals still
+  stop the flash.
+- Text and layout: page titles no longer break inside a word, and the Restart prompt sizes to fit
+  its text.
+- Translations: filled in missing interface translations, including Screen Rotation, the theme
+  picker, SD-close and theme-reload notices, and updated Chinese translations (#55).
+
 ## [1.2.3] - 2026-11-19
 
 Adds low-battery notices with a safe turn-off at empty, sort tags, featured artists as their own

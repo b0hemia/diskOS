@@ -1,6 +1,6 @@
-# A tour of diskOS 1.2.3
+# A tour of diskOS 1.3.0
 
-diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. The available player controls differ on V2.09, V2.28, V2.40, and V2.57; unavailable firmware-specific controls say "Not on this firmware". AirPlay Receiving is offered on V2.40 and V2.57 only.
+diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. The available player controls differ on V2.09, V2.28, V2.40, V2.57 and V2.73; unavailable firmware-specific controls say "Not on this firmware". AirPlay Receiving is offered on V2.40 and V2.57 only. Some features are not available on V2.73 yet; see [Installing on V2.73](INSTALL.md#installing-on-v273).
 
 [Home](../README.md) | [Install](INSTALL.md) | [Docs](README.md)
 
@@ -31,7 +31,7 @@ Pull down from the top edge to open the drawer and swipe up to close it. Drag Br
 
 | Tile | Tap action |
 |---|---|
-| Wi-Fi; Bluetooth | Toggle the radio. |
+| Wi-Fi; Bluetooth | Toggle the radio. Bluetooth uses the same on/off state and controls as Settings. |
 | EQ | Switch between Off and the last preset, starting with Rock. |
 | Search; Rescan; Source; Screen off | Open Search, start or stop a library scan, open Audio Source, or turn the screen off. |
 | Shuffle; Favourite; Lyrics; Timer | Toggle Shuffle, toggle the current song's favourite state, open Lyrics, or open Sleep Timer. |
@@ -50,7 +50,7 @@ Wi-Fi, Bluetooth, EQ, Search, Rescan, and Source are the initial tiles. The othe
 
 ### Volume
 
-Press a volume key to change the level when that key action is set to Adjust Volume; the on-screen volume display appears with the new value. Drag its arc to set a level; it closes by itself shortly after the last change. Audio > Max Volume caps the value sent to the player. Volume key press, double press, and long press actions can be changed on V2.57.
+Press a volume key to change the level when that key action is set to Adjust Volume; the on-screen volume display appears with the new value. Drag its arc to set a level. The dial stays visible while held and closes shortly after release. For local output, Settings > Audio > Max Volume caps the level you can set with the dial. The dial shows "Max Volume reached" at or above a limit below 120. Bluetooth output keeps its own volume. Volume key press, double press, and long press actions can be changed on V2.57.
 
 <table>
 <tr>
@@ -60,7 +60,7 @@ Press a volume key to change the level when that key action is set to Adjust Vol
 
 ### Back and Home gestures
 
-Swipe right from the left edge to go Back one page. Swipe up from the bottom edge of the screen to go Home. Going Home closes the screens above it; Library next opens at its top level. Slow left-edge Back swipes also work where another control does not own the gesture.
+Swipe right from the left edge to go Back one page. Swipe up from the bottom edge of the screen to go Home. Going Home closes the screens above it; Library next opens at its top level. On screens that support interactive Back, such as the Library menu and Settings pages, the page follows your finger and completes or returns when you lift. With Animations off it settles immediately on lift. Within Library, Back from the A-Z grid closes the grid and leaves you in the list. You can still pull down Quick Settings over the grid. A scroll that starts in a list stays with the list, even if the flick ends outside it.
 
 ### Screensaver and screen off
 
@@ -82,7 +82,7 @@ Time and Date start on, using the Theme font at the bottom. Preview shows the co
 
 ### Now Playing
 
-Now Playing shows the current song, elapsed and remaining time, playback controls, play mode, and a Favourites heart; most themes also show cover art and album. Tap previous, play or pause, and next for transport; tap the heart to add or remove the current music track from Favourites, and tap the mode icon to cycle Sequential, Shuffle, Repeat One, Repeat All, and Single. Drag the progress control to seek, tap visible cover art for full-screen art (the current track's sharp cover, edge to edge), and tap the moon to choose a sleep timer; a book also offers End of chapter. Swipe left across the page to the Options hub, or open its context and tuning panels with the on-screen side controls; a deliberate right swipe returns, while a short drag on the seek control stays a seek. The Beam button beside the heart opens the Beam picker.
+Now Playing shows the current song, elapsed and remaining time, playback controls, play mode, and a Favourites heart; most themes also show cover art and album. Tap previous, play or pause, and next for transport; tap the heart to add or remove the current music track from Favourites, and tap the mode icon to cycle Sequential, Shuffle, Repeat One, Repeat All, and Single. Drag the progress control to seek, tap visible cover art for full-screen art (the current track's sharp cover, edge to edge), and tap the moon to choose a sleep timer; a book also offers End of chapter. Swipe left across the page to the Options hub, or open its context and tuning panels with the on-screen side controls; a deliberate right swipe returns, while a short drag on the seek control stays a seek. The Beam button beside the heart opens the Beam picker. On a ring layout, the top of the seek arc can seek too. A downward pull off the arc can open Quick Settings. Long album names leave room for the queue position.
 
 The Display > Now Playing choice sets Cover or a spinning Vinyl image. halo and something place art inside a round seek ring; hi-fi adds an LCD-like time readout, blueprint adds cover crop marks, and stone uses a thick ring and pill-shaped play key. Bauhaus splits the art and controls with a straight seek bar, zine tapes art above a highlighter-style bar, and terminal hides art for a text readout and straight bar. Vinyl freezes when paused and spins while the screen is showing a playing track that has cover art; a missing cover uses a still placeholder where art is shown.
 
@@ -145,7 +145,7 @@ If Wi-Fi disconnects, open Wi-Fi settings from the receiving screen. A failed or
 
 ### Up Next
 
-Open Up Next from the music Options hub to see the current song and the player's upcoming order. Tap the current row to return to Now Playing, or tap an upcoming row to jump there. The list refreshes when the track or play mode changes and reports when the player's queue is being rebuilt. It shows at most 100 upcoming rows, with the rest summarized; local playback has no add, remove, or reorder action. During Beam it shows the remote queue; AirPlay offers the hold actions described above. Choosing a row returns directly to the existing Now Playing screen, without adding another copy to Back history.
+Open Up Next from the music Options hub to see the current song and the player's upcoming order. Tap the current row to return to Now Playing, or tap an upcoming row to jump there. The list refreshes when the track or play mode changes and reports when the player's queue is being rebuilt. It shows at most 100 upcoming rows, with the rest summarized; local playback has no add, remove, or reorder action. During Beam it shows the remote queue; AirPlay offers the hold actions described above. Choosing a row returns directly to the existing Now Playing screen, without adding another copy to Back history. A tap targets the displayed song even when queue row IDs have gaps. When the queue state is known, the list can show its end, repeat behavior, or that Play Through Folders may continue beyond it.
 
 <table>
 <tr>
@@ -155,9 +155,9 @@ Open Up Next from the music Options hub to see the current song and the player's
 
 ### Song Info and lyrics
 
-Song Info displays the current file's available title, artist, album, genre, format, sample rate, bit depth, bitrate, channels, duration, size, folder, and filename. Unknown bit depth, bitrate, channel count, and size are hidden; unknown sample rate and duration show "-". For a book the labels change to Author, Progress, and Total length, with Narrated by when available. Scroll the page to see lower fields and use Back to return.
+Song Info displays the current file's available title, artist, album, genre, format, sample rate, bit depth, bitrate, channels, duration, size, folder, and filename. Unknown bit depth, bitrate, channel count, and size are hidden; unknown sample rate and duration show "-". For a book the labels change to Author, Progress, and Total length, with Narrated by when available. Scroll the page to see lower fields and use Back to return. When diskOS has skipped this track's unsupported embedded picture, the Cover row shows whether it used a folder cover or found none. Cover art can come from embedded pictures in Ogg Opus, Ogg Vorbis, or FLAC-in-Ogg, with folder art available as a fallback. For Opus or Ogg tracks with no usable title, diskOS can use the filename without its extension for playback labels, Song Info, online lyric lookup and AirPlay sending.
 
-Lyrics first looks for a local .lrc beside the song, then lyrics embedded in its tags; with Online Lyrics enabled it can look up missing words over Wi-Fi. Timed .lrc lines follow the track position and can be scrolled by hand; plain lyrics can be read as a scrolling page. The online switch affects diskOS's lookup only, so local or embedded words still work when it is Off. Tap Back to return to the song.
+Lyrics first looks for a local .lrc beside the song, then lyrics embedded in its tags; with Online Lyrics enabled it can look up missing words over Wi-Fi. Timed .lrc lines follow the track position and can be scrolled by hand. In Local Playback, tap a timed line to seek to it. A paused track stays paused. Plain lyrics scroll, and timed-line seeking is unavailable during Cast. The online switch affects diskOS's lookup only, so local or embedded words still work when it is Off. Tap Back to return to the song.
 
 <table>
 <tr>
@@ -168,7 +168,7 @@ Lyrics first looks for a local .lrc beside the song, then lyrics embedded in its
 
 ### Equalizer
 
-The Equalizer row offers Off, Jazz, Rock, R&B, Hip-Hop, Pop, Dance, Classical, Retro, Sibilance 1 and 2, and USER1 through USER10. Custom EQ shows ten fixed bands from 32 Hz to 16 kHz plus a master level; choose a USER slot, scroll sideways to reach more bands, and drag its sliders within -12 to +12 dB. The controls leave space for longer fitted page titles. If a slot cannot be read, the previous curve and slot stay visible; editing is refused until a successful read. Retry the slot selection. On firmware where the stock curve can be written, changes save to that slot and are sent to the player. On V2.57 the editor works like the stock one: each change edits one band of a ten-band USER preset, keeps the other bands and their Q values, and the saved row is read back after each change. Advanced parametric presets made elsewhere stay view-only.
+The Equalizer row offers Off, Jazz, Rock, R&B, Hip-Hop, Pop, Dance, Classical, Retro, Sibilance 1 and 2, and USER1 through USER10. Custom EQ shows ten fixed bands from 32 Hz to 16 kHz plus a master level; choose a USER slot, scroll sideways to reach more bands, and drag its sliders within -12 to +12 dB. The controls leave space for longer fitted page titles. If a slot cannot be read, the previous curve and slot stay visible; editing is refused until a successful read. Retry the slot selection. On firmware where the stock curve can be written, changes save to that slot and are sent to the player. On V2.57 the editor works like the stock one: each change edits one band of a ten-band USER preset, keeps the other bands and their Q values, and the saved row is read back after each change. Advanced parametric presets made elsewhere stay view-only. On V2.73, Custom EQ is view-only.
 
 <table>
 <tr>
@@ -180,9 +180,9 @@ The Equalizer row offers Off, Jazz, Rock, R&B, Hip-Hop, Pop, Dance, Classical, R
 
 ### Library
 
-Library opens Songs, Albums, Artists, Genres, Playlists, Favourites, Folders, Books, and History. History contains Most Played and Recently Played. Tap a category and then an item to open its next level; tap a song to play it, or use Play and Shuffle at the top of a song list. Hold an album, artist, or genre row to play its songs, and use the Add to Playlist row inside an album, artist, or genre song list to add that displayed group. Drag along the outer edge to scroll a long list, or tap the A-Z control and a letter to jump; the left-edge right swipe remains Back.
+Library opens Songs, Albums, Artists, Genres, Playlists, Favourites, Folders, Books, and History. History contains Most Played and Recently Played. Tap a category and then an item to open its next level; tap a song to play it, or use Play and Shuffle at the top of a song list. Hold an album, artist, or genre row to play its songs, and use the Add to Playlist row inside an album, artist, or genre song list to add that displayed group. Drag along the outer edge to scroll a long list, or tap the A-Z control and a letter to jump. Supported lists also follow a drag on the rows, coast after a flick, and ease back at the ends. An in-order Play or hold-to-play keeps Repeat All, Repeat One or Single, including Play from a playlist or Cover Flow. If the saved mode is Shuffle, an in-order start uses Sequential. Use the Shuffle action to start a shuffled queue.
 
-Songs is the complete indexed music list. Artists and Genres open a list of their albums plus All Songs, while Albums opens an album's cover and tracks. Album View can switch the Albums list to Cover Flow: flick or drag the covers, use the rim to move through them, tap the centered album to open its tracks, or hold it to play the album. Cover Flow loads the covers it shows; until a cover is ready it shows a placeholder. Album Art Cache can also prepare covers in the background.
+Songs is the complete indexed music list. Artists and Genres open a list of their albums plus All Songs, while Albums opens an album's cover and tracks. A track with multiple genres separated by semicolons appears under each genre. The genre's album lists, Play, Shuffle, Beam to Cast and Add to Playlist use the matching tracks. Album View can switch the Albums list to Cover Flow: flick or drag the covers, use the rim to move through them, tap the centered album to open its tracks, or hold it to play the album. Cover Flow loads the covers it shows; until a cover is ready it shows a placeholder. Album Art Cache can also prepare covers in the background.
 
 Artist, album artist and album sort tags set the order of Artists, Albums, A-Z and Cover Flow after a rescan; the names shown do not change. Missing or blank artist tags appear together under "Unknown artist"; open or play that group to find its songs. Returning from Now Playing to the top-level Songs, Albums, Artists, or Genres lists no longer reloads them. Back and returns from another screen restore the list position with the opened item in view. After a rescan, Cover Flow removes deleted albums and retries a failed reload.
 
@@ -216,7 +216,7 @@ Tap Search on Home or in Quick Settings, then tap the wider search field below t
 
 ### Favourites and History
 
-Tap the heart on Now Playing, use the current-song context action, or enable the Quick Settings Favourite tile to change the current song's state. Library > Favourites lists loved tracks; tap one to play it and hold one to remove it. Play and Shuffle act on the Favourites list. A failed favourite removal shows an error. Favourite toggles for the playing track are unavailable during Beam. History's Most Played and Recently Played lists let you tap a song to play it; their order follows listening history rather than the alphabet.
+Tap the heart on Now Playing, use the current-song context action, or enable the Quick Settings Favourite tile to change the current song's state. Library > Favourites lists loved tracks; tap one to play it and hold one to remove it. Play and Shuffle act on the Favourites list. A failed favourite removal shows an error. A read failure shows "Couldn't read Favourites - try again". Favourite toggles for the playing track are unavailable during Beam. History's Most Played and Recently Played lists let you tap a song to play it; their order follows listening history rather than the alphabet.
 
 <table>
 <tr>
@@ -226,7 +226,7 @@ Tap the heart on Now Playing, use the current-song context action, or enable the
 
 ### Playlists
 
-Library > Playlists lists saved playlists with song counts. Tap New Playlist and type a name, or use Add to Playlist from a playing song or a displayed album, artist, or genre group; choose a playlist in the picker. Tap a playlist to see its ordered songs, Play and Shuffle buttons, and its menu. Tap a song to play it, hold a song to remove that entry, or use the menu to Edit Name, Export to SD as M3U, or Delete Playlist after confirmation; deleting a playlist leaves music files alone. Settings > Library > Import Playlists searches the card for .m3u and .m3u8 files and imports recognized library tracks, keeping a separately named copy when a same-name list differs. Failed creation, additions, removals and imports report an error; failed creation keeps the keyboard and entered name open so you can retry.
+Library > Playlists lists saved playlists with song counts. Tap New Playlist and type a name, or use Add to Playlist from a playing song or a displayed album, artist, or genre group; choose a playlist in the picker. Tap a playlist to see its ordered songs, Play and Shuffle buttons, and its menu. Tap a song to start at that entry in the playlist's order, including a playlist that mixes ordinary files with CUE or image tracks. Hold a song to remove it, or use the menu to Edit Name, Export to SD as M3U, or Delete Playlist after confirmation; deleting a playlist leaves music files alone. Settings > Library > Import Playlists searches the card for .m3u and .m3u8 files and imports recognized library tracks, keeping a separately named copy when a same-name list differs. Failed creation, additions, removals and imports report an error; failed creation keeps the keyboard and entered name open so you can retry. Checking the stock playlist list for changes can skip the write lock when nothing needs syncing.
 
 <table>
 <tr>
@@ -245,15 +245,17 @@ Library > Books lists indexed .m4b audiobooks separately from music, with author
 
 ### Browse Files
 
-Library > Folders opens the microSD card as folders and files. Tap a folder to descend, the header Back control to ascend, or a supported file to request playback. Tapping a .cue sheet or an indexed SACD .iso starts its indexed tracks in track order. A file must already be in the library database: an unindexed selection reports "Not in library", and ordinary file playback uses the all-songs queue rather than a folder-only queue.
+Library > Folders opens the microSD card as folders and files. Tap a folder to descend, the header Back control to ascend, or a supported file to request playback. Tapping a .cue sheet or an indexed SACD .iso starts its indexed tracks in track order. On V2.28, V2.40 and V2.57, Folders uses the stock folder order when it can verify the listing. An early tap on an audio file can wait for that check. A confirmed stock slot starts the folder queue at the chosen track and can play a supported file without an index entry. If the listing cannot be verified, an indexed selection can play by itself. On V2.57, Play All starts the current folder and also works with Shuffle.
+
+On V2.09 and V2.73, ordinary files in Folders need a library entry and play through the all-songs queue. The stock folder command's separate 511-byte limit is listed under [Limits](#limits).
 
 ## Make it yours
 
 ### Settings
 
-Settings has eight pages in display order: Playback, Audio, Network, Display, Library, Controls, Battery & Power, and Device. From Home, swipe left to Apps and tap Settings. Choose a page to reach its rows. Some rows open a picker or further controls. Short section headings inside longer pages are labels, not buttons. Scroll the pages by swiping; Settings does not use rim scrolling. Each page remembers its scroll position, choice pickers reveal the current selection, and setting shortcuts reveal the relevant row. Changing Outdoor Mode returns to its setting.
+Settings has eight pages in display order: Playback, Audio, Network, Display, Library, Controls, Battery & Power, and Device. From Home, swipe left to Apps and tap Settings. Choose a page to reach its rows. Some rows open a picker or further controls. Short section headings inside longer pages are labels, not buttons. Drag the rows to scroll Settings. Supported lists track your finger, coast after a flick and ease back at the ends. With Animations off, lists settle immediately on release. Each page remembers its scroll position, choice pickers reveal the current selection, and setting shortcuts reveal the relevant row. Changing Outdoor Mode returns to its setting.
 
-Switches sit on their rows. Tap a choice row to open its detail and use the arrows or choice list; sliders can be dragged. Equalizer and Saver Style open lists of choices. Most rows have no help line, with a few short hints such as Gain and ReplayGain. Actions such as Restart, Reset, and updates ask for confirmation where a change will be made. Firmware-specific controls explain when unavailable.
+Switches sit on their rows and sliders can be dragged. Tap a choice row to open its list, with the current value ticked. Now Playing and Album View switch directly on their rows. DAC Filter uses left and right arrows and shows the selected filter's full name. Most rows have no help line, with a few short hints such as Gain and ReplayGain. If the player refuses a choice such as Play Mode or ReplayGain, the picker keeps the old value. Actions such as Restart, Reset, and updates ask for confirmation where a change will be made. Firmware-specific controls explain when unavailable.
 
 The tables show diskOS's defaults. Artists, Play Through Folders, Automatic Time, Charging Limit, Screen Rotation, and volume-key actions initially follow the saved stock-player values. Play Mode, Resume Playback, Gapless, Max Volume, and Balance keep the player's existing state at startup until a diskOS choice is saved.
 
@@ -265,14 +267,14 @@ The tables show diskOS's defaults. Artists, Play Through Folders, Automatic Time
 |---|---|
 | Play Mode | Sequential by default; choose Shuffle, Repeat One, Repeat All, or Single. |
 | Resume Playback | Off by default; Position resumes the spot, Song reopens the last track. |
-| Play Through Folders | Off by default; asks the supported stock player to continue to the next group. Available on V2.28, V2.40, and V2.57. |
+| Play Through Folders | Off by default; asks the supported stock player to continue to the next group. Available on V2.28, V2.40, V2.57, and V2.73. |
 
 #### Bedtime
 
 | Row | Action and default |
 |---|---|
 | Sleep Timer | Off by default; choose 15, 30, 45, 60, or 90 minutes. Resets on restart. |
-| When Sleep Ends | Pause by default; V2.57 can instead request Shut down. |
+| When Sleep Ends | Pause by default; V2.57 and V2.73 can instead request Shut down. |
 
 ### Settings: Audio
 
@@ -290,8 +292,8 @@ Audio controls equalization, DAC options and output limits. SPDIF Output is avai
 | Row | Action and default |
 |---|---|
 | Gain | Off (Low) by default; switch On for High gain for demanding headphones. Unknown firmware says "Not on this firmware". |
-| DAC Filter | Slow LL by default; choose Fast LL, Slow PC, Fast PC, NOS, or Wideband. |
-| ReplayGain | Off by default; choose Track or Album leveling. |
+| DAC Filter | Slow LL by default. Use the arrows to step through filters and read the full name below the selection. |
+| ReplayGain | Off by default. Choose Track or Album leveling. On V2.57 each sends its corresponding mode to the stock player. |
 | DRE | On by default; switch the player's Dynamic Range Enhancement on or off. |
 | Gapless | Follows the stock setting until you choose here; switch gapless playback on or off. |
 
@@ -299,7 +301,7 @@ Audio controls equalization, DAC options and output limits. SPDIF Output is avai
 
 | Row | Action and default |
 |---|---|
-| Max Volume | 120 by default; drag the cap from 10 to 120. |
+| Max Volume | Displays 120 by default. Drag from 10 to 120 to set the local cap. When the player reports a local level above a newly set cap, diskOS asks it to lower the level. On V2.09 and V2.28, without a saved cap or a maximum reported by the player, the dial cannot increase above the last reported level. |
 | Balance | Centered at 0 by default; drag from -10 left to +10 right. |
 
 ### Settings: Network
@@ -308,12 +310,12 @@ Switch a radio on its row, tap the row to open it, rescan, and tap a listed devi
 
 | Row | Action and default |
 |---|---|
-| Wi-Fi | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, connection, and saved-network details. |
-| Bluetooth | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, pairing, connection, and device details. |
+| Wi-Fi | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, connection, and saved-network details. A failed typed password can offer **Try again**. |
+| Bluetooth | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, pairing, connection, and device details. Paired devices appear first. |
 | Bluetooth Codec | SBC by default; V2.57 offers AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
 | Device name | The Disc's network name (letters, digits and hyphens, up to 32 characters, starting and ending with a letter or digit) and the name Beam shows to receivers. Applies after a restart; needs a full flash of 1.2.2 or later. Reset this name returns to the stock default. |
 | Bluetooth name | The name other Bluetooth devices see (printable ASCII, up to 32 characters and nine words). Reset this name returns to SNOWSKY DISC. A pending change applies when Bluetooth is available. |
-| Audio Source | Open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40 and V2.57), USB DAC, or USB Storage. Local Playback is the usual music mode. |
+| Audio Source | On V2.73, Audio Source switching is unavailable, including Bluetooth Receiving, USB DAC and USB Storage. On other supported firmware, open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40 and V2.57), USB DAC, or USB Storage. Local Playback is the usual music mode. |
 
 ### Settings: Display
 
@@ -325,15 +327,15 @@ Display controls appearance and idle behavior. Changing theme or text size redra
 |---|---|
 | Brightness | 40% by default; drag from 10% to 100%. Outdoor Mode holds full brightness. |
 | Font Size | Medium by default; Small and Large affect list and body text, not clocks and titles. |
-| Screen Rotation | Normal by default; 90, 180, or 270 degrees with a keep or revert prompt on V2.57. |
+| Screen Rotation | Normal by default; 90, 180, or 270 degrees with a keep or revert prompt on V2.57 and V2.73. |
 | Outdoor Mode | Off by default; light screens and full brightness. |
 
 #### Appearance
 
 | Row | Action and default |
 |---|---|
-| Theme | halo by default; open the list of eight themes. |
-| Appearance | Dark by default; choose Dark or Light. |
+| Theme | halo by default. Open the eight built-in themes and any themes listed from the card. |
+| Appearance | Dark by default. Choose Dark, Light, or Auto. With Outdoor Mode off, Auto uses Light from 07:00 up to 19:00 local time and Dark otherwise, as determined at UI start or restart. It uses the last Auto palette when the clock is unavailable. |
 | Accent Colour | Choose cover-derived color or a fixed color. |
 | Animations | On by default; switch screen transitions on or off. |
 
@@ -341,7 +343,7 @@ Display controls appearance and idle behavior. Changing theme or text size redra
 
 | Row | Action and default |
 |---|---|
-| Now Playing | Cover by default; choose Cover or spinning Vinyl art. |
+| Now Playing | Cover by default. Switch between Cover and spinning Vinyl art on the row. |
 | Weather on Home | On by default; Off hides passive weather and skips startup and periodic background fetches. |
 
 #### Screensaver
@@ -360,7 +362,7 @@ Display controls appearance and idle behavior. Changing theme or text size redra
 |---|---|
 | Artists | By Artist by default, where featured artists ("feat.", "ft.", "featuring") get their own entry; By Album Artist uses album-artist tags as written. Unsupported firmware says "Not on this firmware". |
 | Track Numbers | Off by default; show numbers in album song lists. |
-| Album View | List by default; choose List or Cover Flow for Albums. |
+| Album View | List by default. Switch between List and Cover Flow on the row. |
 
 #### Artwork and lyrics
 
@@ -383,9 +385,9 @@ Display controls appearance and idle behavior. Changing theme or text size redra
 | Row | Action and default |
 |---|---|
 | Quick Settings | Open the tile picker and optional playback-control row. Choose up to six tiles, or five with playback controls; the picker shows the selected count and available capacity. Beam starts hidden. |
-| Vol Keys: Press | Adjust Volume by default; on V2.57 a single press can instead Switch Track. |
-| Vol Keys: Double Press | Adjust Volume by default; on V2.57 a double press can instead Switch Track. |
-| Vol Keys: Long Press | Adjust Volume by default; on V2.57 a hold can instead Switch Track. |
+| Vol Keys: Press | Adjust Volume by default; on V2.57 and V2.73 a single press can instead Switch Track. |
+| Vol Keys: Double Press | Adjust Volume by default; on V2.57 and V2.73 a double press can instead Switch Track. |
+| Vol Keys: Long Press | Adjust Volume by default; on V2.57 and V2.73 a hold can instead Switch Track. |
 | Back-swipe | 60 pixels by default; drag from 30 to 120 pixels to change the needed travel. |
 
 ### Settings: Battery & Power
@@ -396,7 +398,7 @@ Low-battery notices warn at 10% or below and 5% or below. Each warning rearms af
 to 12% or 7%, respectively; starting at 4% shows the 5% warning rather than both.
 A full-battery notice announces 100% after charging has been observed.
 
-On V2.40 and V2.57, a valid 0% reading while not charging shows "Battery empty" and starts
+On V2.40, V2.57 and V2.73, a valid 0% reading while not charging shows "Battery empty" and starts
 a 30-second countdown. Turn off now skips the countdown, rereads the battery state, and
 follows the same playback-stop, card-drain and flush checks. Detected charging, a reading
 above 0%, or unavailable battery or charging evidence cancels the countdown. If the checks
@@ -407,8 +409,9 @@ firmware gets notices without diskOS's empty-battery shutdown.
 
 | Row | Action and default |
 |---|---|
-| Charging Limit | Off by default; V2.57 can request the stock charging optimization, around 80%. |
-| Idle Power-off | Off by default; V2.57 offers 5, 10, 30, 60, 90, or 120 minutes without playback or input. |
+| Charging Limit | Off by default; V2.57 and V2.73 can request the stock charging optimization, around 80%. |
+| Idle Power-off | Off by default; V2.57 and V2.73 offer 5, 10, 30, 60, 90, or 120 minutes without playback or input. |
+| Shut down | On V2.57 and V2.73, confirm to close SD writes and turn off the Disc. |
 
 ### Settings: Device
 
@@ -416,7 +419,7 @@ firmware gets notices without diskOS's empty-battery shutdown.
 
 | Row | Action and default |
 |---|---|
-| Language | English by default; choose Simplified Chinese, Traditional Chinese, Japanese, Korean, Spanish, Portuguese, Italian, German, French, or Russian. Missing translated strings fall back to English. |
+| Language | English by default; choose Simplified Chinese, Traditional Chinese, Japanese, Korean, Spanish, Portuguese, Italian, German, French, Russian, or Polish (Polski). Translations cover Settings, including Screen Rotation, as well as theme picker text and notices such as Closing SD card. Missing translated strings fall back to English. |
 | Automatic Time | On by default; network time takes effect after the next restart and Wi-Fi connection. |
 | Set Date & Time | Open the controls to set the clock by hand. |
 | Time Zone | Automatic by default; open the list to choose a time zone. |
@@ -426,7 +429,7 @@ firmware gets notices without diskOS's empty-battery shutdown.
 
 | Row | Action and default |
 |---|---|
-| Default UI | diskOS by default; choose Stock for future normal boots. |
+| Default UI | diskOS by default; choose Stock for future normal boots. If the change fails, diskOS reports it and attempts to restore the previous choice. If the save cannot be confirmed, diskOS reports that separately. |
 
 #### Information
 
@@ -439,7 +442,7 @@ firmware gets notices without diskOS's empty-battery shutdown.
 | Row | Action and default |
 |---|---|
 | Allow diskOS Updates | On by default when the installed image includes an update key; Off blocks download and staging, but a release check remains possible. |
-| Automatic Update Checks | Off by default; when on, the Disc looks for a new release now and then over Wi-Fi and shows a one-time notice and a dot on the Update diskOS row. It never downloads or installs without your tap. |
+| Automatic Update Checks | Off by default; when on, the Disc looks for a new release now and then over Wi-Fi and shows a one-time notice and a dot on the Update diskOS row. Checks and notices can run while Local Playback is confirmed paused. Download and install still need your tap. |
 | Update diskOS | Check for a later signed diskOS app update over Wi-Fi, then confirm download and restart. |
 | Stock Update Guide | Find a stock-style update filename and explain the stock route; diskOS does not run it. |
 
@@ -447,13 +450,15 @@ firmware gets notices without diskOS's empty-battery shutdown.
 
 | Row | Action and default |
 |---|---|
-| Restart | Confirm a restart; a busy card or failed flush can leave the device running with an error. |
+| Restart | Confirm a restart. The prompt fits its text. If the card cannot be closed, the Disc stays on and shows the reason. |
 | Reset diskOS Settings | Confirm reset of diskOS appearance and behavior choices, both Disc names and paired-device nicknames; music, pairings, Wi-Fi, Bluetooth, Last.fm, EQ, and audio settings remain. A new reset restarts partly completed work from defaults. If Bluetooth is off, settings reset completes and nickname clearing waits until Bluetooth is turned on; the dialog explains the wait. |
 | Debug Mode | Off by default; enable temporary SSH over Wi-Fi with a new shown password. |
 
 ### Eight themes
 
-Display > Theme has eight built-in themes; each also has a Dark and Light appearance. Tap a theme name to apply it and use Appearance to switch its variant. The theme changes fonts, colors, and layouts, while the available music and settings actions stay the same. The Now Playing screenshots above show the most visible layout differences.
+Display > Theme has eight built-in themes in the .disktheme format, each with its own layout and Dark and Light palettes. Tap a theme to open its details. Use Preview to see it and Apply to switch. Use Appearance to choose the palette.
+
+To add a theme, put its .disktheme file in Themes on the SD card. The picker lists up to 64 card themes separately from the built-ins. When diskOS sees a writable mounted card it can create Themes/Starter.disktheme, keeping existing files. Selecting a missing or invalid entry in the theme picker explains the problem. If the saved card theme is missing or invalid at startup, diskOS uses Halo and retains the saved choice. Theme files can include embedded PNGs within the format's limits for image slots in supported layouts.
 
 Chinese, Japanese, and Korean names and titles use the stock font fallback across themes and text sizes. Gurmukhi, Devanagari, Urdu and Hebrew names use embedded Noto faces: Gurmukhi and Devanagari are shaped correctly, and Urdu and Hebrew read right to left. Zine and something retain their title faces for Latin-1 accented letters; zine also covers Cyrillic U+0400-U+045F in its own face. Theme case styling handles Latin-1, Latin Extended-A, and Cyrillic U+0400-U+045F letter pairs.
 
@@ -466,7 +471,9 @@ Chinese, Japanese, and Korean names and titles use the stock font fallback acros
 | bauhaus | Bold capitals, geometric row bullets with press feedback, artwork in the left half of Now Playing, and a separate queue-position line. |
 | blueprint | Figure numbers, row crosshairs, dimension marks, and cover crop marks. |
 | stone | Uneven pebble controls, a split clock, and a fading progress arc. |
-| zine | Taped headers, pressed-row underlines, typewriter text, and cut-out clock digits. |
+| zine | Taped headers, pressed-row underlines, typewriter text, cut-out clock digits, and a highlighter-style playback strip. |
+
+diskOS adjusts theme glyphs to fit Home capsules and pressed rows. Full-screen artwork stays visible through the closing fade. Shared dialogs adjust action-label contrast, and page titles wrap at whole words where the script allows it.
 
 <table>
 <tr>
@@ -479,15 +486,15 @@ Chinese, Japanese, and Korean names and titles use the stock font fallback acros
 
 ### Wi-Fi and Bluetooth
 
-On Wi-Fi, use the switch to enable the radio, tap Rescan to refresh the list, tap a network to connect, and enter a password when asked. Tap a connected or saved network for its information and Forget action. Bluetooth offers its own switch and Rescan; tap a found device to pair or connect, and open a paired device's details for Connect when disconnected, Disconnect when connected, Use for audio, Rename or Forget This Device. Details load in the background with Checking or Unknown shown while information is unavailable. Connection failures identify the step that failed. The selected codec depends on what both the firmware and headphones support. Open a paired device's details and tap Rename to give it a nickname on the Disc (Use original name restores it). Nicknames use printable ASCII, up to 32 characters and nine words. Nicknames are stored on the Disc; the remote device's own name is unchanged.
+On Wi-Fi, use the switch to enable the radio, tap Rescan to refresh the list, tap a network to connect, and enter a password when asked. Tap a connected or saved network for its information and Forget action. Bluetooth offers its own switch and Rescan; tap a found device to pair or connect, and open a paired device's details for Connect when disconnected, Disconnect when connected, Use for audio, Rename or Forget This Device. Details load in the background with Checking or Unknown shown while information is unavailable. Connection failures identify the step that failed. The selected codec depends on what both the firmware and headphones support. Open a paired device's details and tap Rename to give it a nickname on the Disc (Use original name restores it). Nicknames use printable ASCII, up to 32 characters and nine words. Nicknames are stored on the Disc; the remote device's own name is unchanged. Paired devices appear before newly discovered devices, which are merged into the list as they are found. After Disconnect, diskOS checks the connection again even if the disconnect helper times out. The checkmark updates when the check returns a connection state.
 
-Wi-Fi allows up to 75 seconds for a connection. Network details refresh as it completes; IP and router values appear only when the connection is ready.
+Wi-Fi allows up to 75 seconds for a connection. Network details refresh as it completes; IP and router values appear only when the connection is ready. If a typed password fails, **Try again** opens a new password entry for that network. A scan can wait for late results and retry, keeping the previous list if it fails. When a reconnect or roam leaves the previous address lease unavailable, Wi-Fi can request a new address.
 
 ### Apps, Last.fm, and weather
 
 Swipe left from Home to Apps, then tap Last.fm, Settings, or an installed external app. An external app takes over the screen and touch input while it runs; its behavior depends on that app. Last.fm setup shows a QR code for entering your own API key and secret on a phone, then a second authorization step; after connection, toggle Scrobbling or tap Disconnect. Failed account or session setting saves are retried. Cast listening can scrobble; AirPlay sending and receiving do not. It is Off until you set it up; the setup page uses plain HTTP on your local Wi-Fi.
 
-With Weather on Home enabled, tap the glance to open Weather. "Weather unavailable" is tappable too, so you can set the location before a reading is available. In Weather, choose a location manually or request automatic location. Weather shows when it last updated, and Refresh asks for a new reading. A failed or invalid reading keeps the last good one. Weather depends on Wi-Fi and the remote service, and starts no new fetch while it is off.
+With Weather on Home enabled, tap the glance to open Weather. "Weather unavailable" is tappable too, so you can set the location before a reading is available. In Weather, choose a location manually or request automatic location. Weather shows when it last updated, and Refresh asks for a new reading. A failed or invalid reading keeps the last good one. When connected, Weather retries with increasing delays. Waking the screen can trigger one refresh if the last reading is more than ten minutes old. Weather depends on Wi-Fi and the remote service, and starts no new fetch while it is off.
 
 <table>
 <tr>
@@ -500,19 +507,23 @@ With Weather on Home enabled, tap the glance to open Weather. "Weather unavailab
 
 ### Updates, startup, and power
 
-1.2.2 users can install the signed 1.2.3 app update over Wi-Fi from Settings > Device >
-Update diskOS if updates are allowed. It includes the matching cover helper and delivers
-the 1.2.3 UI changes without a full flash. Fresh installs and older versions use the installer.
+On diskOS 1.2.3 with stock firmware V2.57 or older, the signed 1.3.0 app update is available over Wi-Fi.
+Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
+Fresh installs, V2.73 Discs and older versions use the installer.
 App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The boot-log correction and newer image minimum come with a full flash using the 1.2.3 installer.
+The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer.
 The network name hook, per-flash identity and boot-script update-retention fix introduced in
 1.2.2 require a full flash with 1.2.2 or later; see the [1.2.2 release notes](RELEASE_NOTES_1.2.2.md).
 A download shows a progress bar with a percentage and a Cancel button, then Verifying and Saving.
-With Automatic Update Checks on, a new release is announced once; downloading still needs your tap.
+With Automatic Update Checks on, a new release is announced once. A check and its notice can run while Local Playback is confirmed paused. Downloading still needs your tap.
 The release installer includes the diskOS release key by default; untick "Allow diskOS
 updates over Wi-Fi" when flashing to omit it.
 After restarting into a trial, playback can keep the update automatically. Otherwise, choose
 Keep or Go back when asked. An update that fails its startup or health checks rolls back automatically.
+When the boot hook leaves a rollback record, the updated UI can show a one-time notice with
+the reason and the running version. With the updated boot hook, only verified crash loops
+are recorded as rejected. A staged duplicate cannot start a trial of the rolled-back build
+on that boot. These boot-side rules require a full flash of an image with the updated hook.
 Allow diskOS Updates can stop downloads on the Disc. Turning it off with a staged update offers
 Discard or Cancel. An install without a key reports that updates are unsupported.
 
@@ -520,18 +531,27 @@ At startup, a light splits into two spectra across the disc, the diskOS wordmark
 in the hub, and the hub opens to reveal the interface. The animation lasts about 2.4 seconds
 and its glow follows the current theme's accent. The wordmark uses Archivo, matching the
 website and installer.
+A lost touch cancels its active seek, Back swipe, or volume drag.
 
 The stock player handles the physical power button: one press blanks the display and another restores it. Touch wakes diskOS idle dimming or Screen Off, but a panel put to sleep by the stock player needs the power button. On V2.57, one power-button press also wakes diskOS Screen Off. Button wake restores your diskOS brightness.
 
-When the sleep timer shuts the Disc down, or it powers off after being idle, with the screen on, the screen closes into the disc. A light travels once round the ring while the card is saved safely, and the screen fades to black when done. If saving cannot finish, the screen comes back. When the player announces a power-key shutdown, diskOS stops new card work, stops cover helpers and image previews, and attempts to drain and flush pending work before the player turns off. It joins a shutdown already in progress. It cannot guarantee flushing finishes before stock shutdown. If the player restarts, card access resumes and the library is checked again. Announcement behavior on every older firmware remains unverified. The charging icon follows the stock player's charging report and disappears when full; idle power-off does not run while charging, with AirPlay Receiving or Bluetooth Receiving selected, or using USB DAC or USB Storage. These idle holds do not cancel an explicit sleep-timer shutdown.
+Use Settings > Device > Restart to confirm a restart. On V2.57 and V2.73, use Settings > Battery & Power > Shut down to confirm a power-off. Both actions drain and flush pending writes and check that a writable card has been remounted read-only before proceeding. A busy card or timeout can cancel the action. If the card is in USB Storage, eject it on your computer and leave USB Storage first.
 
-The physical play/pause button controls local playback through the stock player. While beaming on V2.57, it pauses and resumes the Cast or AirPlay receiver when the key reader is available; other firmware keeps its previous key behavior. The Volume Up and Volume Down keys adjust volume by default, or switch tracks according to the V2.57 Vol Keys settings. The separate Screensaver, Screen Off, Sleep Timer, and Idle Power-off choices control later idle behavior. For USB Storage, eject the card safely on the computer before changing modes; diskOS can refuse the switch when card ownership is uncertain.
+On V2.57, a shutdown requested by the sleep timer or idle power-off shows the closing animation if the screen is lit. When the player announces a power-key shutdown, diskOS stops new card work, stops cover helpers and image previews, and attempts to drain and flush pending work before the player turns off. It joins a shutdown already in progress. It cannot guarantee flushing finishes before stock shutdown. If the player restarts, card access resumes and the library is checked again. This path depends on the firmware sending the shutdown announcement. The charging icon follows the stock player's charging report and disappears when full; idle power-off does not run while charging, with AirPlay Receiving or Bluetooth Receiving selected, or using USB DAC or USB Storage. These idle holds do not cancel an explicit sleep-timer shutdown.
+
+The physical play/pause button controls local playback through the stock player. While beaming on V2.57, it pauses and resumes the Cast or AirPlay receiver when the key reader is available; other firmware keeps its previous key behavior. The Volume Up and Volume Down keys adjust volume by default, or switch tracks according to the Vol Keys settings on V2.57 and V2.73. The separate Screensaver, Screen Off, Sleep Timer, and Idle Power-off choices control later idle behavior. For USB Storage, eject the card safely on the computer before changing modes; diskOS can refuse the switch when card ownership is uncertain.
 
 ### Limits
 
 The scanner indexes common music formats and also recognizes AAC, OGG, OPUS, APE, AIFF/AIF, WMA, DSF,
 DFF, DTS, external CUE sheets, and SACD ISO tracks; indexing a format does not ensure the stock
-player can play it. V2.09 playlist and book playback may fail.
+player can play it. V2.09 playlist and book playback may fail. The scanner maps supported
+numeric ID3 genres to names and uses ID3v1 genre as a fallback when the MP3 has no usable
+ID3v2 metadata. It uses a numeric MP4 genre
+when the text genre is absent and joins repeated Vorbis genre fields for genre browsing.
+
+On V2.40 and V2.57, diskOS requests UTF-8 filenames when it mounts a FAT32 card at cold boot.
+If the mount rejects the option as invalid, diskOS retries with the default character set.
 
 diskOS carries complete absolute track paths of up to 1023 bytes through the library,
 playback display, lyrics, Song Info, playlists, artwork and Beam, including audiobook resume
@@ -552,4 +572,6 @@ If Wi-Fi is off, turn it on in Settings > Network > Wi-Fi; if it shows no IP, re
 Beam: Cast and AirPlay receivers must be on the same Wi-Fi and may not appear on guest networks. Format limits are listed under Beam. Cast control messages are encrypted, but the Disc does not check the receiver's identity. Music and artwork are sent over plain HTTP on your local network. Use a network you trust.
 ### Safety and stock UI
 
-Settings > Device > Default UI > Stock makes the stock interface the normal boot choice. To use the other interface for one boot, hold Volume Up from power-on until it appears; keep holding long enough for the switch to register. Both choices leave the diskOS image installed. To remove that image, the desktop installer restores a validated saved stock image or rebuilds one using **Get firmware** or **Browse...**. See [restore and recovery](INSTALL.md#restore-stock-and-recover) and [Get firmware](INSTALL.md#get-firmware).
+Settings > Device > Startup > Default UI > Stock makes the stock interface the normal boot choice. To use the other interface for one boot, hold Volume Up from power-on until it appears; keep holding long enough for the switch to register. Both choices leave the diskOS image installed. To remove that image, the desktop installer restores a validated saved stock image or rebuilds one using **Get firmware** or **Browse...**. See [restore and recovery](INSTALL.md#restore-stock-and-recover) and [Get firmware](INSTALL.md#get-firmware).
+
+With the updated boot supervisor in the flashed image, a ready diskOS boot can restart the player independently and retry the verified flashed UI if it exits early. Stock can take over if verification fails or the UI keeps failing. A deliberate Stock boot uses stock recovery. A full flash installs the supervisor and [boot repair](INSTALL.md#restore-stock-and-recover).

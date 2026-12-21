@@ -14,7 +14,7 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <linux/fb.h>
-#include "lvgl/src/drivers/evdev/lv_evdev.h"
+#include "disc_touch.h"
 
 /* The panel is mounted 180 degrees turned; we render upright into LVGL draw buffers and copy each dirty area into the
    visible fb page through ctl_blit (180 by default; stock's Screen rotation can turn it 0/90/180/270). */
@@ -56,14 +56,13 @@ static void fbpan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *p
     lv_display_flush_ready(disp);
 }
 
-/* Touch follows the picture: the evdev swap + calibration is the inverse of the frame's rotation (controls.c). */
+/* Touch follows the picture: the touch reader's swap + calibration is the inverse of the frame's rotation (controls.c). */
 static lv_indev_t *g_touch_indev;
 static void fbpan_touch_cal(void){
     if(!g_touch_indev) return;
     int swap, x0, y0, x1, y1;
     ctl_rot_touch_cal(ctl_rot_get(), lv_display_get_horizontal_resolution(lv_display_get_default()), &swap, &x0, &y0, &x1, &y1);
-    lv_evdev_set_swap_axes(g_touch_indev, swap != 0);
-    lv_evdev_set_calibration(g_touch_indev, x0, y0, x1, y1);
+    disc_touch_configure(g_touch_indev, swap != 0, x0, y0, x1, y1);
 }
 void fbpan_bind_touch(lv_indev_t *indev){ g_touch_indev = indev; fbpan_touch_cal(); }
 void fbpan_set_rotation(int v){

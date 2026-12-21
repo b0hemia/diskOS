@@ -23,12 +23,10 @@ machines - not just copies of the build host's dynamically-linked binaries.
   static glibc/liblzo2/libusb licensing in `../NOTICE.md` and the corresponding source
   in `../corresponding-source/`. `my_write6_dram.bin` and `disc_spl_lpddr3.bin` are
   device blobs, copied as-is.
-- `vendor/macos-*/` is produced on a Mac by **`vendor/setup-macos.sh`** (compiles
-  `usbboot` from `src/usbboot/usbboot.c` against Homebrew libusb, gathers
-  lzo-capable squashfs-tools, copies the device blobs, and runs `dylibbundler` so
-  each tool has its non-system libraries under `vendor/macos-<arch>/lib/` - no Homebrew at
-  runtime). `usbboot.c` uses libusb with host-specific branches, so
-  it builds on macOS as-is. Then `build/build-macos.sh` packages the app.
+- **`vendor/setup-macos.sh`** builds `usbboot`, `mksquashfs`, `unsquashfs` and
+  their bundled libraries for macOS 11.0. It copies the device blobs into
+  `vendor/macos-<arch>/` and puts the libraries in its `lib/` subdirectory.
+  Then `build/build-macos.sh` packages the app.
 
 ## Windows x86_64 (build-only, Windows 10+)
 
@@ -72,30 +70,36 @@ Redistribution also requires the MSYS2 package sources/notices described in
 
 ## Pinned macOS arm64 build inputs
 
-`vendor/setup-macos.sh` requires Homebrew squashfs 4.7.5, libusb 1.0.30,
-lzo 2.10, lz4 1.10.0, xz 5.8.4 and zstd 1.5.7_1 (Homebrew revision 1 of
-upstream zstd 1.5.7). It fails if a different version is installed.
-`dylibbundler` relocates exactly five non-system dylibs:
+`vendor/setup-macos.sh` checks the SHA-256 pins in the recipe before building
+lzo 2.10, xz 5.8.4, lz4 1.10.0, zstd 1.5.7, libusb 1.0.30 and
+squashfs-tools 4.7.5 with the Darwin patch from `corresponding-source/macos-arm64/`.
+It uses Xcode Command Line Tools in a clean environment, takes the SDK from
+`xcrun` and uses a compiler wrapper with `-mmacosx-version-min=11.0` and
+`-Werror=unguarded-availability`. It configures libusb with `ac_cv_func_pipe2=no`
+to keep it from importing `pipe2`, which was introduced in macOS 27.0.
+
+The recipe rewrites load paths with `install_name_tool` and bundles exactly
+five non-system dylibs:
 `libusb-1.0.0.dylib`, `liblzo2.2.dylib`, `liblz4.1.10.0.dylib`,
 `liblzma.5.dylib`, and `libzstd.1.5.7.dylib`. `build/stage-release.sh`
-rejects any extra or missing library. Source archives, the squashfs patch,
-formula snapshots, hashes, licenses and LGPL libusb relink instructions are
-in `corresponding-source/macos-arm64/README.md` and `licenses/README.md`.
+rejects extra or missing libraries when staging `vendor/macos-<arch>/`.
+For `--artifact` entries named `diskos-installer-macos-*.tar.gz`, it checks
+Mach-O minimum versions and imports of `_pipe2` and `_dup3`. Put the prebuilt
+app tarball in `build/release/` under that filename pattern and pass its
+basename with `--artifact`. Specify the other staging targets explicitly and
+omit the matching macOS target, which writes a source tarball over the app
+tarball. With no target arguments, the stager uses the host platform.
+
+Source archives, the squashfs patch, hashes, licenses and LGPL libusb relink
+instructions are in
+`corresponding-source/macos-arm64/README.md` and `licenses/README.md`.
 The Linux release uses static tools and has no `vendor/linux-x86_64/lib/` directory.
 
 ## macOS: Intel + Apple Silicon coverage
 
-`usbboot.c` and pyusb are portable; only the *build* is per-arch. Options:
-
-1. **Native per-arch (most robust):** run `build/build-macos.sh` on an Intel Mac
-   and on an Apple Silicon Mac to produce two binaries. Recommended.
-2. **Single file via Rosetta:** build **x86_64** only (on an Intel Mac, or with an
-   x86_64 Homebrew under `arch -x86_64`). The x86_64 app runs natively on Intel and
-   under Rosetta 2 on M-series (macOS offers to install Rosetta on first run).
-   One file covers both, at a small speed cost - fine for a flasher.
-3. **Universal2 (advanced):** build both arches, `lipo` the vendor tools into fat
-   binaries, and set `target_arch='universal2'` in the spec with a universal2
-   Python. One native file for both, most work.
+Run `vendor/setup-macos.sh` and `build/build-macos.sh` for each architecture.
+Both scripts select the architecture reported by `uname -m` (`arm64` or
+`x86_64`). Use matching native and Python inputs for each app build.
 
 ## Building portable usbboot (sketch)
 

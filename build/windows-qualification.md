@@ -58,7 +58,7 @@ against the packaged dependency inventory.
 
 ## Exact enabled-ZIP qualification
 
-Clone the candidate installer revision at version 1.2.3. In MSYS2 bash, from
+Clone the candidate installer revision at version 1.3.0. In MSYS2 bash, from
 the clone root, with the pinned packages already installed, run:
 
 ```sh
@@ -206,13 +206,13 @@ WINDOWS_FROZEN_DEPENDENCIES.md's Windows Tk load paths section.
 Stage the matching committed source via git archive and preserve the ZIP bytes.
 Rebuilding/repacking or sidecar changes require fresh ZIP qualification.
 Take both the full SOURCE_COMMIT and ZIP SHA256 from the same qualification
-record. Staging requires both and checks the resolved DISKOS_REF against that
-commit for all installer source changes, as well as verifying the ZIP hash.
+record. Set DISKOS_REF to an existing vMAJOR.MINOR.PATCH release tag. Staging
+checks that the tag resolves to the recorded commit and verifies the ZIP hash.
 Name every earlier artifact with --artifact; extra files, non-regular entries
 and missing artifacts fail, with or without an earlier SHA256SUMS:
 
 ```sh
-DISKOS_REF=<qualified-source-commit> bash build/stage-release.sh \
+DISKOS_REF=v1.2.3 bash build/stage-release.sh \
   --windows-zip /path/to/qualified.zip --windows-sha256 <recorded-zip-sha256> \
   --windows-source-commit <recorded-full-source-commit> \
   --artifact <authenticated-source-asset-already-in-build/release> \

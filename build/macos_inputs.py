@@ -54,7 +54,8 @@ def verify(root, lock, expected):
                      if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc'
                      and not p.is_relative_to(root / 'build/dist')}
     required |= {('repo', root / n) for n in ('LICENSE', 'NOTICE.md', 'README.md', 'SPL_SOURCE.md', 'requirements.txt',
-                                                    'docs/INSTALL.md', 'docs/MACOS_RECOVERY.txt')}
+                                                    'docs/INSTALL.md', 'docs/MACOS_RECOVERY.txt',
+                                                    'vendor/setup-macos.sh')}
     if not required <= recorded:
         raise ValueError('Input lock is incomplete: ' + str(sorted(str(p) for _, p in required - recorded)[:5]))
     return manifest

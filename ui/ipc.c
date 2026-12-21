@@ -16,11 +16,52 @@
 #include <mqueue.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <stdatomic.h>
+#ifdef DISKOS_TEST_OUTPUTS
+static _Atomic unsigned g_usb_notice;
+unsigned ipc_usb_notice_seq(void){ return atomic_load_explicit(&g_usb_notice, memory_order_relaxed); }
+#endif
 #include "jsmn.h"
 
 static mqd_t g_rx=(mqd_t)-1, g_tx=(mqd_t)-1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static track_state_t g_state;
+/* Beside g_state. Only the RX thread consumes or sets this count. */
+static _Atomic long g_rx_old_prefix;
+static long g_rx_startup_folder_prefix;
+static int g_folder_startup_unknown;   /* set before RX starts */
+static int g_player_max_vol = -1;   /* [g_mu] last a710 Max Volume, -1 = none received */
+/* The last route frame that reached THIS player selected this output mux: 1 = Bluetooth, 0 = another output,
+ * -1 = none yet this generation. The UI keeps its BT MAC across a partial route failure (route_analog), so only this
+ * says whether the player is really on Bluetooth (Max Volume, ipc_output_bt). [g_tx_mu] */
+static int g_out_mux = -1; static unsigned g_out_mux_gen;
+/* V2.73 0100 (mq_player 0x52f108) plays the UPnP/QPlay queue, not the local list, while the current work mode is DLNA
+ * (0x45e350 == 5). 0657000C0008 leaves it: the handler closes the current mode on the player's command thread
+ * (0x533208 -> 0x47a7b0) before selecting LOCALPLAYER, and /player is handled in order. So with the guard on, a local
+ * 0100 follows a 0657000C0008 sent to this player generation with no other 0657 and no non-local a607 since; else that
+ * 0657 is sent first, and the play is refused if it cannot be. Set once before ipc_start (main.c: V2.73 on). */
+static int g_dlna_guard;
+static _Atomic unsigned g_nonlocal_seq;   /* RX: a607 reported a mode other than 8 (LOCALPLAYER) */
+static struct {
+    unsigned gen, seq;
+    dev_t dev;
+    ino_t ino;
+    int valid;
+} g_local_asserted;   /* g_tx_mu */
+void ipc_set_dlna_local_guard(int on){ g_dlna_guard = on ? 1 : 0; }
+static uint64_t g_mux_revision;        /* g_tx_mu */
+static int g_fit_pending = -1;          /* g_tx_mu: last queued absolute level */
+static int g_fit_mux = -1;              /* exact mux value */
+static struct {
+    uint64_t outstanding, discard, next_ms;
+    int wanted;
+} g_fit_read;                           /* g_tx_mu */
+
+static void fit_cancel_read_locked(void){
+    g_fit_read.wanted = 0;
+    g_fit_read.discard = g_fit_read.outstanding;
+    g_fit_read.next_ms = 0;
+}
 
 /* ---- player-restart recovery ---------------------------
  * The stock player can unlink+recreate /ui and /player on restart, orphaning any
@@ -60,6 +101,7 @@ static int g_a2_report_unloaded; /* [g_recov_mu] g_a2_report had a present but e
 /* Main-thread send evidence only; no command or player-state mutation. */
 static unsigned g_resume_toggle, g_resume_after_report;
 static int g_confirmed;         /* [g_recov_mu] accepted a2 state report this generation */
+static int g_confirmed_after_prefix;  /* [g_recov_mu] report beyond the queue prefix at reattach */
 static uint64_t g_mode_change_sequence; /* [g_recov_mu] durable departures */
 static uint64_t g_arm_next, g_arm_request, g_arm_ack, g_arm_sequence; /* [g_recov_mu] */
 static uint64_t g_source_sequence; /* [g_recov_mu] accepted source reports this generation */
@@ -72,7 +114,13 @@ static int g_player_mode = -1;   /* [g_recov_mu] last a607 external-mode announc
                                   * CHANGE. Readiness is established by the a2 probe + settle (main.c); when an a607
                                   * does arrive here, mode==8 is a valid "LOCALPLAYER set" confirmation.
                                   * Reset to -1 on /ui reopen (new player generation). See ipc_player_mode(). */
+static int g_player_mode_fresh;   /* [g_recov_mu] last a607 was outside the queued prefix */
 static dev_t g_tx_dev = 0;  static ino_t g_tx_ino = 0;   /* [g_tx_mu] identity of /player g_tx sends to */
+/* [g_tx_mu] The /player that belongs to RX player generation g_tx_bound_gen, bound only by ipc_start and rx_do_reopen
+ * (bind_player_locked, with the RX descriptor still the named /ui). After a player restart TX can reopen the NEW
+ * /player on its own (a full dead queue, ipc_send_wire_locked) up to one health check (30 s) before RX reattaches; a
+ * 0715 level is only sent to the bound queue, never to a player whose cap and report RX has not seen yet. */
+static dev_t g_tx_bound_dev; static ino_t g_tx_bound_ino; static unsigned g_tx_bound_gen; static int g_tx_bound;
 static int g_tx_stale    = 0;   /* [g_tx_mu] health -> sender: /player recreated, drop g_tx */
 static int g_thread_started = 0;         /* idempotency for ipc_start (NOT g_rx, which recovery swaps) */
 
@@ -81,6 +129,24 @@ static int mq_identity(mqd_t q, dev_t *dev, ino_t *ino){
     struct stat s;
     if(q==(mqd_t)-1 || fstat((int)q, &s) != 0) return -1;
     *dev = s.st_dev; *ino = s.st_ino; return 0;
+}
+static int bound_player_locked(unsigned generation){
+    return g_tx_bound && g_tx_bound_gen == generation &&
+           g_tx != (mqd_t)-1 && (g_tx_dev || g_tx_ino) &&
+           g_tx_dev == g_tx_bound_dev && g_tx_ino == g_tx_bound_ino;
+}
+static void bind_player_locked(mqd_t rx, mqd_t player, unsigned generation){
+    dev_t rxdev, nameddev;
+    ino_t rxino, namedino;
+    mqd_t named = mq_open("/ui", O_RDONLY | O_NONBLOCK);
+
+    g_tx_bound_gen = generation;
+    g_tx_bound = named != (mqd_t)-1 &&
+                 mq_identity(rx, &rxdev, &rxino) == 0 &&
+                 mq_identity(named, &nameddev, &namedino) == 0 &&
+                 rxdev == nameddev && rxino == namedino &&
+                 mq_identity(player, &g_tx_bound_dev, &g_tx_bound_ino) == 0;
+    if(named != (mqd_t)-1) mq_close(named);
 }
 
 /* ---- helpers ---- */
@@ -135,6 +201,9 @@ static long tok_long(const char*js, jsmntok_t*t){
 static int tok_bool(const char*js, jsmntok_t*t){
     char b[8]; copy_tok(js,t,b,sizeof b); return (b[0]=='t'||b[0]=='1'||b[0]=='T');
 }
+/* V2.73 a202 layout selected at startup (ipc_set_a2_library); unescape() decodes its \b and \f. */
+static int g_a2_library;
+
 /* JSON string unescape (handles \" \\ \/ \n \t \r and \uXXXX -> UTF-8 BMP).
  * Returns the decoded length on success, or -1 if the input did not fit dst
  * (truncated). A silently-truncated path can alias a DIFFERENT real file, so
@@ -151,7 +220,9 @@ static int unescape(const char*s,int n,char*dst,int dstsz){
                 if(cp<0x80) dst[o++]=cp;
                 else if(cp<0x800){ dst[o++]=0xC0|(cp>>6); dst[o++]=0x80|(cp&0x3F); }
                 else { dst[o++]=0xE0|(cp>>12); dst[o++]=0x80|((cp>>6)&0x3F); dst[o++]=0x80|(cp&0x3F); }
-            } else dst[o++]=c; /* \" \\ \/ and others -> literal */
+            } else if(g_a2_library && c=='b') dst[o++]='\b';
+            else if(g_a2_library && c=='f') dst[o++]='\f';
+            else dst[o++]=c; /* \" \\ \/ and others -> literal */
         } else dst[o++]=s[i];
     }
     dst[o]=0;
@@ -177,8 +248,10 @@ static void clear_track(void){
     g_state.is_cue_valid=g_state.is_sacd_valid=0;
     g_state.song_id_raw=g_state.pos_id_raw=0;
     g_title_frozen=g_title_stock=0; g_stock_title[0]=0;
+    g_state.title_is_filename=0; g_state.filename_title[0]=0;
     g_state.have_track=0; g_state.path_unavailable=0;
     g_state.title[0]=0; g_state.artist[0]=0; g_state.album[0]=0; g_state.path[0]=0;
+    g_state.work_mode[0]=0;
     g_state.duration_ms=0; g_state.position_ms=0; g_state.pos_id=0;
     g_state.sample_rate=0; g_state.is_dsd=0;
 }
@@ -272,6 +345,34 @@ static int stock_a2_string(const char *s, int n, int depth, int path,
     }
     return 1;
 }
+/* V2.73 builds a202 with a JSON library (builder mq_player 0x50a65c): the song object is printed, then
+ * printed again as the "song" string, so text arrives escaped twice and needs no repair. The frame alone
+ * cannot say which layout it is: library text for A " B is byte-identical to template text A \\\" B, so
+ * the firmware version decides. Set once before the receive thread starts. */
+void ipc_set_a2_library(int on){ g_a2_library=on ? 1 : 0; }
+/* Accept exactly what that encoder prints. Outer layer: only \\ and \" (the printed object has
+ * no control bytes). Inner layer: quote, backslash, b f n r t and \u with 4 hex digits. */
+static int stock_a2_library_text(const char *s, int n){
+    int escape=0, hex=0;
+    for(int i=0;i<n;i++){
+        unsigned char c=(unsigned char)s[i];
+        if(c<32 || c=='"') return 0;
+        if(c=='\\'){
+            if(++i>=n || (s[i]!='\\' && s[i]!='"')) return 0;
+            c=(unsigned char)s[i];
+        }
+        if(hex){
+            if(!((c>='0' && c<='9') || ((c|32)>='a' && (c|32)<='f'))) return 0;
+            hex--;
+        } else if(escape){
+            if(c=='u') hex=4;
+            else if(!strchr("\"\\bfnrt",c)) return 0;
+            escape=0;
+        } else if(c=='\\') escape=1;
+        else if(c=='"') return 0;
+    }
+    return !escape && !hex;
+}
 static int stock_a2_normalize(const char *src, int len, char *out, int cap){
     static const char *keys[]={"id","pos_id","song_name","song_duration_time",
         "song_file_path","song_sample_rate","song_encoding_rate","song_bit_rate",
@@ -281,6 +382,7 @@ static int stock_a2_normalize(const char *src, int len, char *out, int cap){
     static const unsigned char types[]={0,0,1,0,1,0,0,0,1,1,1,0,0,2,2,2,2,1};
     const char *prefix="{\"song\":\"{";
     int used=0, at=(int)strlen(prefix), starts[18], ends[18], count=0, depth=0;
+    int lib=g_a2_library, dir=0;
     if(len<at || memcmp(src,prefix,at)) return 0;
     for(int k=0;k<18;k++){
         char head[64], boundary[64];
@@ -289,7 +391,7 @@ static int stock_a2_normalize(const char *src, int len, char *out, int cap){
         if(next<0) return 0;
         at=next;
         /* V2.09 ends immediately after is_dsd; newer layouts carry m3u. */
-        int last=(k==17 || (k==15 &&
+        int last=(k==17 || (!lib && k==15 &&
             (stock_a2_match(src,len,at,"true}\"")>=0 ||
              stock_a2_match(src,len,at,"false}\"")>=0)));
         int bn;
@@ -302,14 +404,27 @@ static int stock_a2_normalize(const char *src, int len, char *out, int cap){
                 end=i;
             }
         }
+        /* V2.73 appends an integer dir_pos after m3u_file_path (0x50aa50); one boundary of either kind. */
+        for(int i=at;lib && k==17 && i<len;i++){
+            if(stock_a2_match(src,len,i,"\\\",\\\"dir_pos\\\":")>=0){
+                if(end>=0) return 0;
+                end=i; dir=1;
+            }
+        }
         if(end<0) return 0;
         if(types[k]==1){
             starts[count]=at; ends[count++]=end;
+            if(lib && !stock_a2_library_text(src+at,end-at)) return 0;
             if(k==4){
                 depth=stock_a2_depth(src+at,end-at);
                 if(depth<0) return 0;
             }
             at=end+2;
+            if(dir){
+                int start=at=stock_a2_match(src,len,at,",\\\"dir_pos\\\":");
+                while(at<len && src[at]!='}') at++;
+                if(!stock_a2_scalar(src+start,at-start,0)) return 0;
+            }
         } else {
             int n=end-at;
             if(!stock_a2_scalar(src+at,n,types[k]==2)) return 0;
@@ -318,6 +433,9 @@ static int stock_a2_normalize(const char *src, int len, char *out, int cap){
         if(last) break;
     }
     if(stock_a2_match(src,len,at,"}\"")<0 || !stock_a2_suffix(src,len,at+2)) return 0;
+    /* Library text is already escaped for both decoders: pass it on unchanged, dir_pos included
+     * (parse_a2 and the receiver parsers look keys up by name and never read it). */
+    if(lib) return stock_a2_append(out,&used,cap,src,len) ? used : 0;
     int copied=0;
     for(int k=0;k<count;k++){
         if(!stock_a2_append(out,&used,cap,src+copied,starts[k]-copied) ||
@@ -352,6 +470,13 @@ static struct {
            LOCAL_RETURN_ARM, LOCAL_RETURN_READY } state;
     uint64_t return_arm;
 } g_local_publication;
+enum { OTA_BAD = -2, OTA_OTHER, OTA_UNSPECIFIED, OTA_LOCAL };
+static uint64_t g_ota_rx_floor; /* RX only: queue observed empty at or after this time */
+static int g_ota_candidate_mode; /* RX thread, from this A2 alone */
+static struct { /* g_recov_mu */
+    int valid, loaded, mode, wire_local;
+    uint64_t received;
+} g_ota_audio;
 static int receiver_owned_locked(void){
     return g_receiver_arm && !g_rx_reopen && g_receiver_generation==g_generation &&
         g_arm_ack==g_receiver_arm;
@@ -515,6 +640,7 @@ static int receiver_object(const char *s,int n,jsmntok_t *t,int cap){
     while(at<n && stock_a2_space(s[at])) at++;
     return at==n-1 && s[at]=='}' ? nt : 0;
 }
+
 static int receiver_parse(const char *payload,int len){
     if(memchr(payload,0,len)) return 0;
     char repaired[8192], song[8192]; jsmntok_t tk[64], st[96];
@@ -649,12 +775,16 @@ static int parse_a2(const char*payload,int len){
     }
     /* Confirmation requires a complete object and a numeric state, not arbitrary JSON.
      * Partial metadata still follows the existing publication rules below. */
-    int state_val=-1, duplicate=0;
+    int state_val=-1, mode_val=-1, duplicate=0, mode_duplicate=0;
     for(int i=1;i+1<nt;){
         int value=i+1;
         if(tk[i].size==1 && tok_eq(payload,&tk[i],"state")){
             if(state_val>=0) duplicate=1;
             state_val=value;
+        }
+        if(tk[i].size==1 && tok_eq(payload,&tk[i],"work_mode")){
+            if(mode_val>=0) mode_duplicate=1;
+            mode_val=value;
         }
         /* Skip the entire value: a nested song state is not a player state. */
         int end=tk[value].end; i=value+1;
@@ -663,11 +793,12 @@ static int parse_a2(const char*payload,int len){
     int accepted=!duplicate && tk[0].type==JSMN_OBJECT && tk[0].start==0 && tk[0].end==len &&
         state_val>=0 && tk[state_val].type==JSMN_PRIMITIVE &&
         stock_a2_scalar(payload+tk[state_val].start,tk[state_val].end-tk[state_val].start,0);
+    int strict = accepted && tk[state_val].end - tk[state_val].start == 1 &&
+        payload[tk[state_val].start] <= '2' && receiver_object(payload,len,tk,64);
     pthread_mutex_lock(&g_mu);
     char oldpath[sizeof g_state.path]; snprintf(oldpath, sizeof oldpath, "%s", g_state.path);   /* detect a track-identity change */
     v=find_val(payload,tk,nt,"state");        if(v>=0) g_state.state=(int)tok_long(payload,&tk[v]);
     v=find_val(payload,tk,nt,"playing_num");  if(v>=0) copy_tok(payload,&tk[v],g_state.playing_num,sizeof g_state.playing_num);
-    v=find_val(payload,tk,nt,"work_mode");    if(v>=0) copy_tok(payload,&tk[v],g_state.work_mode,sizeof g_state.work_mode);
     v=find_val(payload,tk,nt,"love");         if(v>=0) g_state.is_favorite=tok_bool(payload,&tk[v]);
     v=find_val(payload,tk,nt,"song");
     if(v>=0 && tk[v].type==JSMN_STRING && (tk[v].end-tk[v].start)>2){
@@ -695,7 +826,7 @@ static int parse_a2(const char*payload,int len){
             if(sv>=0){
                 int decoded=unescape(song+st[sv].start, st[sv].end-st[sv].start, t_path, sizeof t_path);
                 if(decoded<0 || decoded>=(int)sizeof g_state.path){ path_long=1; accepted=0; }   /* never confirms a session; still published as unavailable below */
-                else if(t_path[0]) have_path=1;
+                else if(t_path[0] && !(g_a2_library && !strcmp(t_path,"(null)"))) have_path=1;   /* V2.73 prints a missing path as (null) */
             }
             sv=find_val(song,st,n2,"song_duration_time"); if(sv>=0) t_dur=tok_long(song,&st[sv]);
             sv=find_val(song,st,n2,"song_sample_rate");   if(sv>=0) t_sr=(int)tok_long(song,&st[sv]);
@@ -706,6 +837,8 @@ static int parse_a2(const char*payload,int len){
                     g_state.song_id_raw!=song_id || g_state.pos_id_raw!=pos_id;
                 if(changed){
                     g_state.playback_token++; g_title_frozen=g_title_stock=0;
+                    g_state.title_is_filename=0; g_state.filename_title[0]=0;
+                    g_state.work_mode[0]=0;
                     /* Previous timing does not belong to this identity. An omitted
                      * duration stays unknown until this track reports its length. */
                     g_state.position_ms=0; g_state.pos_seq=0; g_state.duration_ms=0;
@@ -758,6 +891,12 @@ static int parse_a2(const char*payload,int len){
          * stop frame to confirm + a state-based oracle. */
         clear_track();
     }
+    /* Short A2 transport replies inherit the source of the same loaded track. */
+    if(mode_val>=0){
+        g_state.work_mode[0]=0;
+        if(!mode_duplicate && tk[mode_val].type==JSMN_STRING)
+            copy_tok(payload,&tk[mode_val],g_state.work_mode,sizeof g_state.work_mode);
+    }
     g_state.seq++;
     if(strcmp(oldpath, g_state.path) != 0) g_state.path_seq = g_state.seq;   /* track changed -> new identity epoch */
     int song_val=find_val(payload,tk,nt,"song");
@@ -767,6 +906,16 @@ static int parse_a2(const char*payload,int len){
     if(accepted) g_a2_candidate.state=(int)tok_long(payload,&tk[state_val]);
     /* Short state-only replies cannot establish that a session is loaded. */
     if(n2 <= 0) g_a2_candidate.have_track = 0;
+    /* Presentation accepts partial metadata. OTA needs an unambiguous stock envelope. */
+    g_ota_candidate_mode = OTA_BAD;
+    int song_ok = song_val < 0 || (tk[song_val].type == JSMN_STRING &&
+        (g_a2_candidate.have_track || tok_eq(payload,&tk[song_val],"") ||
+         tok_eq(payload,&tk[song_val],"{}")));
+    if(strict && accepted && song_ok &&
+       (mode_val < 0 || (tk[mode_val].type == JSMN_STRING && tk[mode_val].end > tk[mode_val].start))){
+        g_ota_candidate_mode = mode_val < 0 ? OTA_UNSPECIFIED :
+            tok_eq(payload,&tk[mode_val],"LOCAL") ? OTA_LOCAL : OTA_OTHER;
+    }
     pthread_mutex_unlock(&g_mu);
     return accepted;
 }
@@ -778,18 +927,184 @@ static int all_hex(const char*s,int n){
     return 1;
 }
 
+/* a408 has no request token. Keep unresolved requests by player queue,
+ * directory and offset so a lost reply only blocks reuse of its own key. */
+enum { FOLDER_IDLE, FOLDER_WAIT, FOLDER_READY, FOLDER_DRAIN };
+#define FOLDER_UNRESOLVED_MAX 8
+typedef struct {
+    dev_t player_dev;
+    ino_t player_ino;
+    int offset;
+    char dir[IPC_FOLDER_DIR_MAX + 1];
+} folder_key_t;
+static struct {
+    unsigned generation;
+    int state, delivered;
+    folder_key_t key;
+    ipc_folder_page page;
+} g_folder;   /* g_recov_mu */
+static folder_key_t g_folder_unresolved[FOLDER_UNRESOLVED_MAX];   /* g_recov_mu */
+static int g_folder_unresolved_count;
+
+static int folder_same_player(const folder_key_t *key){
+    return g_tx_bound && key->player_dev == g_tx_bound_dev && key->player_ino == g_tx_bound_ino;
+}
+
+static void folder_reattach(unsigned generation){
+    g_folder.delivered = 0;
+    g_folder.generation = generation;
+    if(g_folder.state == FOLDER_WAIT) g_folder.state = FOLDER_DRAIN;
+    if(g_folder.state == FOLDER_READY ||
+       (g_tx_bound && !folder_same_player(&g_folder.key))) g_folder.state = FOLDER_IDLE;
+    if(!g_tx_bound) return;
+    int keep = 0;
+    for(int i = 0; i < g_folder_unresolved_count; ++i)
+        if(folder_same_player(&g_folder_unresolved[i]))
+            g_folder_unresolved[keep++] = g_folder_unresolved[i];
+    g_folder_unresolved_count = keep;
+}
+
+static int folder_entry(const char *s, int n, ipc_folder_entry *entry,
+                        char path[TRACK_PATH_MAX]){
+    jsmntok_t t[17];
+    int nt = receiver_object(s, n, t, 17);
+    static const char *keys[] = {"id", "fileName", "filePath", "isDir",
+                                "isCue", "isSacd", "isM3u", "track"};
+    if(nt != 17) return 0;
+    int v[8];
+    for(int k = 0; k < 8; k++){
+        v[k] = find_val(s, t, nt, keys[k]);
+        if(v[k] < 0) return 0;
+    }
+    uint64_t id;
+    if(!raw_id(s, &t[v[0]], &id) || !id || id > IPC_FOLDER_MAX) return 0;
+    entry->id = (unsigned short)id;
+    const jsmntok_t *name = &t[v[1]], *p = &t[v[2]];
+    if(name->type != JSMN_STRING || p->type != JSMN_STRING ||
+       receiver_text(s + name->start, name->end - name->start,
+                     entry->name, sizeof entry->name) <= 0 ||
+       receiver_text(s + p->start, p->end - p->start, path, TRACK_PATH_MAX) <= 0 ||
+       path[0] != '/') return 0;
+    entry->special = 0;
+    for(int k = 3; k <= 6; k++){
+        int flag;
+        if(!kind_bool(s, &t[v[k]], &flag)) return 0;
+        if(k == 3) entry->is_dir = flag;
+        else entry->special |= flag;
+    }
+    const jsmntok_t *track = &t[v[7]];
+    return track->type == JSMN_PRIMITIVE && track->end - track->start <= 11 &&
+           stock_a2_scalar(s + track->start, track->end - track->start, 0);
+}
+
+/* 1 matched; 0 is a well-formed page for another directory/offset;
+ * -1 cannot be used. The existing flat-object validator checks separators,
+ * duplicate keys and scalar syntax on top of jsmn tokenization. */
+static int folder_page_decode(const char *buf, int n, const char *dir, int offset,
+                              ipc_folder_page *page){
+    if(n < 14 || n > 8192 || !all_hex(buf + 4, 8) || memchr(buf, 0, n)) return -1;
+    int len = (int)strtol((char[5]){buf[4],buf[5],buf[6],buf[7],0}, NULL, 16);
+    int total = (int)strtol((char[5]){buf[8],buf[9],buf[10],buf[11],0}, NULL, 16);
+    if(len != n || total < 1 || total > IPC_FOLDER_MAX) return -1;
+    const char *json = buf + 12;
+    int size = n - 12, at = 0;
+    jsmntok_t t[1 + 17 * IPC_FOLDER_PAGE_MAX];
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int nt = jsmn_parse(&parser, json, size, t, sizeof t / sizeof t[0]);
+    while(at < size && stock_a2_space(json[at])) at++;
+    if(nt < 2 || t[0].type != JSMN_ARRAY || t[0].start != at ||
+       t[0].size > IPC_FOLDER_PAGE_MAX) return -1;
+    int end = t[0].end, count = 0, first = 0, matches = 1;
+    size_t dirlen = strlen(dir);
+    at++;
+    for(int i = 1; i < nt; i += 17){
+        while(at < end && stock_a2_space(json[at])) at++;
+        if(count){
+            if(at >= end || json[at++] != ',') return -1;
+            while(at < end && stock_a2_space(json[at])) at++;
+        }
+        if(count >= IPC_FOLDER_PAGE_MAX || t[i].type != JSMN_OBJECT ||
+           t[i].start != at || t[i].end <= at || t[i].end >= end) return -1;
+        ipc_folder_entry row;
+        ipc_folder_entry *entry = page ? &page->entry[count] : &row;
+        char path[TRACK_PATH_MAX];
+        if(!folder_entry(json + at, t[i].end - at, entry, path)) return -1;
+        if(!count) first = entry->id;
+        if(entry->id != first + count || entry->id > total) return -1;
+        size_t pathlen = strlen(path);
+        if(entry->is_dir && pathlen > 1 && path[pathlen - 1] == '/') path[--pathlen] = 0;
+        const char *leaf = strrchr(path, '/') + 1;
+        if(!*leaf || strlen(leaf) >= sizeof entry->name ||
+           !strcmp(leaf, ".") || !strcmp(leaf, "..")) return -1;
+        if((size_t)(leaf - path) != dirlen + 1 || memcmp(path, dir, dirlen))
+            matches = 0;
+        if (!entry->is_dir && !entry->special && strcmp(entry->name, leaf) != 0)
+            return -1;
+        memcpy(entry->name, leaf, strlen(leaf) + 1);
+        at = t[i].end;
+        count++;
+    }
+    while(at < end && stock_a2_space(json[at])) at++;
+    if(count != t[0].size || at != end - 1 || json[at] != ']') return -1;
+    while(end < size && stock_a2_space(json[end])) end++;
+    if(end != size) return -1;
+    if(!matches || first != offset + 1) return 0;
+    if(page){
+        page->total = total;
+        page->count = count;
+    }
+    return 1;
+}
+
+static void folder_on_reply(const char *buf, int n, int drain_only){
+    pthread_mutex_lock(&g_recov_mu);
+    if(!g_rx_reopen && g_folder.generation == g_generation){
+        if(folder_same_player(&g_folder.key) &&
+           (g_folder.state == FOLDER_DRAIN ||
+            (!drain_only && g_folder.state == FOLDER_WAIT))){
+            int rc = folder_page_decode(buf, n, g_folder.key.dir, g_folder.key.offset, &g_folder.page);
+            if (rc > 0) {
+                g_folder.state = g_folder.state == FOLDER_WAIT ? FOLDER_READY : FOLDER_IDLE;
+                pthread_mutex_unlock(&g_recov_mu);
+                return;
+            }
+            if (rc < 0) {
+                if (g_folder_unresolved_count == 0)
+                    g_folder.state = FOLDER_DRAIN;
+                pthread_mutex_unlock(&g_recov_mu);
+                return;
+            }
+        }
+        for(int i = 0; i < g_folder_unresolved_count; ++i){
+            folder_key_t *key = &g_folder_unresolved[i];
+            /* A retained reply can arrive while a different completed listing is ready. */
+            if(!folder_same_player(key) || folder_page_decode(buf, n, key->dir, key->offset, NULL) <= 0)
+                continue;
+            *key = g_folder_unresolved[--g_folder_unresolved_count];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+}
+
 /* the player's screen sleep/wake ("aa23000C0000" / "...0001", echo_sys_control.c V2.57) and power-off ("aa03"):
  * counters so the main loop sees every event (the latest value wins between its polls) */
-static unsigned g_scr_seq, g_aa03_seq, g_aa03_off_seq; static int g_scr_on = -1;
-/* aa03 = "aa03" + 000C + a 4-digit value. V2.57 mq_player (static RE, 0x4e6f0c, 0x4e77b0, 0x4ea5a4): value 0000 is sent by
- * the player's power-off routine (then sleep 3, killall -9 mq_ui, poweroff -f) and by its reboot routine (sleep 2, reboot); value
- * 0002 is the first-press prompt, after which the player keeps running. g_aa03_off_seq counts only the 0000 frames (power
- * or reboot is imminent); any other or unreadable value only counts in g_aa03_seq, as before. */
+static unsigned g_scr_seq, g_aa03_seq, g_aa03_off_seq, g_aa03_chg_seq; static int g_scr_on = -1;
+/* aa03 = "aa03" + 000C + a 4-digit value. V2.57 mq_player (static RE, 0x4e6f0c,
+ * 0x4e7534-0x4e7560, 0x4e7788-0x4e77d8, 0x4ea5a4): value 0000 is sent by the player's power-off routine (then sleep 3,
+ * killall -9 mq_ui, poweroff -f) and by its reboot routine (sleep 2, reboot). Value 0002 is charge-off mode, not a prompt:
+ * a power-key hold while USB power is present (state +40), the first since the player started (latch +55, never cleared),
+ * makes the player close playback, wake its screen and keep running; it then powers off (0000) on a second hold or when
+ * the charging state drops (cable out). It waits for nothing from the UI. V2.40 has the same branch (0x4de954-0x4de964,
+ * 0x4deb94-0x4debdc). g_aa03_off_seq counts only the exact 0000 frame (power or reboot is imminent), g_aa03_chg_seq only
+ * the exact 0002 frame; every aa03 also counts in g_aa03_seq, as before. */
 /* Called under g_recov_mu: frame state belongs only to this queue generation. */
 static void screen_new_generation(void){
-    g_confirmed = 0; g_a2_stopped = 0; g_a2_playing_report = 0;
+    g_confirmed = 0; g_confirmed_after_prefix = 0; g_a2_stopped = 0; g_a2_playing_report = 0;
     g_local_publication.state=LOCAL_OPEN; g_local_publication.return_arm=0;
-    g_generation++; g_scr_on = -1; g_scr_seq = g_aa03_seq = g_aa03_off_seq = 0;
+    memset(&g_ota_audio, 0, sizeof g_ota_audio);
+    g_generation++; g_scr_on = -1; g_scr_seq = g_aa03_seq = g_aa03_off_seq = g_aa03_chg_seq = 0;
 }
 /* The stock player's charging report, aa1f (V2.57 mq_player, adc_control.c loop_adc_check_thread; static RE of the
  * fixture binary). The player's charging flag (0x8990ec) is only ever stored as 0 or 1 (0x4f2390, 0x4f27ac, 0x4f27d4,
@@ -856,7 +1171,7 @@ static void receiver_position(const char *buf,int n){
  * 2 stopped (V2.57 0x4248c0..0x4249f0, see ipc_resume_snapshot; the V2.40 map is UNVERIFIED). Only 1 and 2 are stop
  * proof; any other value (3 is written by a 0666 re-init, main.c) is neither playing nor stopped and never proves a stop.
  * The rules, all fail closed (no second toggle, no completion, the Disc stays on with the card closed):
- * - Every frame that can change what plays (0100/0102/0103/0201, and the source/route frames 0642/0657/0666) stamps the
+ * - Every frame that can change what plays (0100/0101/0102/0103/0201, and the source/route frames 0642/0657/0666) stamps the
  *   QUIET clock when it reaches the wire, and so does a press of the physical play/pause key that diskOS can see
  *   (ipc_note_external_transport). A report counts only if it arrived BATTERY_STOP_QUIET_MS or more after that stamp.
  * - At most one toggle, and only for a fresh, quiet, complete report of a loaded track playing.
@@ -870,17 +1185,33 @@ static void receiver_position(const char *buf,int n){
  *   0806 fails the shutdown closed (power.c battery_sync_poll).
  * QUIET and SETTLE assume the player answers a queued 0201 in well under a second (UNVERIFIED on the Disc: reply latency
  * of a queued 0201 on V2.40 and V2.57). A slower player makes the drain fail closed more often; it can still power off
- * with audio playing only if no report of the restarted audio arrives before 0806 (at least SETTLE after done). */
+ * with audio playing only if no report of the restarted audio arrives before 0806 (at least SETTLE after done).
+ * A player that never answers: stock V2.57 sends no a2 at all to 02020008 until a track has been played (device
+ * capture 2026-12-20: 10 s of probes after a fresh boot, zero frames; after one play, a report per probe). No report can
+ * prove a stop then, so the idle rule applies instead (battery_idle_proof_locked): no report confirmed in this generation
+ * and none since ownership, no toggle, probes unanswered for BATTERY_STOP_IDLE_MS, and fresh evidence from power.c
+ * (ipc_battery_stop_idle_evidence: no playback PCM open, nothing of the bound player open or mapped on the card) held
+ * for BATTERY_STOP_IDLE_MS, quiet, no mode change, not a receiver. Once done, any report that is not a stop, evidence
+ * that turns false, or evidence older than BATTERY_STOP_IDLE_FRESH_MS fails or holds the shutdown, up to the commit.
+ * Fences for the idle rule, because samples cannot see work the player has been asked for but not started: it never
+ * applies once diskOS has put any play/transport frame on the wire or seen a play key in this process (g_play_seen),
+ * and the player's /player queue must be empty (it has taken every frame we sent) at the proof and again under TX
+ * right before dispatch, together with an evidence sample at most BATTERY_STOP_IDLE_COMMIT_MS old. What remains is
+ * the player starting work on its own between that sample and the reboot; the card is already read-only then. */
 #define BATTERY_STOP_PROBE_MS  250u    /* 02020008 solicits a full report this often while the drain or hold waits */
 #define BATTERY_STOP_QUIET_MS  1000u   /* a report counts only this long after the last stamped frame or key press */
 #define BATTERY_STOP_SETTLE_MS 1000u   /* first stop report -> done; and done -> 0806 */
-enum { BATTERY_DONE_NO, BATTERY_DONE_LOCAL, BATTERY_DONE_RECEIVER };
+#define BATTERY_STOP_IDLE_MS   2000u   /* a never-answering player: unanswered probes and idle evidence this long */
+#define BATTERY_STOP_IDLE_FRESH_MS 1000u /* idle evidence older than this is no evidence */
+#define BATTERY_STOP_IDLE_COMMIT_MS 300u /* the commit needs a sample this recent (power.c samples right before it) */
+enum { BATTERY_DONE_NO, BATTERY_DONE_LOCAL, BATTERY_DONE_RECEIVER, BATTERY_DONE_IDLE };
 static struct {
-    int active, sent, failed, probed, stop_seen, stopped, done, paused, fail_probed;
+    int active, sent, failed, probed, probe_sent, stop_seen, stopped, done, paused, fail_probed, idle;
     unsigned generation, report, transport, pause_serial, fail_serial;
-    uint64_t token, mode_sequence, probe_at, stop_at, done_at, fail_probe_at;
+    uint64_t token, mode_sequence, probe_at, stop_at, done_at, fail_probe_at, first_probe_at, idle_since, idle_at;
 } g_battery_stop; /* [g_recov_mu], then g_mu for track evidence, then TX */
 static uint64_t g_transport_wire_ms; static int g_transport_wire_have; /* [g_tx_mu] QUIET clock (see above) */
+static int g_play_seen; /* [g_tx_mu] a play/transport frame reached the wire or a play key was seen, ever in this process */
 static int g_battery_pause_pass; /* [g_tx_mu] one admitted pause after a failed drain */
 static int a2_report_loaded(void){
     return g_a2_report.have_track && g_a2_report.player_confirmed && !g_a2_report.provisional;
@@ -921,7 +1252,27 @@ static void battery_stop_report_locked(uint64_t at){
 static void conv_on_reply(const char*buf,int n);   /* still-image conversion (end of file) */
 static void conv_new_generation(unsigned generation);
 static void parse_frame(const char*buf,int n){
+    int startup_folder_stale = g_rx_startup_folder_prefix > 0;
+    if(startup_folder_stale) g_rx_startup_folder_prefix--;
+    int old_prefix = g_rx_old_prefix > 0;
+    if (old_prefix) {
+        if (n >= 4 && !memcmp(buf, "a408", 4)) {
+            if (!startup_folder_stale)
+                folder_on_reply(buf, n, 1);
+            --g_rx_old_prefix;
+            return;
+        }
+        --g_rx_old_prefix;
+        if (n >= 4 && (!memcmp(buf, "a710", 4) ||
+                       !memcmp(buf, "a714", 4) ||
+                       !memcmp(buf, "a715", 4)))
+            return;
+    }
     if(n<4) return;
+    if(!memcmp(buf, "a408", 4)){
+        if(!startup_folder_stale) folder_on_reply(buf, n, 0);
+        return;
+    }
     if(!memcmp(buf,"aa05",4)){
         /* STOCK-PARITY (owner decision 55): bind by receipt, not verified item.
          * V2.40 converter 0x45b69c -> aa05=1 at 0x45b6fc-0x45b710;
@@ -946,9 +1297,11 @@ static void parse_frame(const char*buf,int n){
     }
     if(buf[0]=='a'&&buf[1]=='a'&&buf[2]=='0'&&buf[3]=='3'){
         int off = n == 12 && !memcmp(buf, "aa03000C0000", 12);
+        int chg = n == 12 && !memcmp(buf, "aa03000C0002", 12);
         pthread_mutex_lock(&g_recov_mu);
         g_aa03_seq++;
         if(off) g_aa03_off_seq++;
+        if(chg) g_aa03_chg_seq++;
         pthread_mutex_unlock(&g_recov_mu);
         return;
     }
@@ -957,6 +1310,7 @@ static void parse_frame(const char*buf,int n){
         char fh[5]={buf[4],buf[5],buf[6],buf[7],0};
         if(!memcmp(buf,"a202",4) && !receiver_owned_locked() && all_hex(fh,4) &&
            (int)strtol(fh,0,16)==n && receiver_airplay_frame(buf+8,n-8)){
+            memset(&g_ota_audio, 0, sizeof g_ota_audio);
             /* Quarantine: AirPlay metadata never reaches the Local parser (no path, so it would clear the Local
              * track). Fresh evidence after the observation boundary adopts the source and publishes this frame. */
             if(adopt_ready_locked() && (g_player_mode<0 || g_player_mode==10)){   /* a wire report of another source conflicts */
@@ -973,7 +1327,10 @@ static void parse_frame(const char*buf,int n){
                     g_local_publication.state=LOCAL_BLOCKED;
                 if(g_player_mode!=10){ g_player_mode=10; g_mode_change_sequence++; g_source_sequence++; }
             }
-            if(!g_rx_reopen) g_confirmed=1;   /* a complete frame from the current player */
+            if(!g_rx_reopen){
+                g_confirmed = 1;
+                if(!old_prefix) g_confirmed_after_prefix = 1;
+            }
             pthread_mutex_unlock(&g_recov_mu); return;
         }
         if(g_local_publication.state!=LOCAL_OPEN){
@@ -1010,8 +1367,23 @@ static void parse_frame(const char*buf,int n){
         pthread_mutex_unlock(&g_recov_mu);
         int accepted=parse_a2(buf+8, n-8);
         pthread_mutex_lock(&g_recov_mu);
+        int same_track = g_ota_audio.valid && g_a2_candidate.playback_token == g_a2_report.playback_token;
+        g_ota_audio.valid = complete && accepted && !pending && !g_rx_reopen && generation == g_generation &&
+            !old_prefix && !startup_folder_stale && (!g_folder_startup_unknown || generation != 0 || g_ota_rx_floor) &&
+            g_ota_candidate_mode != OTA_BAD;
+        if(!g_ota_audio.valid || g_ota_candidate_mode == OTA_OTHER) g_ota_audio.wire_local = 0;
+        if(!g_ota_audio.valid || !same_track || g_a2_candidate_unloaded){
+            g_ota_audio.loaded = 0;
+            g_ota_audio.mode = OTA_UNSPECIFIED;
+        }
+        if(g_ota_audio.valid){
+            if(g_ota_candidate_mode != OTA_UNSPECIFIED) g_ota_audio.mode = g_ota_candidate_mode;
+            if(g_a2_candidate.have_track) g_ota_audio.loaded = 1;
+            g_ota_audio.received = g_ota_rx_floor;
+        }
         if(complete && accepted && !pending && !g_rx_reopen && generation==g_generation){
             g_confirmed=1;
+            if(!old_prefix) g_confirmed_after_prefix = 1;
             pthread_mutex_lock(&g_mu);
             /* An edge belongs to one loaded identity, even between UI ticks. */
             if(g_a2_candidate.playback_token != g_a2_report.playback_token)
@@ -1039,7 +1411,34 @@ static void parse_frame(const char*buf,int n){
         char h[3]={buf[10],buf[11],0};
         if(!all_hex(h,2)) return;    /* malformed -> keep last volume, don't reset to 0 */
         int v=(int)strtol(h,0,16);
-        pthread_mutex_lock(&g_mu); g_state.volume=v; g_state.volume_seq++; pthread_mutex_unlock(&g_mu);
+        pthread_mutex_lock(&g_mu); g_state.volume=v; g_state.volume_seq++;
+        pthread_mutex_unlock(&g_mu);
+    } else if(n == 12 && !memcmp(buf, "a715000C", 8) && all_hex(buf + 8, 4)){
+        /* a715 = the player's reply to 0714 (GET current level; V2.57 0x4e9740, sent at 0x4e97e4). Only a reply to a
+         * readback ipc_fit_edit asked for (and not one sent before a newer level) updates the level. */
+        char h[5] = {buf[8], buf[9], buf[10], buf[11], 0};
+        int v = (int)strtol(h, NULL, 16);
+        pthread_mutex_lock(&g_mu);
+        pthread_mutex_lock(&g_tx_mu);
+        if(g_fit_read.outstanding){
+            g_fit_read.outstanding--;
+            if(g_fit_read.discard) g_fit_read.discard--;
+            else if(g_fit_read.wanted && v <= VOL_MAX){
+                g_state.volume = v;
+                g_state.volume_seq++;
+                g_fit_pending = -1;
+                fit_cancel_read_locked();
+            }
+        }
+        pthread_mutex_unlock(&g_tx_mu);
+        pthread_mutex_unlock(&g_mu);
+    } else if(buf[0]=='a'&&buf[1]=='7'&&buf[2]=='1'&&buf[3]=='0'){
+        int cap=ipc_a710_cap(buf,n);
+        if(cap>=0){ pthread_mutex_lock(&g_mu); g_player_max_vol=cap; pthread_mutex_unlock(&g_mu); }
+#ifdef DISKOS_TEST_OUTPUTS
+    } else if(n == 12 && (!memcmp(buf, "a60a000C0212", 12) || !memcmp(buf, "a60a000C0213", 12))){
+        atomic_fetch_add_explicit(&g_usb_notice, 1, memory_order_relaxed);
+#endif
     } else if(buf[0]=='a'&&buf[1]=='6'&&buf[2]=='0'&&buf[3]=='7' && n==12 && !memcmp(buf+4,"000C",4)){
         /* "a607000C<MODE>" - the player's external/input mode, announced to /ui after a 0657 mode CHANGE.
          * (A 0607 query's reply does not arrive here (separate transport, unverified on the Disc), so we do NOT rely on soliciting it - see
@@ -1048,10 +1447,17 @@ static void parse_frame(const char*buf,int n){
         char h[5]={buf[8],buf[9],buf[10],buf[11],0};
         if(!all_hex(h,4)) return;
         int mode=(int)strtol(h,0,16);
+        if(mode!=8) atomic_fetch_add_explicit(&g_nonlocal_seq, 1, memory_order_relaxed);   /* re-assert before a 0100 */
         pthread_mutex_lock(&g_recov_mu);
         if(!g_rx_reopen){
             if(mode==10 && adopt_ready_locked()){ adopt_begin_locked(); adopt_locked(); }
-            if(mode!=g_player_mode) g_mode_change_sequence++;
+            if(mode!=g_player_mode){
+                g_mode_change_sequence++;
+                if(g_player_mode >= 0 || mode != 8) memset(&g_ota_audio, 0, sizeof g_ota_audio);
+            }
+            g_player_mode_fresh = !old_prefix && !startup_folder_stale &&
+                (!g_folder_startup_unknown || g_generation != 0 || g_ota_rx_floor);
+            g_ota_audio.wire_local = mode == 8 && g_player_mode_fresh;
             if(mode==10 && (g_local_publication.state==LOCAL_OPEN ||
                 g_local_publication.state==LOCAL_RESERVED))
                 g_local_publication.state=LOCAL_BLOCKED;   /* wire AirPlay: no receiver frame is a Local frame */
@@ -1104,14 +1510,50 @@ static int rx_do_reopen(void){
         }
     }
     mqd_t old = g_rx;
+    mqd_t peer = mq_open("/player", O_WRONLY | O_NONBLOCK);
+    dev_t d = 0, olddev;
+    ino_t io = 0, oldino;
+    long old_prefix = 0;
+
+    if(mq_identity(nw, &d, &io) != 0) goto retry_pair;
+    if(old != (mqd_t)-1 &&
+       (mq_identity(old, &olddev, &oldino) != 0 ||
+        (olddev == d && oldino == io))){
+        struct mq_attr queued;
+        if(mq_getattr(nw, &queued) != 0) goto retry_pair;
+        old_prefix = queued.mq_curmsgs;
+    }
+
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_tx_mu);
+    bind_player_locked(nw, peer, g_generation + 1u);
+    int paired = g_tx_bound;
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    if(peer != (mqd_t)-1 && !paired) goto retry_pair;
+    if(peer != (mqd_t)-1) mq_close(peer);
+
+    g_ota_rx_floor = 0;
+    g_rx_old_prefix = old_prefix;
+    if(g_rx_startup_folder_prefix > old_prefix) g_rx_startup_folder_prefix = old_prefix;
     g_rx = nw;                              /* g_rx is RX-thread-only; publish the fresh descriptor */
-    dev_t d=0; ino_t io=0; mq_identity(nw, &d, &io);
+    /* The old player's Max Volume and volume report say nothing about the new one: forget both BEFORE the generation
+     * bump, so a UI that sees the new generation (ui_volume_cap / ui_volume_clamp) reads either "unknown" (no level
+     * above 0 until the new player reports) or the new player's own a710 / a714. */
+    pthread_mutex_lock(&g_mu); g_player_max_vol = -1; g_state.volume = 0; g_state.volume_seq = 0;
+    pthread_mutex_unlock(&g_mu);
     pthread_mutex_lock(&g_recov_mu);
     g_rx_reopen = 0; g_rx_dev = d; g_rx_ino = io; g_rx_ready = 1; g_reconnected = 1;
-    g_player_mode = -1; g_source_sequence = g_mode_change_sequence = 0;
+    g_player_mode = -1; g_player_mode_fresh = 0;
+    g_source_sequence = g_mode_change_sequence = 0;
     g_arm_request = g_arm_ack = 0; g_obs_id = g_adopt_id = 0; screen_new_generation();
     charge_new_generation();
     unsigned generation=g_generation;
+    pthread_mutex_lock(&g_tx_mu);
+    folder_reattach(generation);
+    g_fit_pending = g_fit_mux = -1;
+    memset(&g_fit_read, 0, sizeof g_fit_read);
+    pthread_mutex_unlock(&g_tx_mu);
     pthread_mutex_unlock(&g_recov_mu);
     ui_notify(UI_WAKE_IPC);
     pthread_mutex_lock(&g_mu);
@@ -1126,6 +1568,19 @@ static int rx_do_reopen(void){
                                                     * fresh queue and re-spins EBADF). */
     fprintf(stderr,"ipc: /ui reattached after player restart\n");
     return 0;
+retry_pair:
+    if(peer != (mqd_t)-1) mq_close(peer);
+    if(nw != old) mq_close(nw);
+    return -1;  /* g_rx_reopen remains set; no generation was published */
+}
+
+/* A frame may sit in /ui or wait for a parser lock across a transport stamp.
+ * Only an empty queue observed before the receive gives a lower time bound. */
+static ssize_t rx_receive(const struct timespec *deadline){
+    uint64_t before = receiver_now_ms();
+    struct mq_attr attr;
+    if(mq_getattr(g_rx, &attr) == 0 && !attr.mq_curmsgs) g_ota_rx_floor = before;
+    return mq_timedreceive(g_rx, g_rxbuf, g_rxbufsz, NULL, deadline);
 }
 
 /* RX only, after the previous receive has finished publication. Drain through
@@ -1143,7 +1598,7 @@ static void rx_arm_barrier(void){
         pthread_mutex_unlock(&g_recov_mu);
         if(cancelled) return;
         struct timespec ts={0,0};
-        ssize_t n=mq_timedreceive(g_rx,g_rxbuf,g_rxbufsz,NULL,&ts);
+        ssize_t n=rx_receive(&ts);
         if(n>=0){
             pthread_mutex_lock(&g_recov_mu); g_rx_frames++; pthread_mutex_unlock(&g_recov_mu);
             parse_frame(g_rxbuf,(int)n);
@@ -1165,8 +1620,11 @@ static void rx_arm_barrier(void){
     }
 }
 
+static int ipc_slot_ready(int keep_room);
+
 static void *ipc_thread(void*arg){
     (void)arg;
+    time_t slot_checked = 0;
     /* Wait (up to 1s) for a /ui frame - mq_timedreceive instead of a permanent block so a
      * player-restart recovery request can't be starved by silence OR steady traffic (checked
      * before every receive). ~1 idle wake/sec, no busy-loop. Commands go out directly from
@@ -1176,8 +1634,13 @@ static void *ipc_thread(void*arg){
         pthread_mutex_lock(&g_recov_mu); int want = g_rx_reopen; pthread_mutex_unlock(&g_recov_mu);
         if(want) rx_do_reopen();
         rx_arm_barrier();
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
-        ssize_t n = mq_timedreceive(g_rx, g_rxbuf, g_rxbufsz, NULL, &ts);
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        if(ts.tv_sec != slot_checked){
+            slot_checked = ts.tv_sec;
+            ipc_slot_ready(1);
+        }
+        ts.tv_sec += 1;
+        ssize_t n = rx_receive(&ts);
         if(n>=0){ pthread_mutex_lock(&g_recov_mu); g_rx_frames++; pthread_mutex_unlock(&g_recov_mu); parse_frame(g_rxbuf,(int)n); ui_notify(UI_WAKE_IPC|UI_WAKE_STILL); }
         else if(errno==ETIMEDOUT) continue;   /* normal idle wake */
         else if(errno==EINTR) continue;
@@ -1199,7 +1662,10 @@ int ipc_start(void){
     }
     if(g_rx==(mqd_t)-1){ fprintf(stderr,"mq_open /ui fail: %s\n",strerror(errno)); return -1; }
     struct mq_attr at;
-    g_rxbufsz = (mq_getattr(g_rx,&at)==0 && at.mq_msgsize>0) ? (size_t)at.mq_msgsize : 8200;
+    int have_attr = mq_getattr(g_rx, &at) == 0;
+    g_rxbufsz = (have_attr && at.mq_msgsize > 0) ? (size_t)at.mq_msgsize : 8200;
+    g_rx_startup_folder_prefix = have_attr ? at.mq_curmsgs : 0;
+    g_folder_startup_unknown = !have_attr;
     if(g_rxbufsz < 8200) g_rxbufsz = 8200;
     g_rxbuf = malloc(g_rxbufsz);
     if(!g_rxbuf){
@@ -1207,10 +1673,12 @@ int ipc_start(void){
         mq_close(g_rx); g_rx=(mqd_t)-1;        /* don't leak the open /ui queue */
         return -1;
     }
+    pthread_mutex_lock(&g_recov_mu); unsigned generation = g_generation; pthread_mutex_unlock(&g_recov_mu);
     pthread_mutex_lock(&g_tx_mu);
     g_tx=mq_open("/player", O_WRONLY|O_NONBLOCK);
     if(g_tx==(mqd_t)-1) fprintf(stderr,"mq_open /player fail: %s\n",strerror(errno));
     else mq_identity(g_tx, &g_tx_dev, &g_tx_ino);
+    bind_player_locked(g_rx, g_tx, generation);   /* also when the open failed: unbound until RX recovery */
     pthread_mutex_unlock(&g_tx_mu);
     mq_identity(g_rx, &g_rx_dev, &g_rx_ino);
     memset(&g_state,0,sizeof g_state);
@@ -1246,9 +1714,11 @@ void ipc_health_check(void){
         }
         mq_close(p);
     }
+    pthread_mutex_lock(&g_recov_mu);
     pthread_mutex_lock(&g_tx_mu);
     mqd_t q = mq_open("/player", O_WRONLY|O_NONBLOCK);
     if(q!=(mqd_t)-1){
+        if(g_rx_ready && !g_tx_bound) g_rx_reopen = 1;
         struct stat s;
         if(g_tx!=(mqd_t)-1 && (g_tx_dev||g_tx_ino) && fstat((int)q,&s)==0 &&
            (s.st_dev!=g_tx_dev || s.st_ino!=g_tx_ino))
@@ -1256,6 +1726,7 @@ void ipc_health_check(void){
         mq_close(q);
     }
     pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_recov_mu);
 }
 /* 1 (and clears) once after a recovery reattach - main thread resyncs UI-owned state. */
 int ipc_take_reconnected(void){
@@ -1274,6 +1745,18 @@ int ipc_player_mode(void){
     pthread_mutex_lock(&g_recov_mu); int r=g_player_mode; pthread_mutex_unlock(&g_recov_mu);
     return r;
 }
+/* The a2 state probe can carry positive Local evidence on idle boot. */
+int ipc_local_mode_confirmed(unsigned generation){
+    pthread_mutex_lock(&g_recov_mu);
+    int local_report = g_ota_audio.valid && g_ota_audio.mode == OTA_LOCAL;
+    int other_report = g_ota_audio.valid && g_ota_audio.mode == OTA_OTHER;
+    int local_mode = g_player_mode < 0 || g_player_mode == 8;
+    int local = generation == g_generation && g_confirmed && !g_rx_reopen &&
+        local_mode && !other_report &&
+        (local_report || (g_player_mode == 8 && g_player_mode_fresh));
+    pthread_mutex_unlock(&g_recov_mu);
+    return local;
+}
 /* Player generation: bumps on each /ui reattach (player restart). The v2.40 work-mode one-shot uses this
  * to re-arm after a restart (send the init once per generation). */
 void ipc_screen_snapshot(int *on, unsigned *scr_seq, unsigned *poweroff_seq, unsigned *generation){
@@ -1289,6 +1772,20 @@ unsigned ipc_poweroff_announced(unsigned *generation){
     unsigned r = g_aa03_off_seq; if(generation) *generation = g_generation;
     pthread_mutex_unlock(&g_recov_mu);
     return r;
+}
+unsigned ipc_chargeoff_announced(unsigned *generation){
+    pthread_mutex_lock(&g_recov_mu);
+    unsigned r = g_aa03_chg_seq; if(generation) *generation = g_generation;
+    pthread_mutex_unlock(&g_recov_mu);
+    return r;
+}
+int ipc_idle_shutdown_allowed(unsigned generation, int include_chargeoff){
+    pthread_mutex_lock(&g_recov_mu);
+    int allowed = generation == g_generation && g_confirmed && !g_rx_reopen &&
+                  g_aa03_off_seq == 0 &&
+                  (!include_chargeoff || g_aa03_chg_seq == 0);
+    pthread_mutex_unlock(&g_recov_mu);
+    return allowed;
 }
 int ipc_charge_snapshot(ipc_charge_evidence *out){
     ipc_charge_evidence e;
@@ -1329,6 +1826,30 @@ void ipc_source_cancel_arm(uint64_t id){
     if(id && g_arm_request==id) g_arm_request=g_arm_ack=0;
     pthread_mutex_unlock(&g_recov_mu);
 }
+/* The player's Max Volume, from its a710 reply to 0710 (GET max volume). Frame "a710000C00NN", exactly 12 bytes: the
+ * stock reply writer's no-extension path (V2.57 P 0x4ddc54-0x4ddc84) is snprintf(buf, 13, "%s%04X%04X", tag, 12,
+ * value) sent as 12 bytes; the 0710 handler (V2.57 slot 0x83a45c -> P 0x4ee45c, V2.40 slot 0x82e69c -> P 0x4e52d8)
+ * sends the cap byte that 0711 stores and that the volume-up key path enforces. V2.09 and V2.28 do not answer 0710
+ * (slots 0x7cb1a4 -> P 0x495c60, 0x81b2cc -> P 0x4d86b0 return 0 at once). Returns 0..VOL_MAX (a larger stored byte
+ * caps at VOL_MAX), or -1. */
+int ipc_a710_cap(const char *buf, int n){
+    if(n!=12 || memcmp(buf,"a710000C",8)) return -1;
+    char h[5]={buf[8],buf[9],buf[10],buf[11],0};
+    if(!all_hex(h,4)) return -1;
+    int v=(int)strtol(h,0,16);
+    if(v>0xFF) return -1;          /* the player sends one byte */
+    return v>VOL_MAX ? VOL_MAX : v;
+}
+int ipc_player_max_vol(void){
+    pthread_mutex_lock(&g_mu); int v=g_player_max_vol; pthread_mutex_unlock(&g_mu);
+    return v;
+}
+int ipc_output_bt(void){
+    pthread_mutex_lock(&g_recov_mu); pthread_mutex_lock(&g_tx_mu);
+    int r = !g_rx_reopen && g_out_mux_gen == g_generation ? g_out_mux : -1;
+    pthread_mutex_unlock(&g_tx_mu); pthread_mutex_unlock(&g_recov_mu);
+    return r;
+}
 unsigned ipc_generation(void){
     pthread_mutex_lock(&g_recov_mu); unsigned r=g_generation; pthread_mutex_unlock(&g_recov_mu);
     return r;
@@ -1368,9 +1889,29 @@ int ipc_publish_title(ipc_title_event *event, const char *title, int freeze){
     int accepted=g_state.player_confirmed && g_state.playback_token==event->state.playback_token &&
         g_title_revision==event->evidence_revision;
     if(accepted){
+        /* A deadline can select the original filename after fresh stock metadata
+         * arrived. A guessed title must not replace that genuine/virtual title. */
+        if(freeze==IPC_TITLE_FILENAME && (!title_pending(g_state.path,g_stock_title) ||
+           (g_state.is_cue_valid && g_state.is_cue) || (g_state.is_sacd_valid && g_state.is_sacd)))
+            freeze=IPC_TITLE_STOCK;
         /* Change presentation only: retain newer position, volume and metadata. */
         snprintf(g_state.title,sizeof g_state.title,"%s",freeze ? title : g_stock_title);
-        g_title_frozen=freeze; g_title_stock=!freeze; g_state.title_ready=1; g_state.seq++;
+        g_state.title_is_filename=0; g_state.filename_title[0]=0;
+        if(freeze==IPC_TITLE_FILENAME && g_state.is_cue_valid && g_state.is_sacd_valid &&
+           !g_state.is_cue && !g_state.is_sacd && title_pending(g_state.path,g_stock_title)){
+            /* Match scanner tags_with_provenance: basename, last extension, then str_trim. */
+            const char *base=strrchr(g_state.path,'/'); base=base ? base+1 : g_state.path;
+            snprintf(g_state.filename_title,sizeof g_state.filename_title,"%.*s",
+                     (int)sizeof g_state.filename_title-1,base);
+            char *dot=strrchr(g_state.filename_title,'.'); if(dot) *dot=0;
+            char *name=g_state.filename_title;
+            while(*name==' ' || *name=='\t') name++;
+            if(name!=g_state.filename_title) memmove(g_state.filename_title,name,strlen(name)+1);
+            size_t n=strlen(g_state.filename_title);
+            while(n && (unsigned char)g_state.filename_title[n-1]<=' ') g_state.filename_title[--n]=0;
+            g_state.title_is_filename=1;
+        }
+        g_title_frozen=!!freeze; g_title_stock=!freeze; g_state.title_ready=1; g_state.seq++;
     } else {
         event->state=g_state; strcpy(event->player_title,g_stock_title);
         event->evidence_revision=g_title_revision;
@@ -1412,7 +1953,58 @@ void ipc_host_set_state(const track_state_t *s){
 /* Send to /player with bounded nonblocking retries, serialized by g_tx_mu. */
 static int g_send_err = 0;   /* sticky until ipc_take_send_error() reads it */
 
-enum { SEND_USER, SEND_PROBE, SEND_AUTOMATIC };
+static int folder_named_identity(const char *name, int flags,
+                                 dev_t *dev, ino_t *ino){
+    mqd_t q = mq_open(name, flags | O_NONBLOCK);
+    if (q == (mqd_t)-1)
+        return 0;
+    int ok = mq_identity(q, dev, ino) == 0;
+    mq_close(q);
+    return ok;
+}
+
+/* Folder IDs belong to the queue pair that supplied them. Check the named
+ * endpoints as well as the open descriptor, even before the health poll. */
+static int folder_peer_locked(unsigned generation){
+    if (!g_rx_ready || g_rx_reopen || g_generation != generation ||
+        !g_tx_bound || g_tx_bound_gen != generation) {
+        g_tx_stale = 1;
+        return 0;
+    }
+    dev_t rd, td;
+    ino_t ri, ti;
+    int have_rx = folder_named_identity("/ui", O_RDONLY, &rd, &ri);
+    int have_tx = folder_named_identity("/player", O_WRONLY, &td, &ti);
+    int changed = (have_rx && (rd != g_rx_dev || ri != g_rx_ino)) ||
+                  (have_tx && (td != g_tx_bound_dev || ti != g_tx_bound_ino));
+    if (!have_tx || td != g_tx_dev || ti != g_tx_ino)
+        g_tx_stale = 1;
+    if (changed) {
+        g_rx_reopen = 1;
+        return 0;
+    }
+    return have_rx && have_tx ? 1 : -1;
+}
+static int folder_play_frame(const char *frame){
+    return !strncmp(frame, "0100", 4) && strlen(frame) >= 16 && !memcmp(frame + 12, "0004", 4);
+}
+static int folder_first_frame(const char *frame){
+    return !strncmp(frame, "0101", 4) && strlen(frame) >= 12 && !memcmp(frame + 8, "0004", 4);
+}
+
+static _Thread_local int (*g_files_play_check)(void *);
+static _Thread_local void *g_files_play_context;
+
+void ipc_set_files_play_check(int (*check)(void *), void *context){
+    g_files_play_check = check;
+    g_files_play_context = context;
+}
+
+int ipc_files_play_current(void){
+    return !g_files_play_check || g_files_play_check(g_files_play_context);
+}
+
+enum { SEND_USER, SEND_PROBE, SEND_AUTOMATIC, SEND_LEVEL };   /* SEND_LEVEL: a user action (ipc_send_level) */
 /* Called with g_tx_mu held (g_send_err and the once-per-boot flag are guarded by it). */
 static void ipc_note_send_error(int policy){
     static int automatic_reported;
@@ -1426,6 +2018,70 @@ static void ipc_note_send_error(int policy){
     }
     g_send_err = 1;
 }
+static struct {
+    int pending, probe_sent;
+    unsigned generation;
+    dev_t dev;
+    ino_t ino;
+    uint64_t peer_probe_at;
+} g_slot_start;  /* g_tx_mu */
+
+static const char slot_probe_frame[] = "02020008";
+
+static int ipc_slot_probe(mqd_t q, int keep_room){
+    /* A return to Disc can enqueue a seek immediately after the start. */
+    struct mq_attr attr;
+    if(keep_room && (mq_getattr(q, &attr) != 0 || attr.mq_maxmsg - attr.mq_curmsgs < 2))
+        return 0;
+    return mq_send(q, slot_probe_frame, sizeof slot_probe_frame - 1, 0) == 0;
+}
+
+static int ipc_slot_ready(int keep_room){
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_tx_mu);
+
+    if(g_slot_start.pending){
+        mqd_t q = mq_open("/player", O_WRONLY | O_NONBLOCK);
+        dev_t dev;
+        ino_t ino;
+        if(g_rx_ready && mq_identity(q, &dev, &ino) == 0){
+            /* Verify the named peer before probing it or trusting its report. */
+            if(!g_tx_bound || g_tx_bound_gen != g_generation ||
+               dev != g_tx_bound_dev || ino != g_tx_bound_ino){
+                g_tx_stale = 1;
+                g_rx_reopen = 1;
+            } else if(dev == g_slot_start.dev && ino == g_slot_start.ino){
+                /* A probe on this same queue proves drain without an RX report. */
+                if(!g_slot_start.probe_sent)
+                    g_slot_start.probe_sent = ipc_slot_probe(q, keep_room);
+                struct mq_attr attr;
+                if(g_slot_start.probe_sent && mq_getattr(q, &attr) == 0 && attr.mq_curmsgs == 0)
+                    g_slot_start.pending = 0;
+            } else if(!g_rx_reopen && g_generation != g_slot_start.generation && !g_rx_old_prefix){
+                if(g_confirmed_after_prefix){
+                    g_slot_start.pending = 0;
+                } else {
+                    uint64_t now = receiver_now_ms();
+                    if(now >= g_slot_start.peer_probe_at && ipc_slot_probe(q, keep_room))
+                        g_slot_start.peer_probe_at = now + 1000;
+                }
+            }
+        }
+        if(q != (mqd_t)-1) mq_close(q);
+    }
+
+    int ready = g_rx_ready && !g_slot_start.pending;
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return ready;
+}
+
+int ipc_reserved_slot_ready(void){
+    return ipc_slot_ready(0);
+}
+
+static struct { unsigned gen; int active, restore, bt_mux, departed; } g_bt_autonext; /* g_tx_mu */
+static int ipc_send_locked(const char *frame, int policy, unsigned generation);
 /* Probes stay silent (background state-sync / health probes and the still-image conversion requests must not raise
  * "Player didn't respond" during the startup connect race); automatic failures notify once per boot. User failures
  * always report. Caller holds g_tx_mu. */
@@ -1436,16 +2092,98 @@ static int ipc_send_wire_locked(const char*frame, int policy, unsigned generatio
     if(g_tx==(mqd_t)-1){
         g_tx=mq_open("/player", O_WRONLY|O_NONBLOCK);  /* (re)open if absent/healed */
         g_tx_dev = 0; g_tx_ino = 0;   /* clear first: a failed capture must not leave a stale identity */
-        if(g_tx!=(mqd_t)-1) mq_identity(g_tx, &g_tx_dev, &g_tx_ino);
+        if(g_tx != (mqd_t)-1)
+            (void)mq_identity(g_tx, &g_tx_dev, &g_tx_ino);
     }
     if(g_tx==(mqd_t)-1){ ipc_note_send_error(policy); return -1; }
+    /* A 0715 level goes only to the /player bound to this RX generation (every 0715 caller holds g_recov_mu); an
+     * unbound or different queue requests RX recovery. A non-SEND_LEVEL 0715 (the BT route re-sends) also needs the
+     * Bluetooth mux proven on that player. */
+    int level = !strncmp(frame, "0715", 4);
+    int browse = !strncmp(frame, "0624", 4);
+    int folder_play = folder_play_frame(frame) || folder_first_frame(frame);
+    if (browse || folder_play) {
+        int peer = folder_peer_locked(generation);
+        if (peer < 0)
+            return -1;
+        if (!peer || !bound_player_locked(generation)) {
+            g_tx_stale = 1;
+            return folder_play ? IPC_FOLDER_STALE : -1;
+        }
+    }
+    int check_peer = level || !strcmp(frame, "07140008") ||
+                     !strcmp(frame, "0666000C0002") || !strcmp(frame, "06d5000C0006");
+#ifdef DISKOS_TEST_OUTPUTS
+    if(!strncmp(frame, "0642", 4) || !strncmp(frame, "0666", 4) ||
+       !strncmp(frame, "0657", 4)){
+        if(folder_peer_locked(generation) != 1) return -1;
+        check_peer = 1;
+    }
+#endif
+    if(check_peer){
+        if(!g_rx_ready || g_rx_reopen) return -1;
+        if(!bound_player_locked(generation)){
+            g_rx_reopen = 1;
+            return -1;
+        }
+        if(level && policy != SEND_LEVEL &&
+           (g_out_mux_gen != generation || g_out_mux != 1))
+            return -1;
+    }
     size_t len = strlen(frame);
+    if(browse) return mq_send(g_tx, frame, len, 0);   /* Files can keep its local order on a full queue. */
+    int slot_start = len >= 16 && !memcmp(frame, "0100", 4) &&
+                     !memcmp(frame + 12, "0005", 4);
+    if(slot_start && (!g_rx_ready || g_slot_start.pending || (!g_tx_dev && !g_tx_ino)))
+        return -1;
+    /* V2.73 DLNA guard: the Local assertion must have reached THIS queue (dev/ino) before the 0100. Both frames (plus the
+     * BT autonext restore slot) need room first, so a refused play never leaves a lone 0657 that closes the current track. */
+    if(g_dlna_guard && !strncmp(frame, "0100", 4) &&
+       (!g_local_asserted.valid || g_local_asserted.gen != generation ||
+        g_local_asserted.dev != g_tx_dev || g_local_asserted.ino != g_tx_ino ||
+        g_local_asserted.seq != atomic_load_explicit(&g_nonlocal_seq, memory_order_relaxed))){
+        int needed = 2 + (g_bt_autonext.active != 0);
+        struct mq_attr attr;
+        int room = 0;
+        for(int a = 0; a < 5; a++){
+            if(mq_getattr(g_tx, &attr) != 0) break;
+            if(attr.mq_maxmsg - attr.mq_curmsgs >= needed){
+                room = 1;
+                break;
+            }
+            if(a < 4) usleep(3000);
+        }
+        if(!ipc_files_play_current()) return IPC_FILES_STALE;
+        if(!room){
+            mq_close(g_tx);
+            g_tx = (mqd_t)-1;
+            ipc_note_send_error(policy);
+            return -1;
+        }
+        if(ipc_send_locked("0657000C0008", policy, generation) != 0) return -1;
+    }
     /* g_tx is O_NONBLOCK so a full /player queue returns EAGAIN immediately. A user
      * action (play/seek/volume) shouldn't be silently dropped, so retry briefly
      * (~15ms max) to let the player drain; only EAGAIN is retried, other errors fail. */
     int err = 0;
     for(int a=0;a<5;a++){
-        if(mq_send(g_tx, frame, len, 0) == 0) return 0;
+        if((!strncmp(frame, "0100", 4) || folder_play) && !ipc_files_play_current())
+            return IPC_FILES_STALE;
+        if(mq_send(g_tx, frame, len, 0) == 0){
+            if(slot_start){
+                g_slot_start.pending = 1;
+                g_slot_start.generation = generation;
+                g_slot_start.dev = g_tx_dev;
+                g_slot_start.ino = g_tx_ino;
+                g_slot_start.peer_probe_at = 0;
+                g_slot_start.probe_sent = bound_player_locked(generation) && ipc_slot_probe(g_tx, 1);
+            } else if(g_slot_start.pending && !g_slot_start.probe_sent &&
+                      g_tx_dev == g_slot_start.dev && g_tx_ino == g_slot_start.ino &&
+                      !strcmp(frame, slot_probe_frame)){
+                g_slot_start.probe_sent = 1;
+            }
+            return 0;
+        }
         err = errno;                 /* capture before usleep, which may touch errno */
         if(err != EAGAIN) break;
         usleep(3000);
@@ -1465,7 +2203,6 @@ static int ipc_send_wire_locked(const char*frame, int policy, unsigned generatio
 #ifndef BT_AUTONEXT_PATH
 #define BT_AUTONEXT_PATH "/usr/data/diskos_bt_autonext_exp"
 #endif
-static struct { unsigned gen; int active, restore, bt_mux, departed; } g_bt_autonext; /* g_tx_mu */
 static int bt_autonext_mode(void){
     int fd = open(BT_AUTONEXT_PATH, O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
     if(fd < 0) return 0;
@@ -1493,18 +2230,23 @@ static int bt_autonext_restore(int policy, unsigned gen){
     return 0;
 }
 /* Battery ownership is held until shutdown recovery reopens admission. [g_tx_mu] */
-static int g_battery_stop_owned;
+static int g_battery_stop_owned, g_checked_close_owned;
 static int transport_frame(const char *f){
-    return !strncmp(f,"0100",4) || !strncmp(f,"0102",4) ||
+    return !strncmp(f,"0100",4) || folder_first_frame(f) || !strncmp(f,"0102",4) ||
            !strncmp(f,"0103",4) || !strncmp(f,"0201",4);
 }
 static int ipc_send_locked(const char *frame, int policy, unsigned generation){
     int transport = transport_frame(frame);
-    if(g_battery_stop_owned && transport && !g_battery_pause_pass) return -1;
+    if((g_battery_stop_owned || g_checked_close_owned) && transport && !g_battery_pause_pass) return -1;
     bt_autonext_generation(generation);
+    /* Read before the send: a non-local a607 already queued on /ui then only costs one more 0657. */
+    unsigned nonlocal = atomic_load_explicit(&g_nonlocal_seq, memory_order_relaxed);
     /* Restore before output mux, work/source mode or USB gadget changes, even
      * between polls. A failed restoration refuses the departure frame. */
-    int departure = !strncmp(frame, "0666", 4) || !strncmp(frame, "0657", 4) || !strncmp(frame, "0642", 4);
+    int bt_work_mode = !strcmp(frame, "06d5000C0006");
+    int departure = bt_work_mode || !strncmp(frame, "0666", 4) ||
+                    !strncmp(frame, "0657", 4) || !strncmp(frame, "0642", 4);
+    if(g_checked_close_owned && (departure || !strncmp(frame, "0806", 4))) return -1;
     if(departure && bt_autonext_restore(policy, generation) != 0) return -1;
     if(g_bt_autonext.active &&
        (!strcmp(frame, "0647000C0000") || !strcmp(frame, "0647000C0001"))){
@@ -1512,13 +2254,46 @@ static int ipc_send_locked(const char *frame, int policy, unsigned generation){
         frame = "0647000C0001";
     }
     int rc = ipc_send_wire_locked(frame, policy, generation);
+    if(rc == 0 && g_dlna_guard && (bt_work_mode || !strncmp(frame, "0657", 4))){
+        g_local_asserted.valid = (g_tx_dev || g_tx_ino) &&
+                                 (bt_work_mode || !strcmp(frame, "0657000C0008"));
+        g_local_asserted.gen = generation;
+        g_local_asserted.seq = nonlocal;
+        g_local_asserted.dev = g_tx_dev;
+        g_local_asserted.ino = g_tx_ino;
+    }
+    if(rc == 0 && (bt_work_mode || !strncmp(frame, "0666", 4))){
+        int next = -1;
+        if(bound_player_locked(generation)){
+            if(bt_work_mode)
+                next = 2;
+            else if(strlen(frame) == 12 && !memcmp(frame, "0666000C", 8) && all_hex(frame + 8, 4))
+                next = (int)strtol(frame + 8, NULL, 16);
+        }
+
+        int previous = g_out_mux_gen == generation ? g_fit_mux : -1;
+        if(next < 0 || (next != previous && !(previous < 0 && next == 6))){
+            g_mux_revision++;
+            g_fit_pending = -1;
+            fit_cancel_read_locked();
+        }
+        g_fit_mux = next;
+        g_out_mux_gen = generation;
+        g_out_mux = next < 0 ? -1 : next == 2;
+    }
+    if(rc == 0 && !strncmp(frame, "0715", 4)){
+        g_fit_pending = (int)strtol(frame + 8, NULL, 16);
+        fit_cancel_read_locked();
+    }
     if(rc == 0 && (transport || departure)){ g_transport_wire_ms = receiver_now_ms(); g_transport_wire_have = 1; }
+    if(rc == 0 && transport) g_play_seen = 1;
     if(rc == 0 && departure){
         /* The UI retains its old BT MAC across partial route failures. Once a
          * departure lands, require BT mux + Local work-mode before re-entry. */
-        if(!strncmp(frame, "0666", 4))
-            g_bt_autonext.bt_mux = !strcmp(frame, "0666000C0002");
-        g_bt_autonext.departed = !g_bt_autonext.bt_mux || strcmp(frame, "0657000C0008") != 0;
+        if(bt_work_mode || !strncmp(frame, "0666", 4))
+            g_bt_autonext.bt_mux = bt_work_mode || !strcmp(frame, "0666000C0002");
+        g_bt_autonext.departed = !g_bt_autonext.bt_mux ||
+                                 (!bt_work_mode && strcmp(frame, "0657000C0008") != 0);
     }
     return rc;
 }
@@ -1559,6 +2334,87 @@ static int ipc_send_internal(const char *frame, int policy, unsigned generation)
     pthread_mutex_unlock(&g_tx_mu);
     return rc;
 }
+
+int ipc_folder_prefix_pending(void){
+    return g_rx_old_prefix > 0;
+}
+
+int ipc_folder_dir_valid(const char *dir){
+    size_t len = dir ? strnlen(dir, IPC_FOLDER_DIR_MAX + 1) : 0;
+    return len && len <= IPC_FOLDER_DIR_MAX && dir[0] == '/' && dir[len - 1] != '/' &&
+           !strstr(dir, ".m3u") && !strstr(dir, ".M3U");
+}
+
+int ipc_folder_request(const char *dir, int offset, unsigned generation){
+    if(!ipc_folder_dir_valid(dir) || offset < 0 || offset >= IPC_FOLDER_MAX) return 0;
+    size_t len = strlen(dir);
+    char frame[IPC_FOLDER_DIR_MAX + 13];
+    snprintf(frame, sizeof frame, "0624%04X%04X%s", (unsigned)len + 12, (unsigned)offset, dir);
+    pthread_mutex_lock(&g_recov_mu);
+    int sent = 0;
+    if (!g_rx_ready || g_rx_reopen || !g_tx_bound || generation != g_generation ||
+        g_rx_old_prefix > 0 || g_folder_startup_unknown ||
+        g_folder.state == FOLDER_WAIT || g_folder.state == FOLDER_READY)
+        goto done;
+    for(int i = 0; i < g_folder_unresolved_count; ++i){
+        const folder_key_t *key = &g_folder_unresolved[i];
+        if(folder_same_player(key) && key->offset == offset && !strcmp(key->dir, dir)) goto done;
+    }
+    if(g_folder.state == FOLDER_DRAIN){
+        const folder_key_t *key = &g_folder.key;
+        if((folder_same_player(key) && key->offset == offset && !strcmp(key->dir, dir)) ||
+           g_folder_unresolved_count == FOLDER_UNRESOLVED_MAX) goto done;
+        g_folder_unresolved[g_folder_unresolved_count++] = *key;
+        g_folder.state = FOLDER_IDLE;
+    }
+    g_folder.delivered = 0;
+    sent = ipc_send_internal(frame, SEND_PROBE, generation) == 0;
+    if(sent){
+        g_folder.generation = generation;
+        g_folder.key.offset = offset;
+        memcpy(g_folder.key.dir, dir, len + 1);
+        g_folder.key.player_dev = g_tx_bound_dev;
+        g_folder.key.player_ino = g_tx_bound_ino;
+        g_folder.state = FOLDER_WAIT;
+    }
+done:
+    pthread_mutex_unlock(&g_recov_mu);
+    return sent;
+}
+
+int ipc_folder_take(ipc_folder_page *page){
+    pthread_mutex_lock(&g_recov_mu);
+    int result = -1;
+    if(!g_rx_reopen && g_folder.generation == g_generation){
+        if(g_folder.state == FOLDER_WAIT) result = 0;
+        else if(g_folder.state == FOLDER_READY){
+            *page = g_folder.page;
+            g_folder.delivered = g_folder.key.offset + page->count == page->total;
+            g_folder.state = FOLDER_IDLE;
+            result = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+    return result;
+}
+
+void ipc_folder_cancel(void){
+    pthread_mutex_lock(&g_recov_mu);
+    g_folder.delivered = 0;
+    if(g_folder.state == FOLDER_WAIT) g_folder.state = FOLDER_DRAIN;
+    if(g_folder.state == FOLDER_READY) g_folder.state = FOLDER_IDLE;
+    pthread_mutex_unlock(&g_recov_mu);
+}
+
+int ipc_folder_current(unsigned generation){
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_tx_mu);
+    int current = g_folder.delivered && g_folder.generation == generation &&
+                  folder_peer_locked(generation) == 1;
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return current;
+}
 /* user-action send: a real failure raises the toast flag. */
 static unsigned g_transport_seq; /* main-thread sends and recovery only */
 void ipc_battery_stop_begin(void){
@@ -1581,11 +2437,67 @@ void ipc_battery_stop_end(void){
     memset(&g_battery_stop,0,sizeof g_battery_stop);
     pthread_mutex_unlock(&g_recov_mu);
 }
+/* False resets the hold time (and, once done, fails it: battery_stop_check_locked). */
+void ipc_battery_stop_idle_evidence(int idle){
+    uint64_t now=receiver_now_ms();
+    pthread_mutex_lock(&g_recov_mu);
+    if(g_battery_stop.active){
+        if(!idle){
+            g_battery_stop.idle=0;
+            if(g_battery_stop.done==BATTERY_DONE_IDLE) g_battery_stop.failed=1;
+        } else if(!g_battery_stop.idle || now-g_battery_stop.idle_at>=BATTERY_STOP_IDLE_FRESH_MS){
+            g_battery_stop.idle=1; g_battery_stop.idle_since=now;   /* a sampling gap restarts the hold */
+        }
+        g_battery_stop.idle_at=now;
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+}
+void ipc_sd_close_hold(int on){
+    pthread_mutex_lock(&g_tx_mu);
+    g_checked_close_owned = on;
+    pthread_mutex_unlock(&g_tx_mu);
+}
+static int close_generation_locked(unsigned gen){
+    return g_generation == gen && g_rx_ready && !g_rx_reopen && !g_aa03_off_seq && !g_aa03_chg_seq;
+}
+int ipc_sd_close_valid(unsigned gen){
+    pthread_mutex_lock(&g_recov_mu);
+    int ok = close_generation_locked(gen);
+    pthread_mutex_unlock(&g_recov_mu);
+    return ok;
+}
+/* Both named queues must still belong to the generation that drained. [g_recov_mu, g_tx_mu] */
+static mqd_t close_player_queue(unsigned gen){
+    if(!close_generation_locked(gen) || !g_checked_close_owned || !g_tx_bound || g_tx_bound_gen != gen)
+        return (mqd_t)-1;
+    dev_t dev;
+    ino_t ino;
+    mqd_t ui = mq_open("/ui", O_RDONLY | O_NONBLOCK);
+    int ok = mq_identity(ui, &dev, &ino) == 0 && dev == g_rx_dev && ino == g_rx_ino;
+    if(ui != (mqd_t)-1) mq_close(ui);
+    if(!ok) return (mqd_t)-1;
+    mqd_t player = mq_open("/player", O_WRONLY | O_NONBLOCK);
+    if(mq_identity(player, &dev, &ino) == 0 && dev == g_tx_bound_dev && ino == g_tx_bound_ino)
+        return player;
+    if(player != (mqd_t)-1) mq_close(player);
+    return (mqd_t)-1;
+}
+int ipc_sd_close_cancel(unsigned gen){
+    pthread_mutex_lock(&g_recov_mu); pthread_mutex_lock(&g_tx_mu);
+    mqd_t player = close_player_queue(gen);
+    int rc = -1;
+    if(player != (mqd_t)-1){
+        rc = mq_send(player, "0806000C0000", 12, 0);
+        mq_close(player);
+    }
+    pthread_mutex_unlock(&g_tx_mu); pthread_mutex_unlock(&g_recov_mu);
+    return rc;
+}
 /* A physical play/pause press the player handles itself (V2.57 x2000_key reader in main.c; V2.40 has no reader, so a
  * press there is not seen). It restarts the QUIET clock like a frame diskOS sends. */
 void ipc_note_external_transport(void){
     pthread_mutex_lock(&g_tx_mu);
-    g_transport_wire_ms=receiver_now_ms(); g_transport_wire_have=1;
+    g_transport_wire_ms=receiver_now_ms(); g_transport_wire_have=1; g_play_seen=1;
     pthread_mutex_unlock(&g_tx_mu);
 }
 /* Under g_recov_mu (and g_mu): the stamped frame or key press was QUIET ago or more, measured at `at`. */
@@ -1593,6 +2505,90 @@ static int battery_quiet_since_locked(uint64_t at){
     pthread_mutex_lock(&g_tx_mu);
     int quiet=!g_transport_wire_have || at>=g_transport_wire_ms+BATTERY_STOP_QUIET_MS;
     pthread_mutex_unlock(&g_tx_mu);
+    return quiet;
+}
+#ifdef DISKOS_TEST_OUTPUTS
+static int usb_pause_state_locked(unsigned generation){
+    if(generation != g_generation || !g_confirmed || g_rx_reopen ||
+       !g_ota_audio.valid || !g_ota_audio.received ||
+       g_a2_report.player_generation != generation ||
+       g_a2_report.playback_token != g_state.playback_token ||
+       (g_transport_wire_have &&
+        (g_ota_audio.received <= g_transport_wire_ms ||
+         g_a2_report_ms < g_transport_wire_ms + BATTERY_STOP_QUIET_MS))) return -1;
+    if(a2_stop_state(g_a2_report.state))
+        return a2_report_stop_proof() ? g_a2_report.state : -1;
+    if(!g_a2_report.player_confirmed || g_a2_report.provisional) return -1;
+    return g_a2_report.state;
+}
+int ipc_usb_pause_state(unsigned generation, unsigned *report){
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_mu);
+    *report = g_a2_serial;
+    pthread_mutex_lock(&g_tx_mu);
+    int state = usb_pause_state_locked(generation);
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return state;
+}
+int ipc_usb_pause(unsigned generation, unsigned report){
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_mu);
+    int rc = IPC_SEND_DEFERRED;
+    pthread_mutex_lock(&g_tx_mu);
+    if(!g_battery_stop.active && report == g_a2_serial && usb_pause_state_locked(generation) == 0){
+        if(folder_peer_locked(generation) == 1)
+            rc = ipc_send_locked("0201000C0000", SEND_AUTOMATIC, generation);
+        if(rc == 0){
+            g_transport_seq++;
+            g_resume_toggle = 0;
+            g_resume_after_report = g_a2_serial;
+        }
+    }
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return rc;
+}
+#endif
+/* Snapshot for background update admission. A2 can report pause while the PCM
+ * continues running. A short pause is usable with a confirmed loaded track. */
+int ipc_local_playback_quiet(void){
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_mu);
+    pthread_mutex_lock(&g_tx_mu);
+    /* a607 is sent on source changes. After UI startup, a Local A2 can
+     * supply the source until an a607 arrives. Conflicting evidence blocks. */
+    int local = (g_player_mode < 0 || g_player_mode == 8) &&
+        (g_ota_audio.mode == OTA_LOCAL ||
+         (g_ota_audio.mode == OTA_UNSPECIFIED && g_player_mode == 8 && g_ota_audio.wire_local));
+    int paused_track = g_a2_report.state == 1 && g_ota_audio.loaded && g_state.have_track && g_state.player_confirmed;
+    int session = g_local_publication.state == LOCAL_OPEN && g_rx_ready && !g_rx_reopen &&
+        g_tx_bound && g_tx_bound_gen == g_generation && (g_player_mode < 0 || g_player_mode == 8);
+    int quiet = session && g_ota_audio.valid && local &&
+        g_confirmed && g_confirmed_after_prefix &&
+        g_a2_report.player_generation == g_generation &&
+        g_a2_report.playback_token == g_state.playback_token &&
+        !g_state.provisional && !g_state.path_unavailable &&
+        g_a2_report.state == g_state.state &&
+        !strcmp(g_a2_report.work_mode, g_state.work_mode) &&
+        (a2_report_stop_proof() || paused_track);
+    uint64_t now = receiver_now_ms();
+    int settled = now >= g_a2_report_ms + BATTERY_STOP_QUIET_MS;
+    int current = (!g_transport_wire_have || g_ota_audio.received > g_transport_wire_ms) &&
+        g_a2_report.position_ms == g_state.position_ms;
+    quiet = quiet && settled && current;
+    /* A full queue or a lost reply must not consume the last chance to recover. */
+    static uint64_t next_probe;
+    int refresh = session && !quiet && settled && now >= next_probe &&
+        now >= g_transport_wire_ms + BATTERY_STOP_QUIET_MS;
+    if((quiet || refresh) && folder_peer_locked(g_generation) != 1) quiet = refresh = 0;
+    if(refresh) next_probe = now + 10000;
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    if(refresh) ipc_send_probe("02020008");
     return quiet;
 }
 /* Under g_recov_mu and g_mu: the SD player is not the audio source. The player itself announced AirPlay receiving
@@ -1611,6 +2607,31 @@ static int battery_receiver_drained_locked(void){
         return current && g_a2_serial!=g_battery_stop.report && a2_stop_state(g_a2_report.state);
     return 0;
 }
+/* Under g_recov_mu: power.c's idle evidence is true and was refreshed within BATTERY_STOP_IDLE_FRESH_MS. */
+static int battery_idle_fresh_locked(uint64_t now){
+    return g_battery_stop.idle && now-g_battery_stop.idle_at<BATTERY_STOP_IDLE_FRESH_MS;
+}
+/* [g_tx_mu] The bound player has taken every frame we queued on /player (fence for the idle rule). */
+static int idle_player_queue_empty_tx_locked(mqd_t player){
+    struct mq_attr attr;
+    return player != (mqd_t)-1 && mq_getattr(player, &attr) == 0 && attr.mq_curmsgs == 0;
+}
+/* Under g_recov_mu and g_mu: no play was ever asked for or seen, and the bound /player queue is empty. */
+static int battery_idle_fence_locked(void){
+    pthread_mutex_lock(&g_tx_mu);
+    int ok = !g_play_seen && bound_player_locked(g_generation) && idle_player_queue_empty_tx_locked(g_tx);
+    pthread_mutex_unlock(&g_tx_mu);
+    return ok;
+}
+/* Under g_recov_mu and g_mu: the never-answering player rule (see "battery shutdown" above). */
+static int battery_idle_proof_locked(uint64_t now){
+    return !g_confirmed && g_a2_serial==g_battery_stop.report && !g_battery_stop.sent && !g_rx_reopen &&
+           g_player_mode!=6 && g_player_mode!=10 &&
+           g_battery_stop.mode_sequence==g_mode_change_sequence &&
+           g_battery_stop.probe_sent && now-g_battery_stop.first_probe_at>=BATTERY_STOP_IDLE_MS &&
+           battery_idle_fresh_locked(now) && now-g_battery_stop.idle_since>=BATTERY_STOP_IDLE_MS &&
+           battery_quiet_since_locked(now) && battery_idle_fence_locked();
+}
 /* Under g_recov_mu and g_mu, while active: mark failure on anything that voids the evidence. Returns 1 if failed. */
 static int battery_stop_check_locked(void){
     if(g_rx_reopen || g_battery_stop.generation!=g_generation || g_battery_stop.transport!=g_transport_seq)
@@ -1619,14 +2640,24 @@ static int battery_stop_check_locked(void){
         if(g_battery_stop.done==BATTERY_DONE_LOCAL){
             if(g_a2_report.player_generation!=g_generation || !a2_stop_state(g_a2_report.state))
                 g_battery_stop.failed=1;
+        } else if(g_battery_stop.done==BATTERY_DONE_IDLE){
+            /* Evidence that turned false, a mode change or a receiver voids it; stale evidence only waits (holds 0). */
+            if(!g_battery_stop.idle || g_rx_reopen || g_player_mode==6 || g_player_mode==10 ||
+               g_battery_stop.mode_sequence!=g_mode_change_sequence) g_battery_stop.failed=1;
         } else if(!battery_receiver_drained_locked()) g_battery_stop.failed=1;
     }
     return g_battery_stop.failed;
 }
 static void battery_stop_probe_locked(uint64_t now){
+    /* Idle done: the player stayed silent for IDLE; more probes would only refill the queue the commit needs empty.
+     * A report that still arrives is judged (battery_stop_report_locked fails on anything but a stop). */
+    if(g_battery_stop.done==BATTERY_DONE_IDLE) return;
     if(!g_battery_stop.probed || now-g_battery_stop.probe_at>=BATTERY_STOP_PROBE_MS){
         g_battery_stop.probed=1; g_battery_stop.probe_at=now;
-        ipc_send_internal("02020008",SEND_PROBE,g_generation);
+        if(ipc_send_internal("02020008",SEND_PROBE,g_generation)==0 && !g_battery_stop.probe_sent){
+            g_battery_stop.probe_sent=1;                           /* only a probe that reached the wire counts */
+            g_battery_stop.first_probe_at=receiver_now_ms();
+        }
     }
 }
 static void battery_stop_done_locked(int kind, uint64_t now){
@@ -1664,9 +2695,11 @@ int ipc_battery_stop_poll(void){
             g_battery_stop.transport=++g_transport_seq;
             pthread_mutex_lock(&g_tx_mu);
             if(ipc_send_wire_locked("0201000C0000",SEND_AUTOMATIC,g_generation)!=0) g_battery_stop.failed=1;
-            else { g_transport_wire_ms=receiver_now_ms(); g_transport_wire_have=1; }
+            else { g_transport_wire_ms=receiver_now_ms(); g_transport_wire_have=1; g_play_seen=1; }
             pthread_mutex_unlock(&g_tx_mu);
         }
+    } else if(battery_idle_proof_locked(now)){
+        battery_stop_done_locked(BATTERY_DONE_IDLE,now); done=1;
     }
     if(!g_battery_stop.failed) battery_stop_probe_locked(now);   /* keep the evidence current, also once done */
 out:
@@ -1683,7 +2716,8 @@ int ipc_battery_stop_holds(void){
     if(g_battery_stop.active && !battery_stop_check_locked() && g_battery_stop.done){
         /* A key press or stamped frame since done may be audio again: 0806 waits QUIET so its report is judged
          * (battery_stop_report_locked fails the hold on any report that is not a stop). */
-        int proof=g_battery_stop.done!=BATTERY_DONE_LOCAL ||
+        int proof=g_battery_stop.done==BATTERY_DONE_IDLE ? battery_idle_fresh_locked(now) && battery_idle_fence_locked() :
+                  g_battery_stop.done!=BATTERY_DONE_LOCAL ||
                   (a2_report_stop_proof() &&
                    battery_quiet_since_locked(g_a2_report_ms));
         r=now>=g_battery_stop.done_at+BATTERY_STOP_SETTLE_MS &&
@@ -1693,6 +2727,37 @@ int ipc_battery_stop_holds(void){
     pthread_mutex_unlock(&g_mu); pthread_mutex_unlock(&g_recov_mu);
     return r;
 }
+int ipc_sd_close_commit(unsigned gen, int (*restart)(void), int (*ready)(void)){
+    pthread_mutex_lock(&g_recov_mu); pthread_mutex_lock(&g_mu);
+    int rc = -1, local = g_battery_stop.done == BATTERY_DONE_LOCAL, idle = g_battery_stop.done == BATTERY_DONE_IDLE;
+    uint64_t now = receiver_now_ms();
+    if(close_generation_locked(gen) && g_battery_stop.active && g_battery_stop.done &&
+       !battery_stop_check_locked() && g_battery_stop.mode_sequence == g_mode_change_sequence &&
+       ((g_player_mode != 6 && g_player_mode != 10) || !local) &&
+       now >= g_battery_stop.done_at + BATTERY_STOP_SETTLE_MS &&
+       (!idle || (g_battery_stop.idle && now - g_battery_stop.idle_at < BATTERY_STOP_IDLE_COMMIT_MS)) &&
+       (!local || (a2_report_stop_proof() && g_a2_report.state == g_state.state &&
+                   g_a2_report.playback_token == g_state.playback_token))){
+        pthread_mutex_lock(&g_tx_mu);
+        /* A key can stamp transport without the RX locks. Check under TX before dispatch. */
+        uint64_t quiet_at = local ? g_a2_report_ms : receiver_now_ms();
+        if(!g_transport_wire_have || quiet_at >= g_transport_wire_ms + BATTERY_STOP_QUIET_MS){
+            mqd_t player = close_player_queue(gen);
+            if(player != (mqd_t)-1){
+                /* Idle: nothing asked of the player since it started, and it has taken every queued frame. */
+                if((!idle || (!g_play_seen && idle_player_queue_empty_tx_locked(player))) &&
+                   ready && ready() &&
+                   (!idle || receiver_now_ms() - g_battery_stop.idle_at < BATTERY_STOP_IDLE_COMMIT_MS))
+                    rc = restart ? restart() : mq_send(player, "0806000C0001", 12, 0);
+                mq_close(player);
+            }
+        }
+        pthread_mutex_unlock(&g_tx_mu);
+    }
+    pthread_mutex_unlock(&g_mu); pthread_mutex_unlock(&g_recov_mu);
+    return rc;
+}
+
 /* The shutdown failed closed. Ownership stays (play, next, previous and seek remain refused). Ask the player for a
  * current report: a pause may only be judged on a report that arrived after this. */
 static void battery_fail_probe_locked(void){
@@ -1722,10 +2787,23 @@ static int battery_pause_admit_locked(const char *frame){
     return battery_quiet_since_locked(g_a2_report_ms);
 }
 unsigned ipc_transport_seq(void){ return g_transport_seq; }
-int ipc_send_cmd(const char*frame){
+static int ipc_send_user(const char *frame, const unsigned *expected,
+                         const uint64_t *resume_token){
     /* Capture intent before sending: a toggle of externally playing audio is
      * Pause and must not become a deferred position restore. */
     pthread_mutex_lock(&g_recov_mu);
+    if(expected && (*expected != g_generation || g_rx_reopen)){
+        pthread_mutex_unlock(&g_recov_mu);
+        return -1;
+    }
+    if(folder_play_frame(frame) && (!g_folder.delivered || g_rx_reopen ||
+       g_folder.generation != g_generation || strcmp(frame + 16, g_folder.key.dir))){
+        pthread_mutex_lock(&g_tx_mu);
+        g_tx_stale = 1;
+        pthread_mutex_unlock(&g_tx_mu);
+        pthread_mutex_unlock(&g_recov_mu);
+        return IPC_FOLDER_STALE;
+    }
     if(g_battery_stop.active && !strcmp(frame,"0806000C0001")){
         pthread_mutex_lock(&g_mu);
         uint64_t now=receiver_now_ms();
@@ -1750,6 +2828,10 @@ int ipc_send_cmd(const char*frame){
         pthread_mutex_unlock(&g_recov_mu);
         return rc;
     }
+    if(resume_token && g_battery_stop.active){
+        pthread_mutex_unlock(&g_recov_mu);
+        return -1;
+    }
     int pass=0;
     if(g_battery_stop.active && transport_frame(frame)){
         pass=battery_pause_admit_locked(frame);
@@ -1758,7 +2840,20 @@ int ipc_send_cmd(const char*frame){
             pthread_mutex_unlock(&g_recov_mu); return -1;
         }
     }
-    if(!strncmp(frame,"0100",4) || !strncmp(frame,"0103",4) || !strncmp(frame,"0201",4))
+    if(resume_token){
+        pthread_mutex_lock(&g_mu);
+        if(!g_confirmed || g_local_publication.state != LOCAL_OPEN ||
+           !g_state.have_track || !g_state.player_confirmed ||
+           g_state.provisional || g_state.path_unavailable ||
+           g_state.player_generation != g_generation ||
+           g_state.playback_token != *resume_token){
+            pthread_mutex_unlock(&g_mu);
+            pthread_mutex_unlock(&g_recov_mu);
+            return -1;
+        }
+    }
+    if(!strncmp(frame,"0100",4) || folder_first_frame(frame) ||
+       !strncmp(frame,"0103",4) || !strncmp(frame,"0201",4))
         g_transport_seq++; /* cancel recovery even if the transport send fails */
     int pause=g_confirmed && !g_rx_reopen && g_a2_report.player_generation==g_generation &&
               g_a2_report.player_confirmed && !g_a2_report.provisional && g_a2_report.state==0;
@@ -1774,8 +2869,102 @@ int ipc_send_cmd(const char*frame){
     if(rc == 0 && !strcmp(frame,"0201000C0000")){
         g_resume_toggle=pause ? 0 : g_transport_seq; g_resume_after_report=g_a2_serial;
     }
+    if(resume_token) pthread_mutex_unlock(&g_mu);
     pthread_mutex_unlock(&g_recov_mu);
     return rc;
+}
+int ipc_send_cmd(const char *frame){
+    return ipc_send_user(frame, NULL, NULL);
+}
+int ipc_send_cmd_for_generation(const char *frame, unsigned generation){
+    return ipc_send_user(frame, &generation, NULL);
+}
+int ipc_output_resume_toggle(unsigned generation, uint64_t token){
+    return ipc_send_user("0201000C0000", &generation, &token);
+}
+/* A local volume level clamped for player generation `generation` (ui_set_volume, ui_volume_fit_cap): sent only to
+ * that player. A reattach between the clamp and this send refuses it (-1, no toast), and so does a TX descriptor that
+ * is not the /player bound to this RX generation (the wire guard then asks RX to reattach): a level checked against one
+ * player's cap and report never reaches another. Same lock order and wire path as ipc_send_cmd. */
+int ipc_send_level(const char *frame, unsigned generation){
+    pthread_mutex_lock(&g_recov_mu);
+    int rc = -1;
+    if(generation == g_generation && !g_rx_reopen){
+        rc = ipc_send_internal(frame, SEND_LEVEL, generation);
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+    return rc;
+}
+int ipc_send_bt_user(const char *frame, unsigned generation){
+    if(strcmp(frame, "0666000C0002") && strcmp(frame, "06d5000C0006") && strncmp(frame, "0715", 4))
+        return -1;
+
+    pthread_mutex_lock(&g_recov_mu);
+    int rc = IPC_SEND_DEFERRED;
+    if(generation == g_generation && !g_rx_reopen){
+        rc = ipc_send_internal(frame, SEND_USER, generation);
+        if(g_rx_reopen) rc = IPC_SEND_DEFERRED;
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+    return rc;
+}
+int ipc_fit_edit(int cap, int bt_intent, int new_edit){
+    /* Only the main thread invokes this function. RX acknowledges g_fit_pending. */
+    static int armed, limit;
+    static unsigned generation, seen;
+    static uint64_t route;
+    int sent = 0;
+
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_mu);
+    pthread_mutex_lock(&g_tx_mu);
+
+    int bt = g_out_mux_gen == g_generation ? g_out_mux : -1;
+    if(generation != g_generation || route != g_mux_revision ||
+       !g_rx_ready || g_rx_reopen || bt == 1 || (bt_intent && bt < 0) ||
+       cap < 0){
+        armed = 0;
+        fit_cancel_read_locked();
+    }
+    if(new_edit && cap >= 0 && g_rx_ready && !g_rx_reopen &&
+       bt != 1 && !(bt_intent && bt < 0)){
+        armed = 1;
+        limit = cap > VOL_MAX ? VOL_MAX : cap;
+        generation = g_generation;
+        route = g_mux_revision;
+    }
+
+    if(armed && (new_edit || seen != g_state.volume_seq)){
+        seen = g_state.volume_seq;
+        if(!seen || g_state.volume <= limit){
+            fit_cancel_read_locked();
+        } else if(g_fit_pending < 0 || limit < g_fit_pending){
+            char frame[16];
+            snprintf(frame, sizeof frame, "0715000C%04X", (unsigned)limit);
+            if(ipc_send_locked(frame, SEND_LEVEL, generation) == 0){
+                sent = 1;
+            } else if(!g_rx_reopen){
+                g_fit_read.wanted = 1;
+                g_fit_read.next_ms = receiver_now_ms() + 1000;
+            }
+        } else {
+            g_fit_read.wanted = 1;
+        }
+    }
+
+    if(armed && g_fit_read.wanted && !g_rx_reopen){
+        uint64_t now = receiver_now_ms();
+        if(now >= g_fit_read.next_ms){
+            g_fit_read.next_ms = now + 1000;
+            if(ipc_send_locked("07140008", SEND_PROBE, generation) == 0)
+                g_fit_read.outstanding++;
+        }
+    }
+
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return sent;
 }
 /* background send (state-sync / health probe): silent, never toasts. */
 int ipc_send_probe(const char*frame){ return ipc_send_internal(frame, SEND_PROBE, ipc_generation()); }
@@ -1787,6 +2976,16 @@ int ipc_confirmed_snapshot(unsigned *generation){
     pthread_mutex_unlock(&g_recov_mu);
     return confirmed;
 }
+#ifdef DISKOS_TEST_OUTPUTS
+int ipc_usb_peer_confirmed(unsigned generation){
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_tx_mu);
+    int ok = g_confirmed && folder_peer_locked(generation) == 1;
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return ok;
+}
+#endif
 int ipc_send_automatic(const char *frame, unsigned generation){
     pthread_mutex_lock(&g_recov_mu);
     int r=IPC_SEND_DEFERRED;

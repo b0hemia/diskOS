@@ -7,7 +7,8 @@
 #include <stdint.h>
 #include "sqlite3.h"
 
-int ctl_supported_ver(int os_ver){ return os_ver == 257; }
+/* V2.73 on: 0646 and 0820-0822 SAME (IPC.md:96); the SYSCONFIG descriptor is byte-identical (IPC.md:189-190). */
+int ctl_supported_ver(int os_ver){ return os_ver == 257 || os_ver == 273; }
 
 /* ---- rotation ---------------------------------------------------------------------------------------------------- */
 /* Stock value -> clockwise degrees (mq_ui 0x420e24: value 0,1,2,3 -> lv rotation 2,3,0,1). */

@@ -3,17 +3,17 @@
 # Copyright (C) 2026 diskOS contributors
 # stage-release.sh - assemble the release tarball(s) into build/release/ and generate SHA256SUMS.
 #
-# The release ships as SOURCE (run with your own Python via ./install.sh) plus the native flash
-# tools for the target platform - NOT a bundled onefile binary. Each tarball is self-contained:
-# extract it, run ./install.sh once, then ./diskos-installer.
+# Linux x86-64 stages the onefile and its corresponding source. Other tarballs
+# are source packages with the target platform's native tools.
 #
 # Usage:
 #   build/stage-release.sh [--artifact NAME ...] [TAG ...]
 #   Windows requires --windows-zip PATH, --windows-sha256 HASH and --windows-source-commit COMMIT
 #   from the qualification record for that exact ZIP.
 # --artifact names existing build/release files in the COMPLETE release list.
-# Needs a git checkout with the release committed (git archive of DISKOS_REF, default HEAD).
-# Linux usbboot: build/build-usbboot-pinned.sh; macOS: vendor/setup-macos.sh.
+# Include the linux-x86_64 target whenever the Linux onefile tarball is listed.
+# Set DISKOS_REF to an existing release tag (vMAJOR.MINOR.PATCH).
+# Linux onefile: build/build-linux-onefile.sh; macOS: vendor/setup-macos.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."                        # installer/
 ROOT=$(pwd)
@@ -40,9 +40,12 @@ done
 for name in "${artifacts[@]}"; do
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$name" != SHA256SUMS && "$name" != SHA256SUMS.new ]] || fail "bad artifact name: $name"
   [ -f "$REL/$name" ] && [ ! -L "$REL/$name" ] || fail "missing regular artifact: $name"
-done
-for tag in "${tags[@]}"; do
-  case "$tag" in linux-x86_64|linux-arm64|macos-x86_64|macos-arm64|windows-x86_64) ;; *) fail "unsupported tag: $tag";; esac
+  case "$name" in
+    diskos-installer-macos-*.tar.gz)
+      python3 -I -B "$ROOT/build/check_macos_minos.py" "$REL/$name" ||
+        fail "macOS compatibility check failed for $name"
+      ;;
+  esac
 done
 if [[ " ${tags[*]} " == *" windows-x86_64 "* ]]; then
   [[ "$windows_commit" =~ ^[0-9a-f]{40}$ ]] || fail "recorded qualified Windows source commit is required (full SHA)"
@@ -60,13 +63,23 @@ if [ "$#" -eq 0 ]; then
   _arch=$(uname -m); case "$_arch" in amd64) _arch=x86_64;; aarch64|arm64) _arch=arm64;; esac
   set -- "${_os}-${_arch}"
 fi
+for tag in "$@"; do
+  case "$tag" in linux-x86_64|macos-x86_64|macos-arm64|windows-x86_64) ;; *) fail "unsupported tag: $tag";; esac
+done
 
-# The tarball is built from `git archive` of REF (default HEAD), never from the working tree, so untracked
-# local files (scratch tools, unused assets, signing keys) cannot leak in. Commit what belongs in the release
-# first; set DISKOS_REF=<tag|commit> to stage something other than HEAD.
-REF=${DISKOS_REF:-HEAD}
-REV=$(git -C "$ROOT" rev-parse --verify --quiet "$REF^{commit}") || { echo "bad ref: $REF" >&2; exit 1; }
+if [[ " ${artifacts[*]} " == *" diskos-installer-linux-x86_64.tar.gz "* &&
+      " $* " != *" linux-x86_64 "* ]]; then
+  fail 'include the linux-x86_64 target to verify the Linux tarball against the release tag'
+fi
+
+# Pin the release tag's commit for the archive and qualification checks.
+REF=${DISKOS_REF:-}
+[[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "set DISKOS_REF to an existing release tag (e.g. DISKOS_REF=v1.2.3)"
 [ "$(git -C "$ROOT" rev-parse --show-toplevel)" = "$ROOT" ] || { echo "installer/ must be the git root" >&2; exit 1; }
+REV=$(
+  tag_object=$(git -C "$ROOT" show-ref --verify --hash "refs/tags/$REF" 2>/dev/null) &&
+    git -C "$ROOT" rev-parse --verify --quiet "$tag_object^{commit}"
+) || fail "set DISKOS_REF to an existing release tag pointing to a commit (e.g. DISKOS_REF=v1.2.3)"
 [ -z "$windows_zip" ] || [ "$REV" = "$windows_commit" ] || fail "archive revision differs from qualified Windows source commit: $REV != $windows_commit"
 
 # Paths that must NEVER appear in a tarball, even if someone commits them by mistake (checked after extract).
@@ -210,7 +223,15 @@ for TAG in "$@"; do
   python3 "$ROOT/build/verify_git_blobs.py" "$ROOT" "$dest" "$TAG" --ref "$REV"
   if [[ "$TAG" == linux-* ]]; then
     # Use the current validator, but compare inputs only with the archive export.
-    python3 "$ROOT/build/usbboot_manifest.py" check "$dest" "$dest/vendor/$TAG" "$TAG"
+    if ! python3 "$ROOT/build/usbboot_manifest.py" check "$dest" "$dest/vendor/$TAG" "$TAG" ||
+       ! "${DISKOS_LINUX_PYTHON:-python3}" -B "$ROOT/build/linux_onefile.py" "$ROOT/dist" "$dest" "$REV"; then
+      rm -rf "$stage"; exit 1
+    fi
+    for f in README.md RECOVERY.txt udev/70-diskos-maskrom.rules install-udev.sh; do
+      if [ ! -s "$dest/$f" ] || [ -L "$dest/$f" ]; then
+        rm -rf "$stage"; fail "missing regular Linux release file: $f"
+      fi
+    done
   fi
   if [[ "$TAG" == macos-* ]]; then
     mkdir -p "$dest/vendor/$TAG/lib"
@@ -248,6 +269,9 @@ for TAG in "$@"; do
         rm -rf "$stage"; exit 1
       fi
     done
+    if ! python3 -I -B "$ROOT/build/check_macos_minos.py" "$dest/vendor/$TAG"; then
+      rm -rf "$stage"; fail "macOS compatibility check failed for staged $TAG"
+    fi
   fi
 
   if [ "$TAG" = windows-x86_64 ]; then
@@ -308,8 +332,35 @@ PYWIN
     rm -rf "$stage"; exit 1
   fi
 
+  if [ "$TAG" = linux-x86_64 ]; then
+    # Keep the tagged source and native tool provenance together, including
+    # the GPL/LGPL corresponding sources and recipes for rebuilding the tools.
+    mv "$dest" "$stage/source"
+    mkdir "$dest"
+    mv "$stage/source" "$dest/source"
+    for f in RECOVERY.txt LICENSE NOTICE.md licenses udev; do
+      cp -a "$dest/source/$f" "$dest/$f"
+    done
+    printf '%s\n' '# diskOS Installer for Linux' '' \
+      'See [Linux setup](source/docs/INSTALL.md#linux) and the [project README](source/README.md).' > "$dest/README.md"
+    install -m 0755 "$dest/source/install-udev.sh" "$dest/install-udev.sh"
+    install -m 0755 "$ROOT/dist/diskos-installer" "$dest/diskos-installer"
+    cp "$ROOT/dist/linux-onefile-inventory.json" "$dest/"
+    cp -a "$ROOT/dist/linux-runtime" "$dest/"
+    # Recheck the copied bytes before constructing the public archive.
+    if ! "${DISKOS_LINUX_PYTHON:-python3}" -B "$ROOT/build/linux_onefile.py" "$dest" "$dest/source" "$REV"; then
+      rm -rf "$stage"; exit 1
+    fi
+    mv -T "$dest/linux-runtime" "$dest/licenses/linux-runtime"
+  fi
   out="$REL/diskos-installer-$TAG.tar.gz"
-  tar -czf "$out" -C "$stage" diskos-installer
+  if [ "$TAG" = linux-x86_64 ]; then
+    epoch=$(git -C "$ROOT" show -s --format=%ct "$REV")
+    LC_ALL=C tar --sort=name --format=gnu --mtime="@$epoch" --owner=0 --group=0 \
+      --numeric-owner --mode='u+rw,go+r,go-w,a+X' -cf - -C "$stage" diskos-installer | gzip -n > "$out"
+  else
+    tar -czf "$out" -C "$stage" diskos-installer
+  fi
   rm -rf "$stage"
   echo "  -> $out"
   made+=("diskos-installer-$TAG.tar.gz")
@@ -328,34 +379,39 @@ NOTES="$REL/RELEASE_NOTES.md"
 cat > "$NOTES" <<'EOF'
 # diskOS installer - release
 
-Installer for diskOS on the FiiO Snowsky Disc. Runs from source with your own Python (GUI + CLI). It
+Installer for diskOS on the FiiO Snowsky Disc (GUI + CLI). It
 builds a diskOS image *from your own official FiiO firmware zip* (FiiO's rootfs is never
 redistributed), flashes over mask-ROM with a bad-block-aware verify-every-block writer, and keeps a
 checksum-verified stock image so **restore/remove is one action**.
 
-## What's in the tarball
-Source + the native flash tools for the platform. **No bundled Python** - you run it with your own.
+EOF
+if [[ " ${made[*]} " == *" diskos-installer-linux-x86_64.tar.gz "* ]]; then
+cat >> "$NOTES" <<'EOF'
+## What's in the Linux tarball
+The Linux x86-64 tarball includes the standalone installer, the USB permission rule,
+licences and corresponding source. It targets glibc 2.31 or newer (Debian 11 or
+newer) and includes Python and Tk. A desktop session with X11 or XWayland is
+needed for the GUI. Device detection uses the host libusb-1.0.
 
-## Setup
+## Linux x86-64 setup
 ```
-tar -xzf diskos-installer-<platform>.tar.gz
+tar -xzf diskos-installer-linux-x86_64.tar.gz
 cd diskos-installer
-./install.sh          # builds a local .venv, installs pyusb + pycryptodome
-./diskos-installer doctor
+chmod +x diskos-installer
+sudo ./install-udev.sh
+./diskos-installer
 ```
-Needs Python 3.8+. The GUI additionally needs Tk. Release bundles include the native flash and
-squashfs tools; the macOS bundle includes a private libusb. On Linux, device detection needs the
-system libusb-1.0 package. `install.sh` checks for missing components.
+Install the udev rule once. See the bundled README for other platforms and
+source setup (Python 3.8+).
+EOF
+fi
+cat >> "$NOTES" <<'EOF'
 
 ## Install / restore / remove
 See the bundled `README.md`. Requires putting the device in mask-ROM (power off, hold Vol-Down, plug
 USB). ~20 min; normally recoverable via mask-ROM, but not guaranteed.
 
-## Honest status
-Enthusiast flasher. Linux flashing is tested on real hardware; see the release notes for the test
-status of each firmware version. macOS: image builds work, and device flashing has been verified by a
-user on Apple Silicon (Intel is expected to work but is not confirmed); see the README.
-Not affiliated with FiiO.
+See the README for supported firmware and host platforms.
 EOF
 echo "  -> $NOTES"
 made+=(RELEASE_NOTES.md)

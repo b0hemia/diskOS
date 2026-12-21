@@ -3,6 +3,7 @@
 #include "screens.h"
 #include "custom_saver_overlay.h"
 #include "theme.h"
+#include "theme_engine.h"
 #include "theme_kit.h"
 #include "i18n.h"
 
@@ -14,7 +15,7 @@
  * Samples and pills exist only here: build() turns the overlay feed's preview mode on (custom_ov_feed_preview), so an empty Now Playing
  * or Weather overlay shows a labelled sample; the lock screen never sets it and stop() always clears it. One pill at a time, bottom
  * centre: "Sample data" (wins: it labels invented content), else "Weather is off", else (no usable image: the Minimal fallback lives in
- * the saver's own root and cannot be reused without a copy) "No image saved" over black.
+ * the saver's own root and cannot be reused without a copy) "No image saved" over the preview background.
  *
  * STOP: the GIF object (its destructor closes the decoder and the file and deletes its timer), the overlay group, the decode-cache
  * entry and the weather hold are deleted, not hidden, on Back, swipe, Home, Quick Settings, the saver (custom_preview_leave from
@@ -51,7 +52,7 @@ static void pill(int kind)   /* one pill (24 px, bottom centre, over the group's
     lv_obj_set_flex_align(p, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_t *t = lv_label_create(p);
     kit_keep(t);
-    lv_label_set_text(t, tr(kind == PILL_SAMPLE ? "Sample data" : kind == PILL_WX_OFF ? "Weather is off" : "No image saved"));
+    lv_label_set_text(t, kind == PILL_SAMPLE ? tr("Sample data") : kind == PILL_WX_OFF ? tr("Weather is off") : tr("No image saved"));
     lv_obj_set_style_text_font(t, TF(UI_14), 0);
     lv_obj_set_style_text_color(t, theme_color_from_rgb(PV_WHITE), 0);
     lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 304);
@@ -71,14 +72,26 @@ static void stop(void)   /* the feed's preview mode ends with the composition: t
     pill(PILL_NONE);
 }
 
+static bool has_procedural_bezel(void)
+{
+    const theme_engine_t *engine = theme_engine_active();
+    const theme_def_t *def = theme_def();
+    return engine ? engine->texture == THEME_TEX_BEZEL && engine->background[theme_variant()] < 0
+                  : def && def->texture == THEME_TEX_BEZEL;
+}
+
 static void build(void)
 {
     if(!s_root) return;
     if(!ui_screen_backlight_on()){ s_dark = 1; return; }
     s_dark = 0;
     custom_ov_feed_preview(note);
-    if(saver_custom_preview_start(s_root)) note();
-    else{ custom_ov_feed_preview(NULL); pill(saver_custom_preview_on() ? PILL_NONE : PILL_NO_IMAGE); }   /* black base + the pill */
+    bool started = saver_custom_preview_start(s_root);
+    bool empty = !started && !saver_custom_preview_on();
+    if(has_procedural_bezel())
+        lv_obj_set_style_bg_color(s_root, empty ? TC(CANVAS) : theme_color_from_rgb(PV_BLACK), 0);
+    if(started) note();
+    else{ custom_ov_feed_preview(NULL); pill(empty ? PILL_NO_IMAGE : PILL_NONE); }
     if(s_back) lv_obj_move_foreground(s_back);   /* the container was added last: Back stays on top */
 }
 
@@ -104,7 +117,7 @@ void custom_preview_create(lv_obj_t *root)
 {
     s_root = root;
     kit_isolate(root);
-    lv_obj_set_style_bg_color(root, theme_color_from_rgb(PV_BLACK), 0);   /* black whatever the theme, as the lock screen */
+    lv_obj_set_style_bg_color(root, theme_color_from_rgb(PV_BLACK), 0);
     lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(root, root_ev, LV_EVENT_ALL, NULL);
     lv_obj_t *bk = lv_obj_create(root);   /* the Back disc of the approved picker preview, where the header's Back is */

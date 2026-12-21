@@ -97,10 +97,9 @@ logs and a `--help` smoke result. See `../build/USBBOOT_MANIFEST.md` for the for
 Build twice with the same inputs/image/epoch in different fresh directories and
 compare candidate hashes before qualification. The recipe never writes vendor/.
 
-The macOS arm64 tools use separate Homebrew inputs: squashfs-tools 4.7.5,
-libusb 1.0.30, lzo 2.10, lz4 1.10.0, xz 5.8.4 and zstd 1.5.7.
-Their archives, squashfs patch, formula snapshots and relink instructions
-are in [`macos-arm64/README.md`](macos-arm64/README.md).
+`vendor/setup-macos.sh` builds the macOS tools from pinned upstream archives
+and the squashfs Darwin patch. See [`macos-arm64/README.md`](macos-arm64/README.md)
+for the exact versions, hashes, build steps and libusb relink instructions.
 
 ## The LGPL-2.1 relink path for libusb and glibc (usbboot)
 

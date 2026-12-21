@@ -52,7 +52,7 @@ class Fake:
         self.calls.append(("identify", path, expected))
         if self.ident_err:
             raise self.ident_err
-        return fr.ZipIdentity(expected, path)
+        return fr.ZipIdentity(expected if isinstance(expected, str) else expected[0], path)
 
     def check_space(self, ver, path=None):
         if self.space_err:
@@ -71,7 +71,7 @@ class Fake:
             raise self.plan_err
         if self.plan_err:
             raise fr.FirmwareResolveError("Cannot restore: no saved stock backup")
-        return fr.RestorePlan("backup", "240")
+        return fr.RestorePlan("backup", getattr(self, "plan_version", "240"))
 
 
 class FirmwareFlow(unittest.TestCase):
@@ -136,8 +136,8 @@ class FirmwareFlow(unittest.TestCase):
     # ---- 01-04
     def test_01_idle_dropdown_and_hint(self):
         app = self._app()
-        self.assertEqual(list(app.fw_combo.cget("values")), ["V2.57 (latest)", "V2.40", "V2.28", "V2.09"])
-        self.assertEqual(app.fw_ver_var.get(), "V2.57 (latest)")
+        self.assertEqual(list(app.fw_combo.cget("values")), ["V2.57", "V2.73", "V2.40", "V2.28", "V2.09"])
+        self.assertEqual(app.fw_ver_var.get(), "V2.57")
         self.assertEqual(str(app.fw_combo.cget("state")), "readonly")
         self.assertEqual(self.texts(), ["Get firmware downloads the official FiiO V2.57 firmware (106 MB) and checks it. "
                                         "Nothing is sent about your Disc."])
@@ -353,7 +353,7 @@ class FirmwareFlow(unittest.TestCase):
     def test_11_restore_saved_image_is_one_click_and_downloads_nothing(self):
         app = self._app(saved=True)
         app._set_mode("restore")
-        self.assertIsNone(app.fw_get)
+        self.assertIsNotNone(app.fw_get)           # the selector stays visible beside the saved image
         self.assertEqual(self.texts(), ["Nothing is downloaded."])
         seen = []
         with mock.patch.object(gui.service, "do_restore", side_effect=lambda p, r, c: seen.append(dict(p)) or {}):
@@ -367,8 +367,10 @@ class FirmwareFlow(unittest.TestCase):
         app._set_mode("restore")
         self.fake.plan_err = True
         app._on_action()
-        self.pump(lambda: app.fw_get is not None, "rebuild layout")
+        self.pump(lambda: not app._fw_busy and not app._restore_saved, "rebuild layout")
         self.assertIsNotNone(app.restore_fw_var)
+        self.assertFalse(app._restore_saved)
+        self.assertIn("Get firmware downloads the official", self.texts()[0])     # the firmware prompt returns
 
     def test_11_restore_plan_os_error_falls_back_and_does_not_stick(self):
         import errno
@@ -377,15 +379,17 @@ class FirmwareFlow(unittest.TestCase):
         self.fake.plan_err = OSError(errno.ENOSPC, "No space left on device")
         with mock.patch.object(app, "_launch") as launch:
             app._on_action()
-            self.pump(lambda: app.fw_get is not None, "rebuild layout")
+            self.pump(lambda: not app._fw_busy and not app._restore_saved, "rebuild layout")
         launch.assert_not_called()
         self.assertFalse(app._fw_busy)
         self.assertIsNotNone(app.restore_fw_var)
+        self.assertFalse(app._restore_saved)
+        self.assertIn("Get firmware downloads the official", self.texts()[0])
 
     def test_12_restore_rebuild_uses_the_same_flow(self):
         app = self._app(saved=False)
         app._set_mode("restore")
-        self.assertEqual(app.fw_ver_var.get(), "V2.57 (latest)")
+        self.assertEqual(app.fw_ver_var.get(), "V2.57")
         self.assertIn("Get firmware downloads the official FiiO V2.57", self.texts()[0])
         self.fake.cached = CACHE
         app.fw_get.invoke()

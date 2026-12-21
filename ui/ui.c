@@ -6,7 +6,12 @@
 #include "ui_dialog.h"
 #include "theme.h"
 #include "theme_kit.h"
+#include "theme_engine.h"
 #include "lvgl/lvgl.h"
+#include "lvgl/src/indev/lv_indev_private.h"
+#include "lvgl/src/widgets/arc/lv_arc_private.h"
+#include "lvgl/src/misc/lv_text_private.h"
+#include <hb.h>
 #include "art.h"
 #include "netart.h"
 #include "ipc.h"
@@ -66,7 +71,7 @@ static lv_obj_t *spindle;       /* vinyl-style centre label (hidden in Cover mod
 /* full-screen album-art view - reuses the stock player's /usr/data/fiio/cover.png (364px sharp,
  * incl. its online-fetched art). Tap the cover to open, tap again to close. Overlay on the NP root. */
 static lv_obj_t *fsart, *fsart_img, *fsart_title, *fsart_artist;
-static int fsart_on;
+static int fsart_on, fsart_fading;
 static lv_obj_t *title;
 static lv_obj_t *artist;
 static lv_obj_t *album;   /* also hosts the track position: "N / M" or "Album [U+00B7] N/M" */
@@ -97,6 +102,9 @@ static lv_obj_t *t_elapsed;
 static lv_obj_t *t_remain;
 
 static lv_color_t accent;
+static _Atomic int g_accent_mode = 0;   /* read by art worker/prewarm threads -> atomic */
+static uint32_t    g_accent_color = 0xF23260;   /* UI-thread only */
+
 static char last_path[TRACK_PATH_MAX];
 static char g_stat_path[TRACK_PATH_MAX];   /* last track counted in play history (count once per new track) */
 static int g_cast_played;       /* 15c: main.c's receiver confirmation (PLAYING on the facade track's own media); the play-history gate while casting */
@@ -163,13 +171,9 @@ static int np_identity_current(const np_identity *id){
     np_identity fresh = np_identity_of(&st);
     return np_identity_equal(id, &fresh);
 }
-/* A seek and a back/hub swipe can both start anywhere on the ring, so we tell
- * them apart by DIRECTION: a seek follows the ring (curved / has a vertical
- * component) while back/hub is a long, straight, horizontal slide. Once a drag
- * looks horizontal we freeze the bar (no seek preview) and let the main loop
- * navigate; otherwise the ring scrubs as normal. */
 static int g_seek_sx, g_seek_sy;   /* seek gesture press origin */
 static int g_seek_cand;            /* press landed on the ring band (seek candidate) */
+static enum { SEEK_RING_NONE, SEEK_RING_PENDING, SEEK_RING_DRAG } g_seek_ring_press;
 static int g_seek_on;              /* seek confirmed & actively scrubbing */
 
 static void mmss(long ms, char *buf, size_t len)
@@ -295,10 +299,8 @@ static int set_label_text_changed(lv_obj_t *obj, const char *txt)
 
 /* ---- Now Playing seek recognizer ---------------------------------------
  * The ring is DISPLAY-ONLY (not clickable); main.c feeds raw touch into these.
- * A seek is recognized only when the press lands on the ring band within the
- * progress sweep (and below the top drawer zone) AND the drag follows the ring
- * rather than being a straight horizontal nav slide -- so nav swipes and the
- * top-drawer pull never move the arc. "Classify first, move the arc second." */
+ * A press on the drawn arc takes priority, including where it crosses the top
+ * drawer band. The wider grab band still yields to horizontal navigation. */
 #define RING_CX  180
 #define RING_CY  180
 static int g_ring_d = ARC_D;      /* the drawn ring diameter; the seek band follows it ("something": at the bezel) */
@@ -307,49 +309,17 @@ static int g_ring_d = ARC_D;      /* the drawn ring diameter; the seek band foll
 /* A theme may seek on a straight bar instead of the ring (ui_np_seek_line): the band is then the bar's box. */
 static int g_np_backdrop_on = 1;       /* the blurred cover behind Now Playing (a theme may turn it off) */
 static lv_obj_t *backdrop;
-void ui_np_backdrop_enabled(int on){ g_np_backdrop_on = on; if(!on && backdrop) lv_obj_add_flag(backdrop, LV_OBJ_FLAG_HIDDEN); }
+void ui_np_backdrop_enabled(int on){ if(theme_engine_previewing()) return; g_np_backdrop_on = on; if(!on && backdrop) lv_obj_add_flag(backdrop, LV_OBJ_FLAG_HIDDEN); }
 static int g_pp_filled;               /* the theme's play key is an accent-filled button (ui_np_pp_filled) */
-void ui_np_pp_filled(int on){ g_pp_filled = on; }
+void ui_np_pp_filled(int on){ if(theme_engine_previewing()) return; g_pp_filled = on; }
 static lv_obj_t *g_seek_bar;          /* the line-seek bar (lv_bar or lv_slider), NULL = ring */
 static int32_t g_seek_shown;          /* the value last shown by seek_show() */
+#ifdef DISKOS_HOST
 #define SOME_RING_DOTS 112
 static lv_obj_t *g_some_ring_dot[SOME_RING_DOTS];
 static int g_some_ring_bucket;
-/* The hi-fi bezel has minute marks at 6 degree intervals. Only marks whose lit state
- * changes are invalidated; the arc below them still supplies the seek recognizer. */
-#define HIFI_TICKS 47
-static lv_obj_t *g_hifi_tick[HIFI_TICKS];
-static lv_point_precise_t g_hifi_tick_pts[HIFI_TICKS][2];
-static int g_hifi_bucket;
+static kit_bezel_ticks_t g_hifi_ticks;
 static int hifi_np_active(void){ return !strcmp(theme_kit()->id, "hi-fi"); }
-static void hifi_ticks_show(int value){
-    int bucket = (value * HIFI_TICKS + 500) / 1000;
-    if(bucket < 0) bucket = 0;
-    if(bucket > HIFI_TICKS) bucket = HIFI_TICKS;
-    int lo = bucket < g_hifi_bucket ? bucket : g_hifi_bucket;
-    int hi = bucket > g_hifi_bucket ? bucket : g_hifi_bucket;
-    for(int i = lo; i < hi; i++)
-        if(g_hifi_tick[i]) lv_obj_set_style_line_color(g_hifi_tick[i],
-                                i < bucket ? TC(ACCENT_PRIMARY) : TC(DOT_GRID), 0);
-    g_hifi_bucket = bucket;
-}
-static void hifi_ticks_create(lv_obj_t *parent){
-    g_hifi_bucket = 0;
-    for(int i = 0; i < HIFI_TICKS; i++){
-        int deg = 132 + 6 * i;
-        double a = deg * 3.141592653589793 / 180.0;
-        int major = (deg % 30) == 0;
-        g_hifi_tick_pts[i][0] = (lv_point_precise_t){ 180 + (major ? 166 : 170) * cos(a),
-                                                       180 + (major ? 166 : 170) * sin(a) };
-        g_hifi_tick_pts[i][1] = (lv_point_precise_t){ 180 + 175 * cos(a), 180 + 175 * sin(a) };
-        lv_obj_t *tick = lv_line_create(parent);
-        lv_line_set_points(tick, g_hifi_tick_pts[i], 2);
-        lv_obj_set_style_line_width(tick, major ? 2 : 1, 0);
-        lv_obj_set_style_line_color(tick, TC(DOT_GRID), 0);
-        lv_obj_clear_flag(tick, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        g_hifi_tick[i] = tick;
-    }
-}
 static void some_ring_show(int value){
     int bucket = (value * SOME_RING_DOTS + 500) / 1000;
     if(bucket < 0) bucket = 0;
@@ -367,39 +337,58 @@ static void some_ring_create(lv_obj_t *parent){
     int radius = g_ring_d / 2 - 3;
     for(int i = 0; i < SOME_RING_DOTS; i++){
         double a = (ARC_ROT + (double)ARC_SWEEP * i / (SOME_RING_DOTS - 1)) * 3.141592653589793 / 180.0;
-        lv_obj_t *dot = lv_obj_create(parent);
-        lv_obj_remove_style_all(dot);
-        lv_obj_set_size(dot, 4, 4);
-        lv_obj_set_pos(dot, RING_CX + (int)lround(radius * cos(a)) - 2,
-                            RING_CY + (int)lround(radius * sin(a)) - 2);
-        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(dot, TC(CONTROL_TRACK), 0);
-        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-        lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        g_some_ring_dot[i] = dot;
+        g_some_ring_dot[i] = kit_ring_dot(parent, RING_CX + (int)lround(radius * cos(a)) - 2,
+                                         RING_CY + (int)lround(radius * sin(a)) - 2, TC(CONTROL_TRACK));
     }
     lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, LV_PART_KNOB);
 }
+#endif
 static void seek_show(int32_t v){
     g_seek_shown = v;
-    int hifi = hifi_np_active();
+    const theme_engine_t *engine = theme_engine_active();
+#ifdef DISKOS_HOST
+    int hifi = !engine && hifi_np_active();
     if(theme_trait(THEME_TRAIT_MATRIX_CLOCK)) some_ring_show(v);
-    else if(!hifi) lv_arc_set_value(ring, v);
-    if(hifi) hifi_ticks_show(v);
-    if(theme_kit()->np_progress) theme_kit()->np_progress(v);
+    else if(!hifi && (!engine || (!engine->bezel_progress && !engine->dotted_progress))) lv_arc_set_value(ring, v);
+    if(hifi) kit_bezel_update(&g_hifi_ticks, v, TC(DOT_GRID), TC(ACCENT_PRIMARY));
+#else
+    if(!engine || (!engine->bezel_progress && !engine->dotted_progress)) lv_arc_set_value(ring, v);
+#endif
+    if(engine && (engine->segmented_progress || engine->bezel_progress || engine->dotted_progress)) theme_engine_progress_update(ring, v);
+#ifdef DISKOS_HOST
+    else if(theme_kit()->np_progress) theme_kit()->np_progress(v);
+#endif
     if(g_seek_bar){
         if(lv_obj_check_type(g_seek_bar, &lv_slider_class)) lv_slider_set_value(g_seek_bar, v, LV_ANIM_OFF);
         else lv_bar_set_value(g_seek_bar, v, LV_ANIM_OFF);
     }
 }
+static void seek_line_retire(void){
+    if(!g_seek_cand) return;
+    g_seek_blocked = 1;
+    g_seek_on = g_scrubbing = 0;
+}
+
+static void seek_line_deleted(lv_event_t *e){
+    if(lv_event_get_target(e) != g_seek_bar) return;
+    seek_line_retire();
+    g_seek_bar = NULL;
+}
+
 void ui_np_seek_line(lv_obj_t *bar){
-    g_seek_bar = bar;
-    if(bar){
-        if(lv_obj_check_type(bar, &lv_slider_class)) lv_slider_set_range(bar, 0, 1000); else lv_bar_set_range(bar, 0, 1000);
-        seek_show(g_seek_shown);
+    if(bar != g_seek_bar){
+        if(bar && !lv_obj_add_event_cb(bar, seek_line_deleted, LV_EVENT_DELETE, NULL))
+            return;
+        if(g_seek_bar) lv_obj_remove_event_cb(g_seek_bar, seek_line_deleted);
+        seek_line_retire();
+        g_seek_bar = bar;
     }
+    if(!bar) return;
+    if(lv_obj_check_type(bar, &lv_slider_class)) lv_slider_set_range(bar, 0, 1000);
+    else lv_bar_set_range(bar, 0, 1000);
+    seek_show(g_seek_shown);
 }
 static int seek_on_band(int x, int y, int tol){
     if(g_seek_bar){
@@ -418,6 +407,35 @@ static double seek_rel_angle(int x, int y){
     while(rel >= 360.0) rel -= 360.0;
     return rel;   /* degrees from the start of the sweep, clockwise */
 }
+static bool seek_hits_ring(int x, int y, bool in_sweep){
+    int outer = RING_R;
+    int inner = outer - lv_obj_get_style_arc_width(ring, LV_PART_MAIN);
+    const theme_engine_t *engine = theme_engine_active();
+    bool bezel = engine && engine->bezel_progress;
+#ifdef DISKOS_HOST
+    bezel |= !engine && hifi_np_active();
+#endif
+    if(bezel){                    /* the Hi-Fi ticks extend beyond the LVGL arc box */
+        inner = 166;
+        outer = 175;
+    }
+    inner--;                      /* include the antialiased edge of the stroke */
+    outer++;
+    int dx = x - RING_CX, dy = y - RING_CY;
+    int dist_sq = dx*dx + dy*dy;
+    if(in_sweep && dist_sq >= inner*inner && dist_sq <= outer*outer) return true;
+    if(bezel || lv_obj_get_style_bg_opa(ring, LV_PART_KNOB) == LV_OPA_TRANSP) return false;
+
+    /* The visible thumb extends past the stroke on both sides. */
+    int half_width = lv_obj_get_style_arc_width(ring, LV_PART_INDICATOR) / 2;
+    int radius = RING_R - half_width;
+    int angle = lv_arc_get_rotation(ring) + (int)lv_arc_get_angle_end(ring) +
+                lv_arc_get_knob_offset(ring);
+    dx -= (radius * lv_trigo_sin(angle + 90)) >> LV_TRIGO_SHIFT;
+    dy -= (radius * lv_trigo_sin(angle)) >> LV_TRIGO_SHIFT;
+    int thumb_radius = half_width + lv_obj_get_style_pad_left(ring, LV_PART_KNOB);
+    return dx*dx + dy*dy <= thumb_radius*thumb_radius;
+}
 static int32_t seek_pt_to_value(int x, int y){
     if(g_seek_bar){
         lv_area_t a; lv_obj_get_coords(g_seek_bar, &a);
@@ -435,19 +453,22 @@ static int32_t seek_pt_to_value(int x, int y){
 
 /* press: returns 1 if this touch could be a seek (and arms the recognizer) */
 int ui_np_seek_press(int x, int y){
-    g_seek_cand = 0; g_seek_on = 0; g_scrubbing = 0;   /* also clears a stuck scrub from a missed release */
+    ui_np_seek_cancel();   /* also clears a stuck scrub from a missed release */
     lv_point_t p = { .x = x, .y = y };
     if(btn_beam && !lv_obj_has_flag(btn_beam, LV_OBJ_FLAG_HIDDEN) &&
        lv_obj_hit_test(btn_beam, &p)) return 0;
     if(btn_mode && !lv_obj_has_flag(btn_mode, LV_OBJ_FLAG_HIDDEN) &&
        lv_obj_hit_test(btn_mode, &p)) return 0;
-    if(y < 40) return 0;                          /* top drawer zone */
     if(y >= HOME_SWIPE_Y) return 0;               /* bottom edge band: the Home swipe starts here, never a seek */
     if(ui_receiver_active()) return 0;                                    /* nothing to seek */
     if(g_track_dur <= 0 && g_seek_available) return 0;
-    if(!seek_on_band(x, y, 34)) return 0;         /* not on the ring (grab band) */
-    if(g_seek_bar){ if(x < 64) return 0; }        /* line seek: a touch from the left edge stays a back swipe */
-    else if(seek_rel_angle(x, y) > ARC_SWEEP) return 0;/* in the bottom gap (transport buttons), not the arc */
+    if(g_seek_bar){
+        if(y < 40 || x < 64 || !seek_on_band(x, y, 34)) return 0;
+    } else {
+        bool in_sweep = seek_rel_angle(x, y) <= ARC_SWEEP;
+        if(seek_hits_ring(x, y, in_sweep)) g_seek_ring_press = SEEK_RING_PENDING;
+        else if(!in_sweep || y < 40 || !seek_on_band(x, y, 34)) return 0;
+    }
     g_seek_sx = x; g_seek_sy = y; g_seek_cand = 1;
     g_seek_blocked = !g_seek_available || !np_identity_current(&g_np_identity);
     g_scrub_identity = g_np_identity;
@@ -461,17 +482,25 @@ int ui_np_seek_move(int x, int y){
     if(!np_identity_current(&g_scrub_identity)){
         g_seek_blocked = 1; g_seek_on = g_scrubbing = 0;
     }
-    if(g_seek_blocked) return 1;
     int dx = x - g_seek_sx, dy = y - g_seek_sy;
     int adx = dx<0?-dx:dx, ady = dy<0?-dy:dy;
-    if(!seek_on_band(x, y, 48)){                   /* wandered off the ring -> a nav swipe */
+    if(g_seek_ring_press == SEEK_RING_PENDING && g_seek_sy < 40 && dy > 2 * adx &&
+       dy >= LV_MIN(26, ui_get_swipe_thresh())){
+        ui_np_seek_cancel();  /* let the touch loop apply its usual shade threshold and timing */
+        return 0;
+    }
+    /* A blocked top-edge ring press can still yield to the shade. */
+    if(g_seek_blocked) return g_seek_ring_press != SEEK_RING_PENDING || g_seek_sy >= 40;
+    if(!seek_on_band(x, y, 48)){                   /* wandered off the band -> cancel scrubbing */
         if(g_seek_on){ g_seek_on = 0; g_scrubbing = 0; seek_show(shown_progress); }
+        if(g_seek_ring_press == SEEK_RING_PENDING) g_seek_ring_press = SEEK_RING_NONE;
         g_seek_cand = 0; return 0;
     }
     if(!g_seek_on){
         if(adx < 26 && ady < 26) return 0;            /* not enough travel to classify; hold the arc */
-        if(!g_seek_bar && adx > ady*2){ g_seek_cand = 0; return 0; } /* ring: straight horizontal -> nav swipe (top-of-arc is ambiguous; bias to no-glitch); a line seek IS horizontal */
+        if(!g_seek_bar && !g_seek_ring_press && adx > ady*2){ g_seek_cand = 0; return 0; }
         g_seek_on = 1; g_scrubbing = 1;               /* confirmed: a deliberate ring drag */
+        if(!g_seek_bar) g_seek_ring_press = SEEK_RING_DRAG;
     }
     int32_t v = seek_pt_to_value(x, y);
     seek_show(v);
@@ -504,16 +533,17 @@ void ui_np_seek_refused(void){
  * dragged spot until the next progress tick repaints the played position (the same as the wander-off path in
  * ui_np_seek_move); there is no cheap exact source for the played value here, so the shown value is left alone. */
 void ui_np_seek_cancel(void){
-    g_seek_cand = 0; g_seek_on = 0; g_scrubbing = 0;
+    g_seek_cand = 0; g_seek_on = 0; g_scrubbing = 0; g_seek_ring_press = SEEK_RING_NONE;
 }
 /* release: commit the seek if one was active. returns 1 if it consumed the gesture */
 int ui_np_seek_release(int x, int y){
     (void)x; (void)y;
     if(g_seek_cand && (g_seek_blocked || !np_identity_current(&g_scrub_identity))){
-        g_seek_cand = g_seek_on = g_scrubbing = g_seek_blocked = 0;
+        ui_np_seek_cancel();
+        g_seek_blocked = 0;
         return 1;
     }
-    int consumed = 0;
+    int consumed = g_seek_ring_press != SEEK_RING_NONE;
     if(g_seek_on && g_track_dur > 0){
         int32_t v = g_seek_shown;
         long lo = g_scrub_lo, hi = g_scrub_hi;   /* the window latched at drag start */
@@ -530,7 +560,7 @@ int ui_np_seek_release(int x, int y){
         }
         consumed = 1;
     }
-    g_seek_cand = 0; g_seek_on = 0; g_scrubbing = 0;
+    ui_np_seek_cancel();
     return consumed;
 }
 
@@ -572,6 +602,9 @@ static int transport_local(const char *cmd)
     int is_prev = !strcmp(cmd, "0201000C0002");
     int is_toggle = !strcmp(cmd, "0201000C0000");
     if(!is_next && !is_prev && !is_toggle) return -1;
+#ifdef DISKOS_TEST_OUTPUTS
+    if(!modes_usb_playback_ready()) return -1;
+#endif
     if(modes_output_busy()){ ui_toast("Switching output - try again"); return -1; }
     if(ui_receiver_active()){   /* the receiver owns playback: its frames only, never book seek or the local play hint */
         int rc = ui_receiver_transport(cmd);
@@ -596,6 +629,11 @@ static int transport_local(const char *cmd)
         }
     }
     ui_note_transport_sent();
+#ifdef DISKOS_TEST_OUTPUTS
+    int usb_resume = is_toggle ? modes_usb_resume() : 0;
+    if(usb_resume < 0) return -1;
+    if(!usb_resume)
+#endif
     if(ipc_send_cmd(cmd) < 0){ ui_toast("Player busy - try again"); return -1; }
     if(is_toggle){
         ui_pp_tap_hint();
@@ -650,6 +688,7 @@ static int g_cover_px, g_cover_py;
 static char fsart_path[TRACK_PATH_MAX];
 static pb_source fsart_source;
 static void fsart_reload_img(void);
+void sharp_cover_release_unused(void);
 static int fsart_local(void);
 static void fsart_refresh_text(void){
     if(fsart_title)  ui_label_set_changed(fsart_title,  label_full_source(title));
@@ -658,6 +697,7 @@ static void fsart_refresh_text(void){
 void ui_np_fsart_open(void){
     if(!fsart || fsart_on || !g_np_have) return;       /* nothing to show if no track */
     if(screen_current() != SCR_NOWPLAYING || !ui_screen_backlight_on()) return;   /* a deferred open after leaving NP */
+    fsart_fading = 0;
     fsart_on = 1;                                      /* first: while open, the sharp cover is kept (saver.c sharp_retained) */
     fsart_path[0] = '\0';
     fsart_reload_img();
@@ -668,12 +708,28 @@ void ui_np_fsart_open(void){
     lv_obj_move_foreground(fsart);
     anim_fade(fsart, LV_OPA_TRANSP, LV_OPA_COVER, 240, NULL);
 }
-static void fsart_hidden_cb(lv_anim_t *a){ (void)a; if(fsart) lv_obj_add_flag(fsart, LV_OBJ_FLAG_HIDDEN); }
+static void fsart_hidden_cb(lv_anim_t *a){
+    (void)a;
+    fsart_fading = 0;
+    if(fsart) lv_obj_add_flag(fsart, LV_OBJ_FLAG_HIDDEN);
+    if(fsart_img) lv_image_set_src(fsart_img, NULL);
+    sharp_cover_release_unused();
+}
+
 void ui_np_fsart_close(void){
     if(!fsart || !fsart_on) return;
     fsart_on = 0;
+    fsart_fading = 1;
     anim_fade(fsart, LV_OPA_COVER, LV_OPA_TRANSP, 200, fsart_hidden_cb);
 }
+
+int ui_np_fsart_holds_sharp(void){
+    if(fsart_on) return 1;
+    const lv_image_dsc_t *sharp = sharp_cover_get();
+    return fsart_fading && sharp && fsart_img &&
+           lv_image_get_src(fsart_img) == sharp;
+}
+
 int ui_np_fsart_active(void){ return fsart_on; }
 static void fsart_click_cb(lv_event_t *e){
     /* LVGL is the sole closer. The opening tap's CLICKED targets the cover (the press
@@ -707,17 +763,28 @@ static void make_clickable(lv_obj_t *o, const char *cmd)
 
 static void apply_accent(void)
 {
+    const theme_engine_t *engine = theme_engine_active();
     if(ring) {
-        lv_obj_set_style_arc_color(ring, accent, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(ring, engine ? theme_engine_ink(engine->arc_fill, accent) : accent, LV_PART_INDICATOR);
+        if(engine && engine->dotted_progress)
+            theme_engine_progress_update(ring, g_seek_shown);
     }
 
     if(cover_note) {
         lv_obj_set_style_text_color(cover_note, TC(TEXT_PRIMARY), LV_PART_MAIN);
     }
 
-    if(btn_pp) {
-        if(theme_trait(THEME_TRAIT_NP_BIG_PLAY) || g_pp_filled) lv_obj_set_style_bg_color(btn_pp, accent, LV_PART_MAIN);
-        else lv_obj_set_style_text_color(btn_pp, accent, LV_PART_MAIN);
+    if (btn_pp) {
+        if (engine && engine->np_taped) {
+            lv_obj_set_style_bg_color(btn_pp, theme_engine_ink(engine->play_role, accent), LV_PART_MAIN);
+        } else if (theme_trait(THEME_TRAIT_NP_BIG_PLAY) || g_pp_filled) {
+            lv_color_t fill = engine && engine->np_split_art ? theme_engine_ink(engine->play_role, accent) : accent;
+            lv_obj_set_style_bg_color(btn_pp, fill, LV_PART_MAIN);
+        } else {
+            lv_obj_set_style_text_color(btn_pp,
+                engine && !engine->ringed_play ? theme_engine_ink(engine->play_role, accent) : accent,
+                LV_PART_MAIN);
+        }
     }
 
     if(fav_icon && g_np_fav) {
@@ -736,11 +803,15 @@ static void apply_accent(void)
      * (hardcoded-pink) accent: Home's now-playing capsule + the saver decorations. */
     home_set_accent(accent);
     saver_set_accent(accent);
+    kit_accent_changed();
 }
 
 /* the live accent (user-picked static, or the album-derived dynamic colour). Other
  * modules paint with this instead of a hardcoded constant. */
-lv_color_t ui_current_accent(void){ return accent; }
+lv_color_t ui_current_accent(void){
+    if(!theme_engine_previewing()) return accent;
+    return g_accent_mode == 1 ? theme_accent_from_rgb(g_accent_color) : TC(ACCENT_PRIMARY);
+}
 
 /* ---- shared standard header (back chevron + centred title) ------------------------------------- */
 static void ui_header_back_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) screen_back(); }
@@ -770,62 +841,127 @@ static header_body_t *header_body(lv_obj_t *o, int create){
     if(b) lv_obj_add_event_cb(o, header_body_deleted, LV_EVENT_DELETE, b);
     return b;
 }
-/* Wrap at words (or Terminal path separators), then clamp to two lines.
- * Only a token wider than the entire line may be split at a UTF-8 boundary. */
+/* Wrap at words (or Terminal path separators), then clamp to two lines. A word is never broken across lines: one
+ * that fits stays whole on one line, and one wider than the line ends with "..." (house rule). CJK and
+ * kana (as LVGL breaks them) and the scripts written without spaces (Thai, Lao, Myanmar, Khmer) may break between
+ * any two glyph clusters. */
 static int header_boundary(const char *s, size_t i, int path){
     return s[i] == ' ' || (path && i && (s[i-1] == '_' || s[i-1] == '/'));
+}
+static int header_unspaced(uint32_t c){
+    switch(hb_unicode_script(hb_unicode_funcs_get_default(), c)){
+    case HB_SCRIPT_HAN: case HB_SCRIPT_HIRAGANA: case HB_SCRIPT_KATAKANA:
+    case HB_SCRIPT_THAI: case HB_SCRIPT_LAO: case HB_SCRIPT_MYANMAR: case HB_SCRIPT_KHMER:
+        return 1;
+    default:
+        return lv_text_is_a_word(c);
+    }
+}
+static int header_cluster_extender(hb_unicode_funcs_t *uc, uint32_t c){
+    hb_unicode_general_category_t category = hb_unicode_general_category(uc, c);
+    return category == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK ||
+           category == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
+           category == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK ||
+           c == 0x0e33 || c == 0x0eb3 || c == 0xff9e || c == 0xff9f ||
+           c == 0x200c || c == 0x200d;
+}
+static int header_script_break(const char *s, size_t i){
+    uint32_t before = (uint32_t)i, after = (uint32_t)i;
+    uint32_t prev = lv_text_encoded_prev(s, &before);
+    hb_unicode_funcs_t *uc = hb_unicode_funcs_get_default();
+    while(before && header_cluster_extender(uc, prev)) prev = lv_text_encoded_prev(s, &before);
+    return header_unspaced(prev) || header_unspaced(lv_text_encoded_next(s, &after));
+}
+static int header_cluster_boundary(const char *s, size_t i, const lv_font_t *font){
+    if(!indic_boundary(s, i, font)) return 0;
+    if(!s[i]) return 1;
+    uint32_t before = (uint32_t)i, after = (uint32_t)i;
+    uint32_t prev = lv_text_encoded_prev(s, &before), next = lv_text_encoded_next(s, &after);
+    hb_unicode_funcs_t *uc = hb_unicode_funcs_get_default();
+    return !header_cluster_extender(uc, next) && prev != 0x200d &&
+           hb_unicode_combining_class(uc, prev) != HB_UNICODE_COMBINING_CLASS_VIRAMA;
 }
 static int header_width(const char *s, const lv_font_t *font, int tracking){
     lv_point_t size;
     indic_text_get_size(&size, s, font, tracking, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     return size.x;
 }
+static int header_line_width(const char *s, const lv_font_t *font, int tracking, int room){
+    lv_point_t size;
+    indic_text_get_size(&size, s, font, tracking, 0, room, LV_TEXT_FLAG_NONE);
+    return size.y > indic_line_height(s, font) ? LV_COORD_MAX : size.x;
+}
 static int header_split(const char *text, char *out, size_t cap, const lv_font_t *font, int tracking, int room, int clamp){
-    size_t len = strlen(text), fit = 0, word = 0, balanced = 0;
-    int balance = LV_COORD_MAX, path = !strcmp(theme_kit()->id, "terminal");
+    size_t len = strlen(text), script = 0, word = 0, balanced = 0, script_fit = 0;
+    int balance = LV_COORD_MAX, path = theme_kit()->path_title;
     char buf[1024];
     /* Reserve newline, dots and terminator; stop only at complete glyphs. */
     for(size_t i = 1; i < len && i + 5 < sizeof buf; i++){
-        if(!indic_boundary(text, i, font)) continue;
+        if(!header_cluster_boundary(text, i, font)) continue;
         memcpy(buf, text, i); buf[i] = 0;
-        int left = header_width(buf, font, tracking);
+        int left = header_line_width(buf, font, tracking, room);
         if(left > room) break;
-        fit = i;
-        if(!header_boundary(text, i, path)) continue;
-        word = i;
-        int right = header_width(text + i + (text[i] == ' '), font, tracking);
-        int delta = abs(left - right);
-        if(right <= room && delta < balance){ balanced = i; balance = delta; }
+        int at_word = header_boundary(text, i, path);
+        if(at_word) word = i;
+        else if(header_script_break(text, i)) script = i;
+        else continue;
+        const char *rest = text + i;
+        while(*rest == ' ') rest++;
+        if(i + strlen(rest) + 2 > LV_MIN(cap, sizeof buf)) continue;
+        int right = header_line_width(rest, font, tracking, room);
+        if(right > room) continue;
+        if(!at_word) script_fit = i;
+        else if(abs(left - right) < balance){ balanced = i; balance = abs(left - right); }
     }
-    size_t at = balanced ? balanced : word ? word : fit;
+    if(!word && len < cap && header_line_width(text, font, tracking, room) <= room){
+        memcpy(out, text, len + 1);
+        return 1;
+    }
+    if(!word && !script){
+        if(!clamp) return 0;   /* a wider chord may still hold it */
+        size_t end = 0;
+        for(size_t i = 1; i < len && i + 4 <= sizeof buf; i++){
+            if(!header_cluster_boundary(text, i, font)) continue;
+            memcpy(buf, text, i); strcpy(buf + i, "...");
+            if(header_line_width(buf, font, tracking, room) > room) break;
+            end = i;
+        }
+        if(end || header_line_width("...", font, tracking, room) <= room){
+            memcpy(buf, text, end); strcpy(buf + end, "...");
+            lv_snprintf(out, cap, "%s", buf);
+            return 1;
+        }
+    }
+    size_t full = balanced ? balanced : script_fit;
+    size_t at = full ? full : word ? word : script;
     if(!at) return 0;
     const char *rest = text + at;
     while(*rest == ' ') rest++;
-    int full = header_width(rest, font, tracking) <= room &&
-               at + strlen(rest) + 2 <= sizeof buf;
-    if(!full && !clamp) return 0;
+    if(full){
+        memcpy(out, text, at); out[at] = '\n';
+        strcpy(out + at + 1, rest);
+        return 1;
+    }
+    if(!clamp) return 0;
     memcpy(buf, text, at); buf[at] = '\n';
     size_t start = at + 1, end = 0, last_word = 0;
-    for(size_t i = 1; rest[i-1] && start + i + (full ? 1 : 4) <= sizeof buf; i++){
-        if(!indic_boundary(rest, i, font)) continue;
+    for(size_t i = 1; rest[i-1] && start + i + 4 <= sizeof buf; i++){
+        if(!header_cluster_boundary(rest, i, font)) continue;
         memcpy(buf + start, rest, i);
-        strcpy(buf + start + i, full ? "" : "...");
-        if(header_width(buf + start, font, tracking) > room) break;
+        strcpy(buf + start + i, "...");
+        if(header_line_width(buf + start, font, tracking, room) > room) break;
         end = i;
         if(header_boundary(rest, i, path)) last_word = i;
     }
-    if(!full){
-        if(last_word) end = last_word;
-        else {
-            size_t token = 1;
-            while(rest[token] && !header_boundary(rest, token, path)) token++;
-            if((!indic_text(rest) && lv_text_get_width(rest, token, font, tracking) <= room))
-                end = 0;
-        }
+    if(last_word) end = last_word;
+    else {
+        size_t token = 1;
+        while(rest[token] && !header_boundary(rest, token, path)) token++;
+        if(!indic_text(rest) && lv_text_get_width(rest, token, font, tracking) <= room) end = 0;
     }
     while(end && rest[end-1] == ' ') end--;
     memcpy(buf + start, rest, end);
-    strcpy(buf + start + end, full ? "" : "...");
+    strcpy(buf + start + end, "...");
     lv_snprintf(out, cap, "%s", buf);
     return 1;
 }
@@ -855,13 +991,20 @@ lv_obj_t *ui_title_label(lv_obj_t *root, const char *title, const lv_font_t *fac
     header_title_t *h = calloc(1, sizeof *h);
     if(h){ h->face = face; lv_obj_add_event_cb(t, header_face_mark, LV_EVENT_DELETE, h); }
     lv_obj_set_style_text_font(t, face, 0);
-    lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
+    const theme_engine_t *engine = theme_engine_active();
+    lv_obj_set_style_text_color(t, engine && engine->other_title_role != THEME_ENGINE_SCREEN ?
+                               theme_engine_ink(engine->other_title_role, accent) : TC(TEXT_PRIMARY), 0);
+    if(engine) lv_obj_set_style_text_letter_space(t, engine->other_title_tracking, 0);
     lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
     lv_label_set_text(t, tr(title));
     return t;
 }
 void ui_headers_fit(lv_obj_t *root){
     if(!root) return;
+    if(root == screen_get_root(SCR_LIBRARY)){
+        lv_obj_t *list = library_scroller();
+        if(list) root = lv_obj_get_parent(list);
+    }
     lv_obj_t *t = NULL, *back = NULL;
     uint32_t n = lv_obj_get_child_count(root);
     for(uint32_t i = 0; i < n; i++){
@@ -904,19 +1047,19 @@ void ui_headers_fit(lv_obj_t *root){
     /* Style setters invalidate even unchanged values; fitting an idle header must settle. */
     int rtl_header = (indic_scripts(text) & 12u) != 0;
     int lh = indic_line_height(text, font), ls = lv_obj_get_style_text_letter_space(t, 0);
-    if(!strcmp(theme_kit()->id, "blueprint")) ls = 0;
-    if(lv_obj_get_style_text_letter_space(t, 0) != (ls)) lv_obj_set_style_text_letter_space(t, ls, 0);
-    int line_gap = 2, top = 32, pad = !strcmp(theme_kit()->id, "blueprint") ? 10 : 0;
-    int cap = !strcmp(theme_kit()->id, "bauhaus");
+    const theme_engine_t *engine = theme_engine_active();
+    bool compiled_figure = !engine && theme_reference_is("blueprint");
+    if(compiled_figure) ls = 0;
+    if(lv_obj_get_style_text_letter_space(t, 0) != ls) lv_obj_set_style_text_letter_space(t, ls, 0);
+    int line_gap = 2, top = 32, pad = engine ? engine->title_pad_x : compiled_figure ? 10 : 0;
+    int cap = theme_kit()->cap_header;
     int edge = !back || lv_obj_get_width(back) <= 30;
     int room = ui_round_width(top + 2, 12);
     if(!edge && back){
         int right = lv_obj_get_x(back) + lv_obj_get_width(back) + 12;
         if(room > 2 * (180 - right)) room = 2 * (180 - right);
     }
-    lv_point_t single;
-    indic_text_get_size(&single, text, font, ls, line_gap, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    if(single.y > lh || single.x > room - 2 * pad){
+    if(header_line_width(text, font, ls, room - 2 * pad) > room - 2 * pad){
         /* Search the wider chord before omitting any library-name suffix. */
         top = edge ? 48 : 76;
         for(; top <= 84; top += 2){
@@ -940,7 +1083,7 @@ void ui_headers_fit(lv_obj_t *root){
     if(lv_obj_get_style_max_width(t, 0) != (LV_COORD_MAX)) lv_obj_set_style_max_width(t, LV_COORD_MAX, 0);
     lv_label_long_mode_t header_mode = rtl_header ? LV_LABEL_LONG_DOT : LV_LABEL_LONG_WRAP;
     if(lv_label_get_long_mode(t) != header_mode) lv_label_set_long_mode(t,header_mode);
-    int headroom = theme_trait(THEME_TRAIT_DOT_TITLES) ? 6 : 0;
+    int headroom = engine ? engine->headroom : theme_trait(THEME_TRAIT_DOT_TITLES) ? 6 : 0;
     if(lv_obj_get_style_pad_top(t, 0) != (cap ? top : headroom)) lv_obj_set_style_pad_top(t, cap ? top : headroom, 0);
     if(lv_obj_get_style_pad_bottom(t, 0) != (3)) lv_obj_set_style_pad_bottom(t, 3, 0);
     if(cap){
@@ -1001,9 +1144,10 @@ lv_obj_t *ui_header_cb(lv_obj_t *root, const char *title, lv_event_cb_t back_cb)
     ui_headers_fit(root);
     return t;
 }
-lv_obj_t *kit_default_header(lv_obj_t *root, const char *title, lv_event_cb_t back_cb)
+lv_obj_t *theme_corner_header(lv_obj_t *root, const char *title, lv_event_cb_t back_cb)
 {
     lv_obj_t *back = lv_button_create(root);
+    kit_tag(back, KIT_BACK);
     lv_obj_remove_style_all(back);
     lv_obj_set_pos(back, 72, 24); lv_obj_set_size(back, 44, 40);   /* inset from the clipped corner */
     lv_obj_set_ext_click_area(back, 10);                            /* easier near the round bezel */
@@ -1013,12 +1157,14 @@ lv_obj_t *kit_default_header(lv_obj_t *root, const char *title, lv_event_cb_t ba
     ui_on(back, back_cb ? back_cb : ui_header_back_cb, LV_EVENT_CLICKED, NULL, "nav.back", UI_CORE);
     lv_obj_add_event_cb(back, header_back_deleted, LV_EVENT_DELETE, NULL);
     lv_obj_t *ic = lv_label_create(back);
+    kit_tag(ic, KIT_ICON);
     lv_label_set_text(ic, LV_SYMBOL_LEFT);
     lv_obj_set_style_text_font(ic, TF(UI_20), 0);
     lv_obj_set_style_text_color(ic, TC(TEXT_SECONDARY), 0);
     lv_obj_align(ic, LV_ALIGN_CENTER, 0, -2);
 
     lv_obj_t *t = ui_title_label(root, title, TF(HEADER));
+    title = tr(title);
     if(theme_trait(THEME_TRAIT_DOT_TITLES)){
         /* dot-matrix title across the top, upper case; the back arrow moves to the left edge, mid-height */
         /* the dot face, or its smaller size when the title is too long for the top band; the box follows the face
@@ -1032,7 +1178,7 @@ lv_obj_t *kit_default_header(lv_obj_t *root, const char *title, lv_event_cb_t ba
         lv_label_set_text(ic, "\xEF\x81\xA0");                /* f060 arrow-left */
         lv_obj_set_style_text_font(ic, TF(ICON_20), 0);
         lv_obj_set_style_text_color(ic, TC(TEXT_PRIMARY), 0);
-        if(theme_trait(THEME_TRAIT_MATRIX_CLOCK)) kit_some_dot_arrow(ic, 1);
+        if(theme_trait(THEME_TRAIT_MATRIX_CLOCK)) kit_matrix_arrow(ic, 1, TC(ACCENT_PRIMARY));
     } else {
     theme_title_text(t, title);                     /* the theme's title case (Default: as given) */
     /* Initial geometry; ui_headers_fit measures the title against the back target and glass. */
@@ -1042,8 +1188,18 @@ lv_obj_t *kit_default_header(lv_obj_t *root, const char *title, lv_event_cb_t ba
     lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
     if(!theme_trait(THEME_TRAIT_DOT_TITLES))
         lv_obj_set_style_text_font(t, TF(HEADER), 0);   /* headers show folder/album/playlist names: chain (issue #3) */
-    lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine && engine->matrix_back){
+        lv_obj_set_size(ic, 14, 24);
+        kit_matrix_arrow(ic, 1, theme_engine_ink(engine->back_role, accent));
+    }
+    lv_obj_set_style_text_color(t, engine ? theme_engine_ink(engine->title_role, accent) : TC(TEXT_PRIMARY), 0);
+    if(engine) lv_obj_set_style_text_letter_space(t, engine->title_tracking, 0);
     return t;
+}
+lv_obj_t *kit_default_header(lv_obj_t *root, const char *title, lv_event_cb_t back_cb)
+{
+    return theme_corner_header(root, title, back_cb);
 }
 lv_obj_t *ui_header(lv_obj_t *root, const char *title){ return ui_header_cb(root, title, NULL); }
 lv_obj_t *kit_edge_header(lv_obj_t *root, const char *title, lv_event_cb_t back_cb);
@@ -1054,6 +1210,8 @@ void ui_back_glyph(lv_obj_t *label){   /* the edge Back's face: the theme's text
     lv_obj_set_style_text_color(label, TC(TEXT_PRIMARY), 0);
 }
 int ui_edge_nav(void){   /* 1 = this theme puts Back on the screen's left edge (screens with their own headers follow) */
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine) return engine->edge_header;
     return theme_kit()->header != theme_kit_default.header || theme_trait(THEME_TRAIT_DOT_TITLES);
 }
 /* The edge header (themes): the title across the top in the theme's header face and case, Back as an arrow on the
@@ -1071,6 +1229,9 @@ lv_obj_t *kit_edge_header(lv_obj_t *root, const char *title, lv_event_cb_t back_
     ui_on(back, back_cb ? back_cb : ui_header_back_cb, LV_EVENT_CLICKED, NULL, "nav.back", UI_CORE);
     lv_async_call(header_back_raise, back);
     lv_obj_add_event_cb(back, header_back_deleted, LV_EVENT_DELETE, NULL);
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine && (engine->controls.outline_button || engine->controls.bracket_button || engine->controls.block_button)) kit_tag(back, KIT_ICON_BUTTON);
+    else if(engine) kit_keep(back);
     lv_obj_t *ic = lv_label_create(back);
     ui_back_glyph(ic);
     lv_obj_align(ic, LV_ALIGN_CENTER, 0, -2);
@@ -1078,6 +1239,11 @@ lv_obj_t *kit_edge_header(lv_obj_t *root, const char *title, lv_event_cb_t back_
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    if(engine){
+        if(engine->matrix_back) kit_matrix_arrow(ic, 1, theme_engine_ink(engine->back_role, accent));
+        lv_obj_set_style_text_color(t, theme_engine_ink(engine->title_role, accent), 0);
+        lv_obj_set_style_text_letter_space(t, engine->title_tracking, 0);
+    }
     theme_title_text(t, title);                       /* the theme's form first: that is the text that must fit */
     lv_obj_set_style_text_font(t, TF(HEADER), 0);
     return t;
@@ -1166,6 +1332,60 @@ static void album_beam_style(int on, int book)
         lv_obj_set_style_text_color(album, accent, LV_PART_MAIN | LV_STATE_USER_1);
 }
 
+static bool album_line_fits(const char *text, const lv_font_t *font, int tracking, int width)
+{
+    lv_point_t size;
+    indic_text_get_size(&size, text, font, tracking, 0, LV_COORD_MAX, LV_TEXT_FLAG_EXPAND);
+    return size.x <= width;
+}
+
+/* Fit the album prefix and the complete queue suffix in the existing one-line box. */
+static void album_fit_queue(char *line, size_t cap, const char *name, const char *suffix, const char *position)
+{
+    lv_obj_update_layout(album);
+    int width = lv_obj_get_content_width(album);
+    const lv_font_t *font = lv_obj_get_style_text_font(album, LV_PART_MAIN);
+    int tracking = lv_obj_get_style_text_letter_space(album, LV_PART_MAIN);
+    size_t end = strcspn(name, "\r\n");
+    if(!name[end] && album_line_fits(line, font, tracking, width)) return;
+
+    size_t lo = 1, hi = end, best = 0;
+    while(lo <= hi){
+        size_t mid = lo + (hi - lo) / 2;
+        size_t cut = mid;
+        while(cut && !header_cluster_boundary(name, cut, font)) cut--;
+        while(cut && name[cut - 1] == ' ') cut--;
+        snprintf(line, cap, "%.*s...%s", (int)cut, name, suffix);
+        if(album_line_fits(line, font, tracking, width)){
+            best = cut;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if(best) snprintf(line, cap, "%.*s...%s", (int)best, name, suffix);
+    else copy_cstr(line, cap, position);
+}
+
+static void album_queue_position(const char *position)
+{
+    if(!ui_label_input_changed(album_pos, position)) return;
+    lv_obj_update_layout(album_pos);
+    int width = lv_obj_get_content_width(album_pos);
+    const lv_font_t *font = TF(USER_14);
+    int length = (int)strlen(position);            /* the queue number contains ASCII digits and a slash */
+    int tracking = 0;
+    if(lv_text_get_width(position, length, font, 0) > width){
+        font = TF(UI_12);
+        int excess = lv_text_get_width(position, length, font, 0) - width;
+        int gaps = length - 1;
+        if(excess > 0 && gaps > 0) tracking = -((excess + gaps - 1) / gaps);
+    }
+    lv_obj_set_style_text_font(album_pos, font, LV_PART_MAIN);
+    lv_obj_set_style_text_letter_space(album_pos, tracking, LV_PART_MAIN);
+    lv_label_set_text(album_pos, position);
+}
+
 /* Play-mode toggle on Now Playing: cycles work_mode 0..4 via 0102 (ui_set_workmode).
  * Stock order (ground-truth captured 2026-06-25): 0=Sequential, 1=Shuffle,
  * 2=Repeat One, 3=Repeat All, 4=Single (play one, stop). Icons (existing glyphs):
@@ -1210,7 +1430,7 @@ static void mode_click_cb(lv_event_t *e)
         ui_set_workmode(wm);
         mode_refresh(wm);
         static const char *const MODE_NAMES[WORKMODE_COUNT] =
-            { "Sequential", "Shuffle", "Repeat One", "Repeat All", "Single" };
+            { N_("Sequential"), N_("Shuffle"), N_("Repeat One"), N_("Repeat All"), N_("Single") };
         if(wm >= 0 && wm < WORKMODE_COUNT) ui_toast(MODE_NAMES[wm]);
     }
 }
@@ -1221,7 +1441,11 @@ static lv_label_long_mode_t g_title_scroll_mode = LV_LABEL_LONG_CLIP;
 void ui_np_title_scroll(int visible)
 {
     if(!title) return;
-    visible = visible && !lv_obj_has_flag(lv_obj_get_parent(title), LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *local = lv_obj_get_parent(title);
+    if(theme_kit()->sharp_art && screen_current() != SCR_NOWPLAYING &&
+       lv_obj_has_flag(lv_obj_get_parent(local), LV_OBJ_FLAG_HIDDEN))
+        sharp_cover_release_unused();
+    visible = visible && !lv_obj_has_flag(local, LV_OBJ_FLAG_HIDDEN);
     lv_label_long_mode_t mode = lv_label_get_long_mode(title);
     if(visible){
         if(mode == LV_LABEL_LONG_CLIP && g_title_scroll_mode != LV_LABEL_LONG_CLIP)
@@ -1242,7 +1466,7 @@ static void set_cover_fallback(bool show, bool loading);
  * cover area's shape; the split-art and text-only layouts keep their design. */
 static void np_cover_style(bool show, bool loading)
 {
-    int record = g_np_vinyl && strcmp(theme_kit()->id, "bauhaus") &&
+    int record = g_np_vinyl && !theme_kit()->square_vinyl &&
                  !lv_obj_has_flag(cover, LV_OBJ_FLAG_HIDDEN);
     theme_kit()->np_cover_state(cover, cover_note, show && !record, loading);
     if(record){
@@ -1283,11 +1507,13 @@ void ui_set_np_style(int vinyl)
 {
     if(!cover) return;
     g_np_vinyl = vinyl;
-    lv_obj_set_style_radius(cover, !strcmp(theme_kit()->id, "bauhaus") ? 0 : vinyl ? (COVER_D/2) : 14, LV_PART_MAIN);
+    const theme_engine_t *engine = theme_engine_active();
+    int cover_radius = engine && !engine->pebble_placeholder ? engine->cover_radius : 14;
+    lv_obj_set_style_radius(cover, theme_kit()->square_vinyl ? 0 : vinyl ? (COVER_D/2) : cover_radius, LV_PART_MAIN);
     if(spindle) {
         if(vinyl && !lv_obj_has_flag(cover, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(spindle, LV_OBJ_FLAG_HIDDEN);
         else      lv_obj_add_flag(spindle, LV_OBJ_FLAG_HIDDEN);
-        if(strcmp(theme_kit()->id, "bauhaus")){
+        if(!theme_kit()->square_vinyl){
             lv_obj_set_size(spindle, 24, 24);
             lv_obj_set_size(lv_obj_get_child(spindle, 0), 6, 6);
         }
@@ -1316,6 +1542,9 @@ static void set_cover_fallback(bool show, bool loading)
 }
 
 #ifdef DISKOS_HOST
+int ui_host_np_backdrop_suppressed(void){
+    return backdrop && lv_obj_has_flag(backdrop, LV_OBJ_FLAG_HIDDEN) && !g_np_backdrop_on;
+}
 void ui_host_cover_state(int state){
     if(state == 0){
         enum { HOST_ART_SIZE = 148 };
@@ -1538,8 +1767,6 @@ static int g_accent_gray = 0;   /* currently showing the idle/no-track neutral *
 /* Accent config, mirrored from settings (read on the UI thread + art workers).
  * mode 0 = dynamic (album-art OKLab); 1 = static (fixed user colour: no OKLab
  * compute, no SONG.ACCENT read/write). g_accent_color is 0xRRGGBB. */
-static _Atomic int g_accent_mode = 0;   /* read by art worker/prewarm threads -> atomic */
-static uint32_t    g_accent_color = 0xF23260;   /* UI-thread only */
 static uint32_t    g_static_last  = 0xFFFFFFFFu; /* last static accent actually applied (skip redundant re-applies) */
 int ui_accent_is_static(void){ return g_accent_mode == 1; }   /* worker/prewarm gate */
 
@@ -1558,7 +1785,8 @@ static void update_accent_seed(const track_state_t *st)
         /* no track (idle, or the ~1s while playback is starting): show a neutral light
          * grey instead of a stale/weird accent from the last track. Apply once. */
         if(!g_accent_gray){
-            accent = TC(ACCENT_IDLE);
+            const theme_engine_t *engine = theme_engine_active();
+            accent = engine && engine->fixed_accent ? TC(ACCENT_PRIMARY) : TC(ACCENT_IDLE);
             g_accent_gray = 1;
             last_seed_a[0] = 0; last_seed_b[0] = 0;
             apply_accent();
@@ -1645,8 +1873,8 @@ static void fsart_reload_img(void){
 void ui_np_cover_changed(void)
 {
     if (!cover_img) return;
-    int bauhaus = !strcmp(theme_kit()->id, "bauhaus");
-    const lv_image_dsc_t *sharp = bauhaus ? sharp_cover_get() : NULL;
+    bool sharp_art = theme_kit()->sharp_art;
+    const lv_image_dsc_t *sharp = sharp_art ? sharp_cover_get() : NULL;
     int d = sharp ? 360 : COVER_D;
     lv_image_set_src(cover_img, NULL);   /* detach even if the next file source fails to open */
     lv_image_set_src(cover_img, sharp ? (const void *)sharp :
@@ -1654,17 +1882,32 @@ void ui_np_cover_changed(void)
     lv_obj_set_size(cover_img, d, d);
     lv_image_set_inner_align(cover_img, LV_IMAGE_ALIGN_CENTER);
     lv_image_set_pivot(cover_img, d / 2, d / 2);
-    lv_image_set_scale(cover_img, bauhaus && !sharp ? 623 : 256);
+    lv_image_set_scale(cover_img, sharp_art && !sharp ? 623 : 256);
     lv_obj_center(cover_img);
     set_cover_fallback(!sharp && !g_np_small_valid, g_np_cover_loading != 0);
-    if(fsart_on) fsart_reload_img();   /* every source: the overlay follows the art state (track change, decode landed) */
+    if(fsart_on || fsart_fading) fsart_reload_img();
+    else if(fsart_img) lv_image_set_src(fsart_img, NULL);
 }
 
-/* Visible consumers only: Bauhaus Now Playing, and the full-screen art while Now Playing is on screen. */
-static void np_sharp_demand(void)
-{
-    if (screen_current() != SCR_NOWPLAYING || !ui_screen_backlight_on()) return;
-    if (!strcmp(theme_kit()->id, "bauhaus") || (fsart_on && fsart_local())) sharp_cover_request();
+int ui_np_sharp_retains_cover(void){
+    if(!theme_kit()->sharp_art) return 0;
+    if(!theme_engine_active()) return 1;
+    if(!cover) return 0;
+
+    lv_obj_t *view = lv_obj_get_parent(cover);
+    return !lv_obj_has_flag(view, LV_OBJ_FLAG_HIDDEN) &&
+           (screen_current() == SCR_NOWPLAYING ||
+            !lv_obj_has_flag(lv_obj_get_parent(view), LV_OBJ_FLAG_HIDDEN));
+}
+
+/* Decode only for a visible local consumer. */
+static void np_sharp_demand(void){
+    if(screen_current() != SCR_NOWPLAYING || !ui_screen_backlight_on()) return;
+
+    bool split_visible = theme_kit()->sharp_art && cover &&
+        !lv_obj_has_flag(lv_obj_get_parent(cover), LV_OBJ_FLAG_HIDDEN);
+    if(split_visible || (fsart_on && fsart_local()))
+        sharp_cover_request();
 }
 /* main.c: the panel is lit again; a demand skipped while dark is made now */
 void ui_np_wake(void){ np_sharp_demand(); }
@@ -2122,11 +2365,9 @@ static int book_meta_line(const track_state_t *st, char *out, int cap)
     if(g_nchaps <= 0){ out[0] = '\0'; return 1; }    /* a book without chapters: show nothing, not an album */
     int cur = 0;
     for(int i = 0; i < g_nchaps; i++){ if(g_chaps[i].start_ms <= st->position_ms) cur = i; else break; }
-    /* The chpl reader fills untitled chapters with "Chapter N"; if this chapter has only that
-     * auto-name, show "Chapter N/M" rather than the redundant "N/M [U+00B7] Chapter N". */
-    char autoname[24]; snprintf(autoname, sizeof autoname, "Chapter %d", cur + 1);
-    if(strcmp(g_chaps[cur].title, autoname) == 0)
-        snprintf(out, cap, "Chapter %d/%d", cur + 1, g_nchaps);
+    /* Untitled chapters get a localized number. Keep titles supplied by the book. */
+    if(g_chaps[cur].generated_title)
+        snprintf(out, cap, tr("Chapter %d/%d"), cur + 1, g_nchaps);
     else
         snprintf(out, cap, "%d/%d  \xC2\xB7  %s", cur + 1, g_nchaps, g_chaps[cur].title);   /* 2/3 [U+00B7] Into the Future */
     return 1;
@@ -2201,7 +2442,7 @@ static void sleep_opt_cb(lv_event_t *e)
         else { ui_set_sleep_timer(0); ui_toast("Sleep timer off"); }
     } else if(v > 0){
         ui_set_sleep_timer(v);
-        char b[24]; snprintf(b, sizeof b, "Sleep in %d min", v); ui_toast(b);
+        char b[96]; snprintf(b, sizeof b, tr("Sleep in %d min"), v); ui_toast(b);
     } else {
         ui_set_sleep_timer(0); ui_toast("Sleep timer off");
     }
@@ -2215,6 +2456,7 @@ static void sleep_click_cb(lv_event_t *e)
     if(lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     if(g_sleep_dlg){ ui_np_close_overlays(); return; }              /* tap the moon again to dismiss */
     lv_obj_t *scrim = lv_obj_create(lv_layer_top());               /* full-screen dim; tap outside closes */
+    kit_tag(scrim, KIT_SCRIM);
     g_sleep_dlg = scrim;
     lv_obj_remove_style_all(scrim);
     lv_obj_set_size(scrim, 360, 360); lv_obj_center(scrim);
@@ -2225,6 +2467,7 @@ static void sleep_click_cb(lv_event_t *e)
     ui_on(scrim, sleep_scrim_cb, LV_EVENT_CLICKED, NULL, "ui.sleep_scrim", UI_CORE);
 
     lv_obj_t *panel = lv_obj_create(scrim);
+    kit_tag_fill(panel, KIT_POPUP, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(panel);
     lv_obj_set_size(panel, 204, 272); lv_obj_center(panel);   /* corners ~10 px inside the round glass (212x288 grazed it) */
     lv_obj_set_style_radius(panel, 16, 0);
@@ -2242,19 +2485,23 @@ static void sleep_click_cb(lv_event_t *e)
     lv_label_set_text(hdr, tr("Sleep Timer"));
     lv_obj_set_style_text_font(hdr, TF(UI_16), 0);
     lv_obj_set_style_text_color(hdr, TC(TEXT_PRIMARY), 0);
-    if(!strcmp(theme_kit()->id, "blueprint")){
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine ? engine->figure_title : theme_reference_is("blueprint")){
         char figure[96];
-        lv_snprintf(figure, sizeof figure, "fig.%d  %s", screen_figure_number(screen_current()), tr("Sleep Timer"));
+        kit_figure_title(hdr, tr("Sleep Timer"), figure, sizeof figure);
         lv_point_t size;
         lv_text_get_size(&size, figure, TF(UI_16), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         if(size.x <= 188) lv_label_set_text(hdr, figure); /* keep the translated title when a prefix would dot */
-        lv_obj_set_style_text_color(hdr, TC(ACCENT_PRIMARY), 0);
+        if(!engine) lv_obj_set_style_text_color(hdr, TC(ACCENT_PRIMARY), 0);
+        else if(engine->other_title_role != THEME_ENGINE_SCREEN)
+            lv_obj_set_style_text_color(hdr, theme_engine_ink(engine->other_title_role, accent), 0);
     }
 
     static const char *OPT_T[] = { "15 min", "30 min", "45 min", "60 min", "End of chapter", "Off" };
     static const int   OPT_V[] = { 15, 30, 45, 60, -1, 0 };
     for(unsigned i = 0; i < sizeof OPT_V / sizeof OPT_V[0]; i++){
         lv_obj_t *b = lv_button_create(panel);
+        kit_tag_fill(b, KIT_BUTTON, KIT_FILL_NEUTRAL);
         lv_obj_remove_style_all(b);
         lv_obj_set_size(b, 188, 32);
         lv_obj_set_style_radius(b, 10, 0);
@@ -2303,7 +2550,7 @@ int ui_take_art_force(void){ int f = g_art_force; g_art_force = 0; return f; }
 /* Entry also handles unchanged state after a fresh theme process or SD denial. */
 void ui_np_enter(void)
 {
-    if (!g_np_small_valid && (strcmp(theme_kit()->id, "bauhaus") || !sharp_cover_get())) ui_art_retry();
+    if (!g_np_small_valid && (!theme_kit()->sharp_art || !sharp_cover_get())) ui_art_retry();
     g_art_force = 1;
     ui_np_cover_changed();
     np_sharp_demand();
@@ -2805,6 +3052,13 @@ static lv_font_t s_ft[41], s_font[41], s_intl[41];
 static const lv_font_t *ui_intl_font(int px)
 {
     switch(px) {
+    /* Sizes with no full face carry just the Polish letters: the next font in the chain, the stock TTC, lacks most of
+     * them (12 px small text and the Small font size step; 22-32 px theme titles and large text) */
+    case 12: return &font_pl_12;
+    case 22: return &font_pl_22;
+    case 24: return &font_pl_24;
+    case 28: return &font_pl_28;
+    case 32: return &font_pl_32;
     case 14: return &font_intl_14;
     case 16: return &font_intl_16;
     case 18: return &font_intl_18;
@@ -2847,7 +3101,9 @@ const lv_font_t *ui_font_cjk(int size)
 /* Receiver presentation owns a separate Default composition. Theme-created local
  * widgets live under g_local_view and cannot receive input while it is hidden. */
 static lv_color_t rx_color(theme_color_role_t role){   /* a theme with a receiver hook is drawn in its own colours */
-    return theme_kit()->receiver ? theme_color(role) : theme_preset_color(0, role);
+    const theme_engine_t *engine = theme_engine_active();
+    return (engine ? !engine->rx_base : theme_kit()->receiver != NULL) ?
+           theme_color(role) : theme_preset_color(0, role);
 }
 #define RXC(role) rx_color(THEME_CLR_##role)
 static lv_obj_t *g_local_view, *g_rx_view, *g_rx_arc, *g_rx_text[5], *g_rx_art, *g_rx_note;
@@ -3011,6 +3267,7 @@ static void receiver_view_tick(lv_timer_t *timer){
         ui_set_np_style(active ? 0 : cfg_get_int("np_style", 0));
         if(active){
             ui_np_close_overlays(); ui_np_fsart_close();
+            if(theme_kit()->sharp_art) sharp_cover_release_unused();
             g_track_dur = 0; g_seek_on = g_seek_cand = g_scrubbing = 0;
             g_seek_hold_until = 0; g_np_curpath[0] = 0; g_favp_active = 0;
             if(screen_current() == SCR_WORKMODE) screen_show(SCR_NOWPLAYING);
@@ -3127,7 +3384,9 @@ static void receiver_view_create(lv_obj_t *root){
     lv_obj_set_size(g_rx_view,360,360); lv_obj_set_style_bg_color(g_rx_view,RXC(CANVAS),0);
     lv_obj_set_style_bg_opa(g_rx_view,LV_OPA_COVER,0);
     kit_keep(g_rx_view);   /* a screen ground, not a card; children still take their theme */
-    if(theme_kit()->receiver){   /* the theme's own ground: its texture, unless it draws Now Playing plain */
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine && engine->rx_base) lv_obj_set_user_data(g_rx_view, (void *)&engine->rx_base);
+    if(theme_kit()->receiver && (!engine || !engine->rx_base)){   /* the theme's own ground: its texture, unless it draws Now Playing plain */
         theme_screen_bg(g_rx_view);
         if(theme_screen_plain(THEME_PLAIN_NOWPLAYING)) theme_screen_solid(g_rx_view);
     }
@@ -3166,6 +3425,7 @@ static void receiver_view_create(lv_obj_t *root){
         g_rx_keys[i] = lv_button_create(g_rx_view); lv_obj_remove_style_all(g_rx_keys[i]);
         lv_obj_set_size(g_rx_keys[i],i<3?44:180,44);
         lv_obj_align(g_rx_keys[i],LV_ALIGN_TOP_MID,i<3?(i-1)*80:0,i<3?282:210);
+        if(i>=3) kit_tag_fill(g_rx_keys[i], KIT_BUTTON, i == 3 ? KIT_FILL_PRIMARY : KIT_FILL_NEUTRAL);
         if(i>=3){ lv_obj_set_style_radius(g_rx_keys[i],22,0); lv_obj_set_style_bg_opa(g_rx_keys[i],LV_OPA_COVER,0);
             lv_obj_set_style_bg_color(g_rx_keys[i],(i==3?RXC(ACCENT_PRIMARY):RXC(SURFACE)),0); }
         g_rx_labels[i] = lv_label_create(g_rx_keys[i]);
@@ -3193,6 +3453,10 @@ static void receiver_view_create(lv_obj_t *root){
 #ifdef DISKOS_HOST
 /* host renders: force a receiver scene (receiving, paused, waiting, nometa, long, noart, wifilost) */
 void ui_host_receiver(const char *scene){
+    if(!strcmp(scene, "local")){
+        memset(&g_rxh, 0, sizeof g_rxh);
+        return;
+    }
     memset(&g_rxh, 0, sizeof g_rxh); g_rxh.on = g_rxh.wifi = 1;
     if(!strcmp(scene, "wifilost")) g_rxh.wifi = 0;   /* receiving, then the Wi-Fi drops (RX_OTHER) */
     g_rxh.r = (receiver_snapshot){ .phase = RECEIVER_SELECTED, .source = RECEIVER_SOURCE_AIRPLAY,
@@ -3233,10 +3497,359 @@ void ui_host_receiver(const char *scene){
 void ui_host_receiver_exit(void){ ui_receiver_return(); }
 #endif
 
+typedef struct {
+    lv_obj_t *backdrop;
+    lv_obj_t *ring;
+    lv_obj_t *cover;
+    lv_obj_t *cover_img;
+    lv_obj_t *cover_note;
+    lv_obj_t *spindle;
+    lv_obj_t *btn_fav;
+    lv_obj_t *fav_icon;
+    lv_obj_t *btn_sleep;
+    lv_obj_t *sleep_icon;
+    lv_obj_t *btn_mode;
+    lv_obj_t *mode_icon;
+    lv_obj_t *mode_one;
+    lv_obj_t *btn_beam;
+    lv_obj_t *beam_icon;
+    lv_obj_t *title;
+    lv_obj_t *artist;
+    lv_obj_t *album;
+    lv_obj_t *album_pos;
+    lv_obj_t *btn_prev;
+    lv_obj_t *btn_pp;
+    lv_obj_t *btn_next;
+    lv_obj_t *t_elapsed;
+    lv_obj_t *t_remain;
+} np_view_t;
+
+static void sample_seek_line(lv_obj_t *bar){
+    if(!bar) return;
+    lv_bar_set_range(bar, 0, 1000);
+    lv_bar_set_value(bar, 500, LV_ANIM_OFF);
+}
+
+static void np_widgets_create(lv_obj_t *scr, np_view_t *view, bool sample)
+{
+    const theme_engine_t *engine = theme_engine_active();
+    lv_color_t accent = ui_current_accent();
+
+    /* full-screen blurred album-art backdrop (created first = behind everything) */
+    view->backdrop = lv_image_create(scr);
+    lv_obj_set_size(view->backdrop, 360, 360);
+    lv_obj_align(view->backdrop, LV_ALIGN_CENTER, 0, 0);
+    /* darken the blurred art so foreground text/controls stay readable */
+    lv_obj_set_style_image_recolor(view->backdrop, TC(IMAGE_TINT), LV_PART_MAIN);
+    lv_obj_set_style_image_recolor_opa(view->backdrop, 150, LV_PART_MAIN);
+    lv_obj_add_flag(view->backdrop, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(view->backdrop, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    view->ring = lv_arc_create(scr);
+    if(!sample) ring = view->ring;
+    int diameter = engine ? engine->arc_diameter : theme_trait(THEME_TRAIT_NP_BIG_PLAY) ? 352 : g_ring_d;
+    if(!sample) g_ring_d = diameter;
+    int ring_width = engine ? engine->arc_width : 6;
+    if(engine && !engine->arc_rounded) {
+        lv_obj_set_style_arc_rounded(view->ring, false, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(view->ring, false, LV_PART_INDICATOR);
+    }
+    lv_obj_set_size(view->ring, diameter, diameter);
+    lv_obj_align(view->ring, LV_ALIGN_CENTER, 0, 0);
+    lv_arc_set_range(view->ring, 0, 1000);
+    lv_arc_set_value(view->ring, 0);
+    lv_arc_set_bg_angles(view->ring, 0, ARC_SWEEP);
+    lv_arc_set_rotation(view->ring, ARC_ROT);
+    lv_arc_set_mode(view->ring, LV_ARC_MODE_NORMAL);
+    lv_obj_set_style_arc_width(view->ring, ring_width, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(view->ring, engine ? theme_engine_ink(engine->arc_track, accent) : TC(CONTROL_TRACK), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(view->ring, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(view->ring, ring_width, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(view->ring, engine ? theme_engine_ink(engine->arc_fill, accent) : accent, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(view->ring, LV_OPA_COVER, LV_PART_INDICATOR);
+    /* draggable seek: a small knob thumb + scrub handler */
+    lv_obj_set_style_bg_color(view->ring, TC(CONTROL_KNOB), LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(view->ring, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(view->ring, engine ? engine->arc_knob_pad : 5, LV_PART_KNOB);
+    lv_obj_clear_flag(view->ring, LV_OBJ_FLAG_SCROLLABLE);
+    /* display-only: seek is driven by the NP recognizer (ui_np_seek_*) fed from
+     * main.c's raw touch loop, so nav swipes / drawer pulls never grab the arc */
+    lv_obj_clear_flag(view->ring, LV_OBJ_FLAG_CLICKABLE);
+#ifdef DISKOS_HOST
+    if(theme_trait(THEME_TRAIT_MATRIX_CLOCK)) some_ring_create(scr);
+    if(!engine && hifi_np_active()) kit_bezel_create(scr, &g_hifi_ticks, TC(DOT_GRID));
+#endif
+    if(engine && (engine->bezel_progress || engine->dotted_progress)) theme_engine_progress_create(view->ring);
+
+    view->cover = lv_obj_create(scr);
+    lv_obj_remove_style_all(view->cover);
+    lv_obj_set_size(view->cover, COVER_D, COVER_D);
+    lv_obj_align(view->cover, LV_ALIGN_TOP_MID, 0, 42);
+    lv_obj_set_style_radius(view->cover, engine ? engine->cover_radius : 14, LV_PART_MAIN);
+    lv_obj_set_style_clip_corner(view->cover, true, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(view->cover, TC(ART_PLACEHOLDER), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(view->cover, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(view->cover, engine ? engine->cover_border_width : 0, LV_PART_MAIN);
+    if(engine && engine->cover_border_width)
+        lv_obj_set_style_border_color(view->cover, theme_engine_ink(engine->cover_border_role, accent), LV_PART_MAIN);
+    lv_obj_clear_flag(view->cover, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(view->cover, LV_OBJ_FLAG_CLICKABLE);   /* tap art -> Song Info */
+    lv_obj_add_event_cb(view->cover, cover_click_cb, LV_EVENT_PRESSED, NULL);
+    ui_on(view->cover, cover_click_cb, LV_EVENT_CLICKED, NULL, "ui.cover", UI_DECORATIVE);   /* tap only guards against a seek */
+
+    view->cover_img = lv_image_create(view->cover);
+    lv_obj_set_size(view->cover_img, COVER_D, COVER_D);
+    lv_obj_center(view->cover_img);
+    /* CENTER (not STRETCH): the BMP is already COVER_D, and STRETCH forces the
+     * pivot to (0,0) which would break the vinyl spin. Pivot at centre. */
+    lv_image_set_inner_align(view->cover_img, LV_IMAGE_ALIGN_CENTER);
+    lv_image_set_pivot(view->cover_img, COVER_D/2, COVER_D/2);
+    lv_obj_add_flag(view->cover_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(view->cover_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    view->cover_note = lv_label_create(view->cover);
+    style_text(view->cover_note, TF(UI_28), TC(TEXT_PRIMARY));
+    lv_label_set_text(view->cover_note, LV_SYMBOL_AUDIO);
+    lv_obj_set_style_text_opa(view->cover_note, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_center(view->cover_note);
+    lv_obj_clear_flag(view->cover_note, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    theme_kit()->np_cover_state(view->cover, view->cover_note, true, false);
+
+    /* vinyl centre label: accent disc with a small spindle hole, on top of the
+     * art. Shown only in Vinyl style. */
+    /* A round record draws its label outside the clip, once over both masked halves. */
+    view->spindle = lv_obj_create(theme_kit()->square_vinyl ? view->cover : scr);
+    if(theme_kit()->square_vinyl) kit_tag(view->spindle, KIT_CARD);
+    else kit_keep(view->spindle);
+    lv_obj_remove_style_all(view->spindle);
+    lv_obj_set_size(view->spindle, 34, 34);
+    lv_obj_center(view->spindle);
+    lv_obj_set_style_radius(view->spindle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(view->spindle, accent, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(view->spindle, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(view->spindle, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *hole = lv_obj_create(view->spindle);
+    if(!theme_kit()->square_vinyl) kit_keep(hole);
+    lv_obj_remove_style_all(hole);
+    lv_obj_set_size(hole, 8, 8);
+    lv_obj_clear_flag(hole, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(hole);
+    lv_obj_set_style_radius(hole, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(hole, TC(CANVAS), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hole, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_add_flag(view->spindle, LV_OBJ_FLAG_HIDDEN);
+
+    /* The Playback (tuning) and Options menus moved off this screen - they're
+     * reached by a right-edge swipe (-> SCR_NPHUB); back is a left-edge swipe.
+     * The seek ring fills the screen, so the ring previews a seek anywhere you
+     * drag, but the actual seek is only COMMITTED on release if the gesture
+     * wasn't a deliberate edge swipe (see ui_seek_commit/ui_seek_cancel, driven
+     * by the main loop). So seek works everywhere except a bezel-edge flick. */
+
+    /* Favorites heart - upper-right, just outside the cover's right edge */
+    view->btn_fav = lv_button_create(scr);
+    lv_obj_remove_style_all(view->btn_fav);
+    lv_obj_set_size(view->btn_fav, 44, 44);
+    lv_obj_align(view->btn_fav, LV_ALIGN_TOP_MID, 118, 126);
+    lv_obj_add_flag(view->btn_fav, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(view->btn_fav, fav_click_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(view->btn_fav, fav_click_cb, LV_EVENT_PRESS_LOST, NULL);
+    ui_on(view->btn_fav, fav_click_cb, LV_EVENT_CLICKED, NULL, "ui.fav", UI_CORE);
+    view->fav_icon = lv_label_create(view->btn_fav);
+    lv_obj_set_style_text_font(view->fav_icon, TF(ICON_28), LV_PART_MAIN);
+    lv_obj_set_style_text_color(view->fav_icon, TC(TEXT_MUTED), LV_PART_MAIN);
+    lv_label_set_text(view->fav_icon, HEART_OUTLINE);
+    lv_obj_center(view->fav_icon);
+    lv_obj_add_flag(view->btn_fav, LV_OBJ_FLAG_HIDDEN);   /* shown once a track loads */
+
+    /* Audiobook sleep-timer moon - occupies the heart slot for books (heart is hidden for them). */
+    view->btn_sleep = lv_button_create(scr);
+    lv_obj_remove_style_all(view->btn_sleep);
+    lv_obj_set_size(view->btn_sleep, 44, 44);
+    lv_obj_align(view->btn_sleep, LV_ALIGN_TOP_MID, 118, 126);
+    lv_obj_add_flag(view->btn_sleep, LV_OBJ_FLAG_CLICKABLE);
+    ui_on(view->btn_sleep, sleep_click_cb, LV_EVENT_CLICKED, NULL, "ui.sleep", UI_CORE);
+    view->sleep_icon = lv_label_create(view->btn_sleep);
+    lv_obj_set_style_text_font(view->sleep_icon, TF(ICON_28), LV_PART_MAIN);
+    lv_obj_set_style_text_color(view->sleep_icon, TC(TEXT_MUTED), LV_PART_MAIN);
+    lv_label_set_text(view->sleep_icon, MOON_ICON);
+    lv_obj_center(view->sleep_icon);
+    lv_obj_add_flag(view->btn_sleep, LV_OBJ_FLAG_HIDDEN);   /* shown only for audiobooks */
+
+    /* Play-mode toggle - left side, mirrors the heart */
+    view->btn_mode = lv_button_create(scr);
+    lv_obj_remove_style_all(view->btn_mode);
+    lv_obj_set_size(view->btn_mode, 44, 44);
+    lv_obj_align(view->btn_mode, LV_ALIGN_TOP_MID, -118, 126);
+    lv_obj_add_flag(view->btn_mode, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(view->btn_mode, mode_click_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(view->btn_mode, mode_click_cb, LV_EVENT_PRESS_LOST, NULL);
+    ui_on(view->btn_mode, mode_click_cb, LV_EVENT_CLICKED, NULL, "ui.mode", UI_CORE);
+    view->mode_icon = lv_label_create(view->btn_mode);
+    lv_obj_set_style_text_font(view->mode_icon, TF(ICON_28), LV_PART_MAIN);
+    lv_label_set_text(view->mode_icon, MODE_ARROW);
+    lv_obj_center(view->mode_icon);
+    view->mode_one = lv_label_create(view->btn_mode);
+    lv_obj_set_style_text_font(view->mode_one, TF(UI_10), LV_PART_MAIN);
+    lv_obj_set_style_text_color(view->mode_one, TC(TEXT_PRIMARY), LV_PART_MAIN);
+    lv_label_set_text(view->mode_one, "1");
+    lv_obj_center(view->mode_one);   /* sits between the loop arrows */
+    lv_obj_add_flag(view->mode_one, LV_OBJ_FLAG_HIDDEN);
+    if(sample) lv_obj_set_style_text_color(view->mode_icon, TC(TEXT_MUTED), 0);
+    else {
+        btn_mode = view->btn_mode;
+        mode_icon = view->mode_icon;
+        mode_one = view->mode_one;
+        mode_refresh(cfg_get_int("work_mode", 0));
+    }
+
+    /* Beam button - right column under the heart (r3 frame 1); a 44 px box, the glyph is the custom Beam icon */
+    view->btn_beam = lv_button_create(scr);
+    lv_obj_remove_style_all(view->btn_beam);
+    lv_obj_set_size(view->btn_beam, 44, 44);
+    lv_obj_align(view->btn_beam, LV_ALIGN_TOP_MID, 118, 170);
+    lv_obj_add_flag(view->btn_beam, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(view->btn_beam, beam_click_cb, LV_EVENT_PRESSED, NULL);
+    ui_on(view->btn_beam, beam_click_cb, LV_EVENT_CLICKED, NULL, "ui.beam", UI_CORE);
+    view->beam_icon = lv_label_create(view->btn_beam);
+    lv_obj_set_style_text_font(view->beam_icon, TF(ICON_28), LV_PART_MAIN);
+    lv_obj_set_style_text_color(view->beam_icon, TC(TEXT_MUTED), LV_PART_MAIN);
+    lv_label_set_text(view->beam_icon, BEAM_GLYPH);
+    lv_obj_center(view->beam_icon);
+
+    view->title = indic_label_create(scr);
+    if(!sample) g_title_scroll_mode = LV_LABEL_LONG_CLIP;
+    lv_obj_set_width(view->title, 260);
+    style_text(view->title, engine ? theme_engine_font(engine->np_title) : TF(USER_20), TC(TEXT_PRIMARY));
+    if(engine) lv_obj_set_style_text_letter_space(view->title, engine->np_tracking, 0);
+    lv_label_set_long_mode(view->title, sample ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(view->title, tr("No Track"));
+    lv_obj_align(view->title, LV_ALIGN_TOP_MID, 0, engine ? engine->rows_y[0] : 198);
+
+    view->artist = indic_label_create(scr);
+    lv_obj_set_width(view->artist, 238);
+    style_text(view->artist, TF(USER_16), TC(TEXT_SECONDARY));
+    theme_label_one_line(view->artist);
+    lv_label_set_text(view->artist, "");
+    lv_obj_align(view->artist, LV_ALIGN_TOP_MID, 0, engine ? engine->rows_y[1] : 226);
+
+    view->album = indic_label_create(scr);
+    lv_obj_set_width(view->album, 218);
+    style_text(view->album, TF(USER_14), TC(TEXT_MUTED));
+    theme_label_one_line(view->album);
+    lv_label_set_text(view->album, "");
+    lv_obj_align(view->album, LV_ALIGN_TOP_MID, 0, engine ? engine->rows_y[2] : 246);
+
+    view->album_pos = lv_label_create(scr);
+    style_text(view->album_pos, TF(USER_14), TC(TEXT_MUTED));
+    theme_label_one_line(view->album_pos);
+    lv_label_set_text(view->album_pos, "");
+    lv_obj_add_flag(view->album_pos, LV_OBJ_FLAG_HIDDEN);
+
+    int transport_dx = engine ? engine->transport_dx : 60, transport_y = engine ? engine->transport_y : 284;
+    lv_color_t transport_ink = engine ? theme_engine_ink(engine->transport_role, accent) : TC(TEXT_MUTED);
+    view->btn_prev = lv_label_create(scr);
+    style_text(view->btn_prev, TF(UI_28), transport_ink);
+    lv_label_set_text(view->btn_prev, LV_SYMBOL_PREV);
+    lv_obj_align(view->btn_prev, LV_ALIGN_TOP_MID, -transport_dx, transport_y);
+
+    view->btn_pp = lv_label_create(scr);
+    style_text(view->btn_pp, engine ? theme_engine_font(engine->np_play) : TF(UI_32),
+               engine ? theme_engine_ink(engine->play_role, accent) : accent);
+    ui_pp_glyph(view->btn_pp, 0);
+    lv_obj_align(view->btn_pp, LV_ALIGN_TOP_MID, 0, 280);
+
+    view->btn_next = lv_label_create(scr);
+    style_text(view->btn_next, TF(UI_28), transport_ink);
+    lv_label_set_text(view->btn_next, LV_SYMBOL_NEXT);
+    lv_obj_align(view->btn_next, LV_ALIGN_TOP_MID, transport_dx, transport_y);
+
+#ifdef DISKOS_HOST
+    if(theme_trait(THEME_TRAIT_NP_BIG_PLAY)){
+        /* assets/reference/something/nowplaying_dark.png: dot-matrix title, a filled accent play circle */
+        style_text(view->title, TF(HEADER), TC(TEXT_PRIMARY));
+        lv_obj_align(view->title, LV_ALIGN_TOP_MID, 0, 194);   /* the taller dot face: tighter text block */
+        lv_obj_align(view->artist, LV_ALIGN_TOP_MID, 0, 224);
+        lv_obj_align(view->album, LV_ALIGN_TOP_MID, 0, 242);
+        lv_obj_set_size(view->btn_pp, 52, 52);
+        kit_disc_face(view->btn_pp, view->btn_pp, accent, TC(ON_ACCENT));
+        lv_obj_set_style_text_align(view->btn_pp, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_pad_top(view->btn_pp, 9, 0);
+        lv_obj_align(view->btn_pp, LV_ALIGN_TOP_MID, 0, 264);   /* clear of the album line, above the times */
+        lv_obj_set_style_text_color(view->btn_prev, TC(TEXT_PRIMARY), 0);
+        lv_obj_set_style_text_color(view->btn_next, TC(TEXT_PRIMARY), 0);
+        lv_obj_align(view->btn_prev, LV_ALIGN_TOP_MID, -70, 274);
+        lv_obj_align(view->btn_next, LV_ALIGN_TOP_MID, 70, 274);
+    }
+#endif
+    make_clickable(view->btn_prev, "0201000C0002");
+    make_clickable(view->btn_pp,   "0201000C0000");
+    make_clickable(view->btn_next, "0201000C0001");
+
+    /* Times sit as a centered pair below the transport buttons, inside the
+     * arc's bottom gap so they never clash with the green progress fill. */
+    view->t_elapsed = lv_label_create(scr);
+    lv_obj_set_width(view->t_elapsed, 80);   /* fits -999:59:59 at Montserrat 14 */
+    style_text(view->t_elapsed, TF(UI_14), TC(TEXT_MUTED));
+    lv_label_set_text(view->t_elapsed, "0:00");
+    lv_obj_align(view->t_elapsed, LV_ALIGN_TOP_MID, -46, 318);
+
+    lv_obj_t *t_sep = lv_label_create(scr);
+    style_text(t_sep, TF(UI_14), TC(TEXT_SEPARATOR));
+    lv_label_set_text(t_sep, "/");
+    lv_obj_align(t_sep, LV_ALIGN_TOP_MID, 0, 318);
+
+    view->t_remain = lv_label_create(scr);
+    lv_obj_set_width(view->t_remain, 80);   /* fits -999:59:59 at Montserrat 14 */
+    style_text(view->t_remain, TF(UI_14), TC(TEXT_MUTED));
+    lv_label_set_text(view->t_remain, "0:00");
+    lv_obj_align(view->t_remain, LV_ALIGN_TOP_MID, 46, 318);
+
+    /* page dots - Now Playing is the left page, the hub (right swipe) the right */
+    lv_obj_t *dots[2];
+    for(int i=0;i<2;i++){
+        lv_obj_t *dot = dots[i] = lv_obj_create(scr);
+        lv_obj_remove_style_all(dot);
+        lv_obj_set_size(dot, 7, 7);
+        lv_obj_align(dot, LV_ALIGN_BOTTOM_MID, i==0 ? -8 : 8, -14);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(dot, (i==0 ? TC(PAGE_DOT_ACTIVE) : TC(PAGE_DOT_DIM)), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(dot, i==0 ? LV_OPA_COVER : LV_OPA_60, LV_PART_MAIN);
+    }
+
+    if(theme_kit()->nowplaying){                   /* the active theme lays Now Playing out its own way */
+        np_parts_t np = { scr, view->backdrop, view->ring, view->cover, view->cover_img, view->cover_note, view->btn_fav, view->fav_icon, view->btn_sleep, view->sleep_icon,
+                          view->btn_mode, view->mode_icon, view->mode_one, view->title, view->artist, view->album, view->btn_prev, view->btn_pp, view->btn_next, view->t_elapsed,
+                          t_sep, view->t_remain, { dots[0], dots[1] }, view->album_pos, view->btn_beam, sample ? sample_seek_line : ui_np_seek_line };
+        theme_kit()->nowplaying(&np);
+    }
+}
+
+void ui_theme_np_sample(lv_obj_t *root){
+    if(theme_screen_plain(THEME_PLAIN_NOWPLAYING)) theme_screen_solid(root);
+    np_view_t view;
+    np_widgets_create(root, &view, true);
+    lv_label_set_text(view.title, "Glass Harbour");
+    lv_label_set_text(view.artist, "The Lanterns");
+    lv_label_set_text(view.t_elapsed, "2:01");
+    lv_label_set_text(view.t_remain, "-2:01");
+    lv_obj_remove_flag(view.btn_fav, LV_OBJ_FLAG_HIDDEN);
+    ui_pp_glyph(view.btn_pp, 1);
+    if(theme_kit()->np_state) theme_kit()->np_state(view.title, 1, 1);
+    indic_stack_fit(view.title, view.artist, view.album);
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine->segmented_progress || engine->bezel_progress || engine->dotted_progress)
+        theme_engine_progress_update(view.ring, 500);
+    else lv_arc_set_value(view.ring, 500);
+    kit_pass(root);
+}
+
 void ui_create(lv_obj_t *root)
 {
     memset(g_np_control, 0, sizeof g_np_control);
     lv_obj_t *scr = root;
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine) g_np_backdrop_on = engine->np_backdrop && !engine->np_key_value;
     if(theme_screen_plain(THEME_PLAIN_NOWPLAYING)) theme_screen_solid(scr);   /* the theme draws Now Playing plain */
 
     ui_fonts_init();
@@ -3260,282 +3873,44 @@ void ui_create(lv_obj_t *root)
     backdrop_valid = 0;
     displayed_idx = 0;
     shown_progress = 0;
+    g_seek_shown = 0;
 
     lv_obj_clean(scr);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, TC(CANVAS), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
 
-    /* full-screen blurred album-art backdrop (created first = behind everything) */
     backdrop_src[0] = '\0';
-    backdrop = lv_image_create(scr);
-    lv_obj_set_size(backdrop, 360, 360);
-    lv_obj_align(backdrop, LV_ALIGN_CENTER, 0, 0);
-    /* darken the blurred art so foreground text/controls stay readable */
-    lv_obj_set_style_image_recolor(backdrop, TC(IMAGE_TINT), LV_PART_MAIN);
-    lv_obj_set_style_image_recolor_opa(backdrop, 150, LV_PART_MAIN);
-    lv_obj_add_flag(backdrop, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(backdrop, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-
-    ring = lv_arc_create(scr);
-    if(theme_trait(THEME_TRAIT_NP_BIG_PLAY)) g_ring_d = 352;
-    lv_obj_set_size(ring, g_ring_d, g_ring_d);
-    lv_obj_align(ring, LV_ALIGN_CENTER, 0, 0);
-    lv_arc_set_range(ring, 0, 1000);
-    lv_arc_set_value(ring, 0);
-    lv_arc_set_bg_angles(ring, 0, ARC_SWEEP);
-    lv_arc_set_rotation(ring, ARC_ROT);
-    lv_arc_set_mode(ring, LV_ARC_MODE_NORMAL);
-    lv_obj_set_style_arc_width(ring, 6, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(ring, TC(CONTROL_TRACK), LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(ring, 6, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(ring, accent, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_INDICATOR);
-    /* draggable seek: a small knob thumb + scrub handler */
-    lv_obj_set_style_bg_color(ring, TC(CONTROL_KNOB), LV_PART_KNOB);
-    lv_obj_set_style_bg_opa(ring, LV_OPA_COVER, LV_PART_KNOB);
-    lv_obj_set_style_pad_all(ring, 5, LV_PART_KNOB);
-    lv_obj_clear_flag(ring, LV_OBJ_FLAG_SCROLLABLE);
-    /* display-only: seek is driven by the NP recognizer (ui_np_seek_*) fed from
-     * main.c's raw touch loop, so nav swipes / drawer pulls never grab the arc */
-    lv_obj_clear_flag(ring, LV_OBJ_FLAG_CLICKABLE);
-    if(theme_trait(THEME_TRAIT_MATRIX_CLOCK)) some_ring_create(scr);
-    if(hifi_np_active()) hifi_ticks_create(scr);
-
-    cover = lv_obj_create(scr);
-    lv_obj_remove_style_all(cover);
-    lv_obj_set_size(cover, COVER_D, COVER_D);
-    lv_obj_align(cover, LV_ALIGN_TOP_MID, 0, 42);
-    lv_obj_set_style_radius(cover, 14, LV_PART_MAIN);
-    lv_obj_set_style_clip_corner(cover, true, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(cover, TC(ART_PLACEHOLDER), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(cover, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(cover, 0, LV_PART_MAIN);
-    lv_obj_clear_flag(cover, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(cover, LV_OBJ_FLAG_CLICKABLE);   /* tap art -> Song Info */
-    lv_obj_add_event_cb(cover, cover_click_cb, LV_EVENT_PRESSED, NULL);
-    ui_on(cover, cover_click_cb, LV_EVENT_CLICKED, NULL, "ui.cover", UI_DECORATIVE);   /* tap only guards against a seek */
-
-    cover_img = lv_image_create(cover);
-    lv_obj_set_size(cover_img, COVER_D, COVER_D);
-    lv_obj_center(cover_img);
-    /* CENTER (not STRETCH): the BMP is already COVER_D, and STRETCH forces the
-     * pivot to (0,0) which would break the vinyl spin. Pivot at centre. */
-    lv_image_set_inner_align(cover_img, LV_IMAGE_ALIGN_CENTER);
-    lv_image_set_pivot(cover_img, COVER_D/2, COVER_D/2);
-    lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(cover_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-
-    cover_note = lv_label_create(cover);
-    style_text(cover_note, TF(UI_28), TC(TEXT_PRIMARY));
-    lv_label_set_text(cover_note, LV_SYMBOL_AUDIO);
-    lv_obj_set_style_text_opa(cover_note, LV_OPA_90, LV_PART_MAIN);
-    lv_obj_center(cover_note);
-    lv_obj_clear_flag(cover_note, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    set_cover_fallback(true, false);
-
-    /* vinyl centre label: accent disc with a small spindle hole, on top of the
-     * art. Shown only in Vinyl style. */
-    /* Outside the clip: the stationary label must draw once, not in both masked halves. */
-    spindle = lv_obj_create(!strcmp(theme_kit()->id, "bauhaus") ? cover : scr);
-    if(strcmp(theme_kit()->id, "bauhaus")) kit_keep(spindle);
-    lv_obj_remove_style_all(spindle);
-    lv_obj_set_size(spindle, 34, 34);
-    lv_obj_center(spindle);
-    lv_obj_set_style_radius(spindle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(spindle, accent, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(spindle, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_clear_flag(spindle, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *hole = lv_obj_create(spindle);
-    if(strcmp(theme_kit()->id, "bauhaus")) kit_keep(hole);
-    lv_obj_remove_style_all(hole);
-    lv_obj_set_size(hole, 8, 8);
-    lv_obj_clear_flag(hole, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_center(hole);
-    lv_obj_set_style_radius(hole, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(hole, TC(CANVAS), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(hole, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_add_flag(spindle, LV_OBJ_FLAG_HIDDEN);
-
-    /* The Playback (tuning) and Options menus moved off this screen - they're
-     * reached by a right-edge swipe (-> SCR_NPHUB); back is a left-edge swipe.
-     * The seek ring fills the screen, so the ring previews a seek anywhere you
-     * drag, but the actual seek is only COMMITTED on release if the gesture
-     * wasn't a deliberate edge swipe (see ui_seek_commit/ui_seek_cancel, driven
-     * by the main loop). So seek works everywhere except a bezel-edge flick. */
-
-    /* Favorites heart - upper-right, just outside the cover's right edge */
-    btn_fav = lv_button_create(scr);
-    lv_obj_remove_style_all(btn_fav);
-    lv_obj_set_size(btn_fav, 44, 44);
-    lv_obj_align(btn_fav, LV_ALIGN_TOP_MID, 118, 126);
-    lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(btn_fav, fav_click_cb, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(btn_fav, fav_click_cb, LV_EVENT_PRESS_LOST, NULL);
-    ui_on(btn_fav, fav_click_cb, LV_EVENT_CLICKED, NULL, "ui.fav", UI_CORE);
-    fav_icon = lv_label_create(btn_fav);
-    lv_obj_set_style_text_font(fav_icon, TF(ICON_28), LV_PART_MAIN);
-    lv_obj_set_style_text_color(fav_icon, TC(TEXT_MUTED), LV_PART_MAIN);
-    lv_label_set_text(fav_icon, HEART_OUTLINE);
-    lv_obj_center(fav_icon);
-    lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);   /* shown once a track loads */
-
-    /* Audiobook sleep-timer moon - occupies the heart slot for books (heart is hidden for them). */
-    btn_sleep = lv_button_create(scr);
-    lv_obj_remove_style_all(btn_sleep);
-    lv_obj_set_size(btn_sleep, 44, 44);
-    lv_obj_align(btn_sleep, LV_ALIGN_TOP_MID, 118, 126);
-    lv_obj_add_flag(btn_sleep, LV_OBJ_FLAG_CLICKABLE);
-    ui_on(btn_sleep, sleep_click_cb, LV_EVENT_CLICKED, NULL, "ui.sleep", UI_CORE);
-    sleep_icon = lv_label_create(btn_sleep);
-    lv_obj_set_style_text_font(sleep_icon, TF(ICON_28), LV_PART_MAIN);
-    lv_obj_set_style_text_color(sleep_icon, TC(TEXT_MUTED), LV_PART_MAIN);
-    lv_label_set_text(sleep_icon, MOON_ICON);
-    lv_obj_center(sleep_icon);
-    lv_obj_add_flag(btn_sleep, LV_OBJ_FLAG_HIDDEN);   /* shown only for audiobooks */
-
-    /* Play-mode toggle - left side, mirrors the heart */
-    btn_mode = lv_button_create(scr);
-    lv_obj_remove_style_all(btn_mode);
-    lv_obj_set_size(btn_mode, 44, 44);
-    lv_obj_align(btn_mode, LV_ALIGN_TOP_MID, -118, 126);
-    lv_obj_add_flag(btn_mode, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(btn_mode, mode_click_cb, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(btn_mode, mode_click_cb, LV_EVENT_PRESS_LOST, NULL);
-    ui_on(btn_mode, mode_click_cb, LV_EVENT_CLICKED, NULL, "ui.mode", UI_CORE);
-    mode_icon = lv_label_create(btn_mode);
-    lv_obj_set_style_text_font(mode_icon, TF(ICON_28), LV_PART_MAIN);
-    lv_label_set_text(mode_icon, MODE_ARROW);
-    lv_obj_center(mode_icon);
-    mode_one = lv_label_create(btn_mode);
-    lv_obj_set_style_text_font(mode_one, TF(UI_10), LV_PART_MAIN);
-    lv_obj_set_style_text_color(mode_one, TC(TEXT_PRIMARY), LV_PART_MAIN);
-    lv_label_set_text(mode_one, "1");
-    lv_obj_center(mode_one);   /* sits between the loop arrows */
-    lv_obj_add_flag(mode_one, LV_OBJ_FLAG_HIDDEN);
-    mode_refresh(cfg_get_int("work_mode", 0));
-
-    /* Beam button - right column under the heart (r3 frame 1); a 44 px box, the glyph is the custom Beam icon */
-    btn_beam = lv_button_create(scr);
-    lv_obj_remove_style_all(btn_beam);
-    lv_obj_set_size(btn_beam, 44, 44);
-    lv_obj_align(btn_beam, LV_ALIGN_TOP_MID, 118, 170);
-    lv_obj_add_flag(btn_beam, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(btn_beam, beam_click_cb, LV_EVENT_PRESSED, NULL);
-    ui_on(btn_beam, beam_click_cb, LV_EVENT_CLICKED, NULL, "ui.beam", UI_CORE);
-    beam_icon = lv_label_create(btn_beam);
-    lv_obj_set_style_text_font(beam_icon, TF(ICON_28), LV_PART_MAIN);
-    lv_obj_set_style_text_color(beam_icon, TC(TEXT_MUTED), LV_PART_MAIN);
-    lv_label_set_text(beam_icon, BEAM_GLYPH);
-    lv_obj_center(beam_icon);
-
-    title = indic_label_create(scr);
-    g_title_scroll_mode = LV_LABEL_LONG_CLIP;
-    lv_obj_set_width(title, 260);
-    style_text(title, TF(USER_20), TC(TEXT_PRIMARY));
-    lv_label_set_long_mode(title, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(title, tr("No Track"));
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 198);
-
-    artist = indic_label_create(scr);
-    lv_obj_set_width(artist, 238);
-    style_text(artist, TF(USER_16), TC(TEXT_SECONDARY));
-    lv_label_set_long_mode(artist, LV_LABEL_LONG_DOT);
-    lv_label_set_text(artist, "");
-    lv_obj_align(artist, LV_ALIGN_TOP_MID, 0, 226);
-
-    album = indic_label_create(scr);
-    lv_obj_set_width(album, 218);
-    style_text(album, TF(USER_14), TC(TEXT_MUTED));
-    lv_label_set_long_mode(album, LV_LABEL_LONG_DOT);
-    lv_label_set_text(album, "");
-    lv_obj_align(album, LV_ALIGN_TOP_MID, 0, 246);
-
-    album_pos = lv_label_create(scr);
-    style_text(album_pos, TF(USER_14), TC(TEXT_MUTED));
-    lv_label_set_long_mode(album_pos, LV_LABEL_LONG_DOT);
-    lv_label_set_text(album_pos, "");
-    lv_obj_add_flag(album_pos, LV_OBJ_FLAG_HIDDEN);
-
-    btn_prev = lv_label_create(scr);
-    style_text(btn_prev, TF(UI_28), TC(TEXT_MUTED));
-    lv_label_set_text(btn_prev, LV_SYMBOL_PREV);
-    lv_obj_align(btn_prev, LV_ALIGN_TOP_MID, -60, 284);
-
-    btn_pp = lv_label_create(scr);
-    style_text(btn_pp, TF(UI_32), accent);
-    ui_pp_glyph(btn_pp, 0);
-    lv_obj_align(btn_pp, LV_ALIGN_TOP_MID, 0, 280);
-
-    btn_next = lv_label_create(scr);
-    style_text(btn_next, TF(UI_28), TC(TEXT_MUTED));
-    lv_label_set_text(btn_next, LV_SYMBOL_NEXT);
-    lv_obj_align(btn_next, LV_ALIGN_TOP_MID, 60, 284);
-
-    if(theme_trait(THEME_TRAIT_NP_BIG_PLAY)){
-        /* assets/reference/something/nowplaying_dark.png: dot-matrix title, a filled accent play circle */
-        style_text(title, TF(HEADER), TC(TEXT_PRIMARY));
-        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 194);   /* the taller dot face: tighter text block */
-        lv_obj_align(artist, LV_ALIGN_TOP_MID, 0, 224);
-        lv_obj_align(album, LV_ALIGN_TOP_MID, 0, 242);
-        lv_obj_set_size(btn_pp, 52, 52);
-        lv_obj_set_style_radius(btn_pp, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(btn_pp, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(btn_pp, accent, 0);
-        lv_obj_set_style_text_color(btn_pp, TC(ON_ACCENT), 0);
-        lv_obj_set_style_text_align(btn_pp, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_pad_top(btn_pp, 9, 0);
-        lv_obj_align(btn_pp, LV_ALIGN_TOP_MID, 0, 264);   /* clear of the album line, above the times */
-        lv_obj_set_style_text_color(btn_prev, TC(TEXT_PRIMARY), 0);
-        lv_obj_set_style_text_color(btn_next, TC(TEXT_PRIMARY), 0);
-        lv_obj_align(btn_prev, LV_ALIGN_TOP_MID, -70, 274);
-        lv_obj_align(btn_next, LV_ALIGN_TOP_MID, 70, 274);
-    }
-    make_clickable(btn_prev, "0201000C0002");
-    make_clickable(btn_pp,   "0201000C0000");
-    make_clickable(btn_next, "0201000C0001");
-
-    /* Times sit as a centered pair below the transport buttons, inside the
-     * arc's bottom gap so they never clash with the green progress fill. */
-    t_elapsed = lv_label_create(scr);
-    lv_obj_set_width(t_elapsed, 80);   /* fits -999:59:59 at Montserrat 14 */
-    style_text(t_elapsed, TF(UI_14), TC(TEXT_MUTED));
-    lv_label_set_text(t_elapsed, "0:00");
-    lv_obj_align(t_elapsed, LV_ALIGN_TOP_MID, -46, 318);
-
-    lv_obj_t *t_sep = lv_label_create(scr);
-    style_text(t_sep, TF(UI_14), TC(TEXT_SEPARATOR));
-    lv_label_set_text(t_sep, "/");
-    lv_obj_align(t_sep, LV_ALIGN_TOP_MID, 0, 318);
-
-    t_remain = lv_label_create(scr);
-    lv_obj_set_width(t_remain, 80);   /* fits -999:59:59 at Montserrat 14 */
-    style_text(t_remain, TF(UI_14), TC(TEXT_MUTED));
-    lv_label_set_text(t_remain, "0:00");
-    lv_obj_align(t_remain, LV_ALIGN_TOP_MID, 46, 318);
-
-    /* page dots - Now Playing is the left page, the hub (right swipe) the right */
-    lv_obj_t *dots[2];
-    for(int i=0;i<2;i++){
-        lv_obj_t *dot = dots[i] = lv_obj_create(scr);
-        lv_obj_remove_style_all(dot);
-        lv_obj_set_size(dot, 7, 7);
-        lv_obj_align(dot, LV_ALIGN_BOTTOM_MID, i==0 ? -8 : 8, -14);
-        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(dot, (i==0 ? TC(PAGE_DOT_ACTIVE) : TC(PAGE_DOT_DIM)), LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(dot, i==0 ? LV_OPA_COVER : LV_OPA_60, LV_PART_MAIN);
-    }
-
-    if(theme_kit()->nowplaying){                   /* the active theme lays Now Playing out its own way */
-        np_parts_t np = { scr, backdrop, ring, cover, cover_img, cover_note, btn_fav, fav_icon, btn_sleep, sleep_icon,
-                          btn_mode, mode_icon, mode_one, title, artist, album, btn_prev, btn_pp, btn_next, t_elapsed,
-                          t_sep, t_remain, { dots[0], dots[1] }, album_pos, btn_beam };
-        theme_kit()->nowplaying(&np);
-    }
+    np_view_t view;
+    np_widgets_create(scr, &view, false);
+    backdrop = view.backdrop;
+    ring = view.ring;
+    cover = view.cover;
+    cover_img = view.cover_img;
+    cover_note = view.cover_note;
+    spindle = view.spindle;
+    btn_fav = view.btn_fav;
+    fav_icon = view.fav_icon;
+    btn_sleep = view.btn_sleep;
+    sleep_icon = view.sleep_icon;
+    btn_mode = view.btn_mode;
+    mode_icon = view.mode_icon;
+    mode_one = view.mode_one;
+    btn_beam = view.btn_beam;
+    beam_icon = view.beam_icon;
+    title = view.title;
+    artist = view.artist;
+    album = view.album;
+    album_pos = view.album_pos;
+    btn_prev = view.btn_prev;
+    btn_pp = view.btn_pp;
+    btn_next = view.btn_next;
+    t_elapsed = view.t_elapsed;
+    t_remain = view.t_remain;
     g_album_hid = lv_obj_has_flag(album, LV_OBJ_FLAG_HIDDEN);   /* a theme that hides the album line shows it only while beaming */
 
     /* ---- full-screen album-art overlay (hidden until the cover is tapped) ---- */
+    fsart_on = fsart_fading = 0;
     fsart = lv_obj_create(scr);
     lv_obj_remove_style_all(fsart);
     lv_obj_set_size(fsart, 360, 360);
@@ -3571,7 +3946,7 @@ void ui_create(lv_obj_t *root)
     lv_obj_set_width(fsart_title, 240);   /* round-screen chord at y~310 is ~249px wide; 300 overran the bezel */
     style_text(fsart_title, TF(USER_20), TC(TEXT_PRIMARY));
     lv_obj_set_style_text_align(fsart_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(fsart_title, LV_LABEL_LONG_DOT);
+    theme_label_one_line(fsart_title);
     lv_obj_align(fsart_title, LV_ALIGN_BOTTOM_MID, 0, -50);
     lv_obj_clear_flag(fsart_title, LV_OBJ_FLAG_CLICKABLE);
 
@@ -3579,7 +3954,7 @@ void ui_create(lv_obj_t *root)
     lv_obj_set_width(fsart_artist, 176);   /* chord at y~334 is only ~186px wide; 280 was clipped by the bezel */
     style_text(fsart_artist, TF(USER_16), TC(TEXT_SECONDARY));
     lv_obj_set_style_text_align(fsart_artist, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(fsart_artist, LV_LABEL_LONG_DOT);
+    theme_label_one_line(fsart_artist);
     lv_obj_align(fsart_artist, LV_ALIGN_BOTTOM_MID, 0, -26);
     lv_obj_clear_flag(fsart_artist, LV_OBJ_FLAG_CLICKABLE);
 
@@ -3631,16 +4006,20 @@ void ui_update(const track_state_t *st)
         g_seek_available = seek_available;
         lv_opa_t opa = seek_available ? LV_OPA_COVER : LV_OPA_40;
         if(g_seek_bar) lv_obj_set_style_opa(g_seek_bar, opa, 0);
-        /* Stone draws its progress with sibling arcs; the bezel themes use dots/ticks. */
+        /* Segmented progress is drawn with sibling arcs; the bezel themes use dots/ticks. */
         lv_obj_t *parent = lv_obj_get_parent(ring);
         for(unsigned i = 0; i < lv_obj_get_child_count(parent); i++){
             lv_obj_t *o = lv_obj_get_child(parent, i);
             if(lv_obj_check_type(o, &lv_arc_class)) lv_obj_set_style_opa(o, opa, 0);
         }
+#ifdef DISKOS_HOST
         for(int i = 0; i < SOME_RING_DOTS; i++)
             if(g_some_ring_dot[i]) lv_obj_set_style_opa(g_some_ring_dot[i], opa, 0);
-        for(int i = 0; i < HIFI_TICKS; i++)
-            if(g_hifi_tick[i]) lv_obj_set_style_opa(g_hifi_tick[i], opa, 0);
+#endif
+        if(theme_engine_active()) theme_engine_progress_opa(ring, opa);
+#ifdef DISKOS_HOST
+        else if(hifi_np_active()) kit_bezel_opa(&g_hifi_ticks, opa);
+#endif
     }
     mode_refresh(cfg_get_int("work_mode", 0));   /* keep in sync with Tune menu */
     beam_refresh();
@@ -3650,15 +4029,15 @@ void ui_update(const track_state_t *st)
         update_accent_seed(st);   /* no-track -> neutral light grey (resets seed + applies once via the gate) */
 
         /* the player reports a track whose path this build cannot carry: say so, never keep the previous song */
-        set_label_text_changed(title, st && st->path_unavailable ? "Track unavailable" : "No Track");
-        set_label_text_changed(artist, st && st->path_unavailable ? "Path too long" : "");
+        set_label_text_changed(title, tr(st && st->path_unavailable ? "Track unavailable" : "No Track"));
+        set_label_text_changed(artist, st && st->path_unavailable ? tr("Path too long") : "");
         set_label_text_changed(album, "");
         if(album_pos) set_label_text_changed(album_pos, "");
         album_beam_style(0, 0);
         set_label_text_changed(t_elapsed, "0:00");
         set_label_text_changed(t_remain, "0:00");
         ui_pp_glyph(btn_pp, 0);
-        if(theme_kit()->np_state) theme_kit()->np_state(0, 0);
+        if(theme_kit()->np_state) theme_kit()->np_state(title, 0, 0);
         receiver_art_key receiver; receiver_art_get(&receiver);
         if(!receiver.session) art_request_clear();
         g_np_curpath[0] = '\0'; g_favp_active = 0;   /* no track -> drop any optimistic-favourite hold */
@@ -3673,7 +4052,7 @@ void ui_update(const track_state_t *st)
     update_cover_for_path(st);   /* first: invalidates stale RAM art on a new album */
     update_accent_seed(st);      /* then: art-accent if THIS track's cover is ready, else text-hash */
 
-    int metadata_changed = set_label_text_changed(title, st->title[0] ? st->title : "Untitled");
+    int metadata_changed = set_label_text_changed(title, ipc_display_title(st)[0] ? ipc_display_title(st) : tr("Untitled"));
     metadata_changed |= set_label_text_changed(artist, st->artist[0] ? st->artist : "");
     /* keep the full-screen art view fresh while it's open: text every update, image only on a
      * genuine track change (a PNG decode is too costly to do every position tick). */
@@ -3686,18 +4065,20 @@ void ui_update(const track_state_t *st)
      * track position as "Album [U+00B7] N/M". */
     {
         char ab[240];
+        char suffix[sizeof st->playing_num + sizeof "  \xC2\xB7  "] = "";
         int pos_own_line = album_pos && !lv_obj_has_flag(album_pos, LV_OBJ_FLAG_HIDDEN);
         const char *pos_text = "";
         int beaming = cast_ui_status(ab, sizeof ab);
         if(beaming){}                                  /* 17b, decision 86: while beaming the line says where the sound goes ("Beaming to X" / "Paused - X"), in place of the album */
         else if(!book_meta_line(st, ab, sizeof ab)){   /* not a book -> album + position */
             const char *alb = st->album;
+            pos_text = st->playing_num;
             if(pos_own_line){                                                              /* Album, then N/M below */
                 snprintf(ab, sizeof ab, "%s", alb);
-                pos_text = st->playing_num;
-            } else if(alb[0] && st->playing_num[0])
-                snprintf(ab, sizeof ab, "%s  \xC2\xB7  %s", alb, st->playing_num);          /* Album [U+00B7] 3/19 */
-            else if(alb[0])
+            } else if(alb[0] && st->playing_num[0]){
+                snprintf(suffix, sizeof suffix, "  \xC2\xB7  %s", st->playing_num);
+                snprintf(ab, sizeof ab, "%s%s", alb, suffix);
+            } else if(alb[0])
                 snprintf(ab, sizeof ab, "%s", alb);                                         /* Album */
             else if(st->playing_num[0]){
                 const char *sl = strchr(st->playing_num, '/');
@@ -3705,11 +4086,25 @@ void ui_update(const track_state_t *st)
                 else            snprintf(ab, sizeof ab, "%s", st->playing_num);
             } else ab[0] = '\0';
         }
-        metadata_changed |= set_label_text_changed(album, ab);
+        if(ui_label_input_changed(album, ab)){
+            if(!pos_own_line && pos_text[0] && !g_album_hid)
+                album_fit_queue(ab, sizeof ab, st->album, suffix, pos_text);
+            lv_label_set_text(album, ab);
+            metadata_changed = 1;
+        }
         album_beam_style(beaming, ui_view_is_book(st->path));
-        if(pos_own_line) set_label_text_changed(album_pos, pos_text);
+        if(pos_own_line) album_queue_position(pos_text);
     }
-    if(metadata_changed) indic_stack_fit(title, artist, album);
+    if (metadata_changed) {
+        bool strip_above_title = g_album_hid &&
+            lv_obj_get_style_align(album, LV_PART_MAIN) == LV_ALIGN_TOP_MID &&
+            lv_obj_get_style_align(title, LV_PART_MAIN) == LV_ALIGN_TOP_MID &&
+            lv_obj_get_style_y(album, LV_PART_MAIN) < lv_obj_get_style_y(title, LV_PART_MAIN);
+        if (strip_above_title)
+            indic_stack_fit(album, title, artist);
+        else
+            indic_stack_fit(title, artist, album);
+    }
     /* honour an optimistic-favourite hold so a1 position frames don't bounce the heart back */
     snprintf(g_np_curpath, sizeof g_np_curpath, "%s", st->path);
     int fav_show = st->is_favorite;
@@ -3769,7 +4164,7 @@ void ui_update(const track_state_t *st)
         long d = pos - g_seek_target_ms; if(d < 0) d = -d;   /* ABSOLUTE ms gap - unaffected by a chapter-window flip at a seek-to-boundary */
         if(lv_tick_get() < g_seek_hold_until && d > 3000) {
             ui_pp_glyph(btn_pp, ui_pp_icon_playing(st->state == 2));
-            if(theme_kit()->np_state) theme_kit()->np_state(ui_pp_icon_playing(st->state == 2), 1);   /* keep the words with the glyph */
+            if(theme_kit()->np_state) theme_kit()->np_state(title, ui_pp_icon_playing(st->state == 2), 1);   /* keep the words with the glyph */
             return;   /* ignore this stale echo */
         }
         g_seek_hold_until = 0; g_seek_target_ms = -1;   /* caught up or window lapsed */
@@ -3792,7 +4187,7 @@ void ui_update(const track_state_t *st)
     }
 
     ui_pp_glyph(btn_pp, ui_pp_icon_playing(st->state == 2));
-    if(theme_kit()->np_state) theme_kit()->np_state(ui_pp_icon_playing(st->state == 2), 1);
+    if(theme_kit()->np_state) theme_kit()->np_state(title, ui_pp_icon_playing(st->state == 2), 1);
 }
 
 /* ---- volume overlay: a draggable arc on lv_layer_top (shows over any screen).
@@ -3805,9 +4200,31 @@ static int g_vol_suppress;   /* 1 while we set the arc programmatically (no echo
 static uint32_t g_vol_last_send;  /* throttle: tick of the last 0715 we sent */
 static lv_obj_t *g_vol_target;
 static int g_vol_pending;         /* 1 if a value changed but was throttled (commit on release) */
+static int g_vol_sent = -1;       /* the local level the dial last sent this drag (-1 none): a finger held past Max
+                                   * Volume keeps producing the same clamped level, sent once */
+static void vol_target_set(const char *target);
+/* Local: the dial sits at a Max Volume below the full scale (the arc already says "full" at 120). */
+static int vol_at_cap(int v){ int cap = ui_volume_cap(); return cap >= 0 && cap < VOL_MAX && v >= cap; }
 static void vol_hide_cb(lv_timer_t *t){
-    if(g_vol_panel) lv_obj_add_flag(g_vol_panel, LV_OBJ_FLAG_HIDDEN);
     lv_timer_pause(t);
+    if(g_vol_arc && lv_obj_has_state(g_vol_arc, LV_STATE_PRESSED)) return;
+    if(g_vol_panel) lv_obj_add_flag(g_vol_panel, LV_OBJ_FLAG_HIDDEN);
+}
+static void vol_arc_reset_cb(lv_event_t *e){
+    lv_arc_t *arc = (lv_arc_t *)lv_event_get_current_target(e);
+    arc->dragging = false;
+    g_vol_pending = 0;
+    g_vol_sent = -1;
+    if(g_vol_timer){
+        lv_timer_reset(g_vol_timer);
+        lv_timer_resume(g_vol_timer);
+    }
+}
+
+void ui_volume_cancel_touch(lv_indev_t *in){
+    if(!in || !g_vol_arc || in->pointer.act_obj != g_vol_arc) return;
+    lv_indev_reset(in, g_vol_arc);
+    lv_indev_wait_release(in);
 }
 /* Throttle volume commits to <=1 per 120ms while dragging (the arc fires
  * VALUE_CHANGED every step - sending each one hammers the player). The on-screen
@@ -3817,31 +4234,51 @@ static void vol_arc_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
     if(g_vol_suppress) return;                       /* programmatic update, ignore */
+    int ended = code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST;
+    if(ended && g_vol_timer){
+        lv_timer_reset(g_vol_timer);
+        lv_timer_resume(g_vol_timer);
+    }
     int v = lv_arc_get_value(g_vol_arc);
     char b[12];
     int remote = playback_source() != PB_SRC_LOCAL;
+    if(!remote && !g_vol_pending && ended){
+        g_vol_sent = -1;   /* a touch that changed nothing: keep the level as reported (even above the limit), send nothing */
+        return;
+    }
     if(remote){
         int receiver = ui_beam_volume();
         if(receiver < 0) snprintf(b, sizeof b, "--");
         else snprintf(b, sizeof b, "%d%%", receiver);
     }
-    else snprintf(b, sizeof b, "%d/%d", v, VOL_MAX);
+    else {
+        /* Max Volume: the finger never draws or sends a level above the user's limit (the player does not cap 0715) */
+        int c = ui_volume_clamp(v);
+        if(c != v){ g_vol_suppress = 1; lv_arc_set_value(g_vol_arc, c); g_vol_suppress = 0; v = c; }
+        snprintf(b, sizeof b, "%d/%d", v, VOL_MAX);
+        vol_target_set(vol_at_cap(v) ? tr("Max Volume reached") : "");
+    }
     lv_label_set_text(g_vol_num, b);
     if(code == LV_EVENT_VALUE_CHANGED){
-        if(lv_tick_elaps(g_vol_last_send) >= 120){
-            if(playback_volume(v, ui_set_volume) < 0 && remote) ui_toast("Receiver volume is unavailable");
+        if(!remote && v == g_vol_sent){
+            g_vol_pending = 0;                       /* the level already sent (held at the limit): nothing new */
+        } else if(lv_tick_elaps(g_vol_last_send) >= 120){
+            int rc = playback_volume(v, ui_set_volume);
+            if(rc < 0 && remote) ui_toast("Receiver volume is unavailable");
+            g_vol_sent = !remote && rc >= 0 ? v : -1;
             g_vol_last_send = lv_tick_get(); g_vol_pending = 0;
         } else {
             g_vol_pending = 1;                       /* defer to release */
         }
         if(g_vol_timer){ lv_timer_reset(g_vol_timer); lv_timer_resume(g_vol_timer); }
-    } else if(code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST){
+    } else if(ended){
         /* commit the throttled final value on release OR press-lost (LVGL clears
          * LV_STATE_PRESSED on both - without this a deferred value never sends). */
         if(g_vol_pending){
             if(playback_volume(v, ui_set_volume) < 0 && remote) ui_toast("Receiver volume is unavailable");
             g_vol_pending = 0; g_vol_last_send = lv_tick_get();
         }
+        g_vol_sent = -1;
         if(remote) ui_show_volume(0);
     }
 }
@@ -3878,6 +4315,7 @@ void ui_show_volume(int vol)
         ui_on(g_vol_arc, vol_arc_cb, LV_EVENT_VALUE_CHANGED, NULL, "ui.vol_arc.value", UI_CORE);
         lv_obj_add_event_cb(g_vol_arc, vol_arc_cb, LV_EVENT_RELEASED, NULL);
         lv_obj_add_event_cb(g_vol_arc, vol_arc_cb, LV_EVENT_PRESS_LOST, NULL);
+        lv_obj_add_event_cb(g_vol_arc, vol_arc_reset_cb, LV_EVENT_INDEV_RESET, NULL);
 
         lv_obj_t *spk = lv_label_create(g_vol_panel);
         lv_label_set_text(spk, LV_SYMBOL_VOLUME_MAX);
@@ -3921,17 +4359,32 @@ void ui_show_volume(int vol)
         lv_label_set_text(g_vol_num, b);
     }
     lv_obj_remove_flag(g_vol_panel, LV_OBJ_FLAG_HIDDEN);
-    const char *target = remote ? (receiver < 0 ? tr("Volume unavailable") : ui_cast_device()) : "";
+    /* Local: the reported level stays truthful (a level set above the limit before it existed is shown as it is);
+     * at or above a Max Volume below 120 the small line names the setting that stops the dial. */
+    int shown = lv_obj_get_state(g_vol_arc) & LV_STATE_PRESSED ? lv_arc_get_value(g_vol_arc) : vol;
+    vol_target_set(remote ? (receiver < 0 ? tr("Volume unavailable") : ui_cast_device()) :
+                   vol_at_cap(shown) ? tr("Max Volume reached") : "");
+    lv_obj_move_foreground(g_vol_panel);
+    lv_timer_reset(g_vol_timer);
+    lv_timer_resume(g_vol_timer);
+}
+
+/* the dial's small two-line label: the receiver name, "Volume unavailable" or "Max Volume reached" (split to fit) */
+static void vol_target_set(const char *target){
+    if(!g_vol_target) return;
     char fitted[1024];
     const lv_font_t *font = lv_obj_get_style_text_font(g_vol_target, 0);
     int tracking = lv_obj_get_style_text_letter_space(g_vol_target, 0);
     int room = lv_obj_get_style_width(g_vol_target, 0);
     if(header_width(target, font, tracking) > room &&
        header_split(target, fitted, sizeof fitted, font, tracking, room, 1)) target = fitted;
-    lv_label_set_text(g_vol_target, target);
-    lv_obj_move_foreground(g_vol_panel);
-    lv_timer_reset(g_vol_timer);
-    lv_timer_resume(g_vol_timer);
+    if(strcmp(lv_label_get_text(g_vol_target), target)) lv_label_set_text(g_vol_target, target);
+}
+/* The player's a710 can arrive after the a714 that opened the dial: re-check the "Max Volume reached" line on IPC
+ * wake-ups while the local dial is visible, without moving the arc, reopening the panel or extending its timer. */
+void ui_refresh_volume_cap(void){
+    if(!g_vol_panel || lv_obj_has_flag(g_vol_panel, LV_OBJ_FLAG_HIDDEN) || playback_source() != PB_SRC_LOCAL) return;
+    vol_target_set(vol_at_cap(lv_arc_get_value(g_vol_arc)) ? tr("Max Volume reached") : "");
 }
 
 void ui_refresh_remote_volume(void){

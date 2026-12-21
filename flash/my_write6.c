@@ -12,16 +12,24 @@
  *      before us: refuse, power-cycle and retry;
  *   4. the three base partitions are read (per-partition bad-block skipping with the same double-read OOB verdict the
  *      writer uses), each length taken from the partition's OWN header (uImage size+64; squashfs bytes_used rounded up
- *      to 4 KiB) and required to equal the blob's, each page's ECC status checked (uncorrectable = refuse), hashed;
+ *      to 4 KiB) and required to equal the blob's, each page's ECC status checked, hashed. An uncorrectable page is
+ *      read up to two more times (no reset in between); one that stays uncorrectable refuses (0xDEAD000B), except a
+ *      page after the first one of the recovery rootfs: those are surveyed (counted, the first 8 reported, hashed as
+ *      zero bytes) and the walk completes;
  *   5. only an exact match of all three unlocks the NAND and continues exactly as my_write5 (scan, erase, program,
  *      verify). Any refusal returns with NOTHING unlocked, erased or programmed, and reports what it saw.
+ * Plan schema 1 (flags 0, words 52..59 zero): any surveyed page refuses (0xDEAD0013, "the recovery system has
+ * unreadable pages"). Plan schema 2 (flags 1, words 52..59 = 1..8 strictly increasing recovery-rootfs logical pages
+ * >= 1, then 0xFFFFFFFF padding; written by the host only after the user confirmed exactly those pages): the
+ * surveyed set must EQUAL the listed set (else 0xDEAD0013) and the recovery-rootfs digest with exactly those pages
+ * zeroed must equal the plan's. The main kernel and the recovery kernel stay strict under both schemas.
  * The writer only ever erases/programs from START_BLOCK (the main rootfs); the base partitions are read-only here.
  *
  * Builds (installer/flash/build_nand.sh):
  *   default      production writer
  *   -DPROBE_ONLY reads + reports the base (no blob, no image); contains NO erase/program/unlock code or commands
  *   -DGATE_ONLY  full gate (blob + image + base), stops after the verdict; NO erase/program/unlock code or commands
- * The debug block at DBG keeps my_write5's layout (words 0..103) and adds the gate at words 128..199. */
+ * The debug block at DBG keeps my_write5's layout (words 0..103) and adds the gate at words 128..199, 200..241. */
 typedef unsigned int u32; typedef unsigned char u8;
 #include "sha256_min.h"
 
@@ -248,20 +256,36 @@ static int read_page_ecc(u32 page, u8 *dst){
 }
 #define PAGE_SZ 2048u
 #define MAXTRIES 6u
-static int oob_read1(u32 pb, u8 *mk){
+/* the NAND's power-on state: ECC on (B0 bit 4), every block protected (A0 BP2..BP0 = 111 with CMP = 0) */
+static int power_on_state(u32 a0, u32 b0){ return (b0 & 0x10u) != 0u && (a0 & 0x3Au) == 0x38u; }
+/* Gate only: after a reset the protect/ECC registers are re-read before anything else is read. 0 still at the power-on
+ * state, -2 the reset or a register read failed, -3 the registers changed. The gate never sets features. */
+static int gate_reset_check(void){
+    u32 a0 = 0, b0 = 0;
+    if(nand_reset() != 0) return -2;
+    if(get_feature(ADDR_FEATURE, &b0) || get_feature(ADDR_PROTECT, &a0)) return -2;
+    return power_on_state(a0, b0) ? 0 : -3;
+}
+/* gate != 0: a failed reset or a changed register stops the read (-2 / -3, see gate_reset_check); the write path
+ * (gate == 0, after its own unlock) keeps retrying as before */
+static int oob_read1(u32 pb, u8 *mk, int gate){
     u32 t, m;
     for(t=0;t<MAXTRIES;t++){
-        if(t>0 && nand_reset()!=0) continue;
+        if(t>0){
+            if(gate){ int s = gate_reset_check(); if(s) return s; }
+            else if(nand_reset()!=0) continue;
+        }
         m=0xFFFFFFFFu;
         if(read_page(pb*64u, PAGE_SZ, (u8*)&m, 4u)==0){ *mk=(u8)(m & 0xFFu); return 0; }
     }
     return -1;
 }
-/* 0 good, 1 bad, -1 undeterminable (two independent reads must agree) */
-static int oob_verdict(u32 pb){
+/* 0 good, 1 bad, -1 undeterminable (two independent reads must agree); gate mode also -2 / -3 (see oob_read1) */
+static int oob_verdict(u32 pb, int gate){
     u8 a, b;
-    if(oob_read1(pb, &a)!=0) return -1;
-    if(oob_read1(pb, &b)!=0) return -1;
+    int r;
+    if((r = oob_read1(pb, &a, gate))!=0) return r;
+    if((r = oob_read1(pb, &b, gate))!=0) return r;
     if(a!=b) return -1;
     return (a==0xFFu) ? 0 : 1;
 }
@@ -281,11 +305,16 @@ static int oob_verdict(u32 pb){
 #define SRC_WORD0   (*(const volatile u32*)SRCP)
 #endif
 #define BLOB_MAGIC  0x42534744u   /* "DGSB" little-endian */
-#define BLOB_SCHEMA 1u
+#define BLOB_SCHEMA 1u     /* the plain plan */
+#define BLOB_SCHEMA2 2u    /* a plan that lists the confirmed unreadable recovery-rootfs pages */
+#define WRITER_SCHEMAS 2u  /* descriptor: this writer reads schema 1 and schema 2 plans */
+#define MAX_EXCLUDED 8u
 #define BLOB_WORDS  68u
-/* blob words: 0 magic, 1 schema, 2 size (bytes), 3 flags(0), 4..7 base id (16 ASCII bytes),
- *   8 kernel len, 9..16 kernel sha | 17 rkernel len, 18..25 sha | 26 rrootfs len, 27..34 sha |
- *   35 image len, 36..43 image sha | 44..51 catalogue fingerprint | 52..59 reserved (0) | 60..67 sha256(words 0..59) */
+/* blob words: 0 magic, 1 schema (1 or 2), 2 size (bytes), 3 flags (schema 1: 0, schema 2: 1), 4..7 base id (16 ASCII
+ *   bytes), 8 kernel len, 9..16 kernel sha | 17 rkernel len, 18..25 sha | 26 rrootfs len, 27..34 sha (schema 2: the
+ *   catalogue recovery rootfs with exactly the listed pages zeroed) | 35 image len, 36..43 image sha | 44..51 catalogue
+ *   fingerprint | 52..59 schema 1: reserved (0); schema 2: the confirmed recovery-rootfs logical pages, then
+ *   0xFFFFFFFF | 60..67 sha256(words 0..59) */
 /* debug words 128..199 (gate) */
 #define G_RESULT   128u   /* 1 pass, else a DEAD code */
 #define G_A0       129u
@@ -299,6 +328,10 @@ static int oob_verdict(u32 pb){
 #define G_VARIANT  173u
 #define G_SCHEMA   174u
 #define G_BADPOS   200u   /* 200..223: up to 8 bad-block positions per base partition (3 x 8) */
+#define G_SURV_N   224u   /* recovery-rootfs logical pages (after the first) still uncorrectable after the re-reads */
+#define G_RECOVERED 225u  /* pages (any base partition) that read on a re-read after an uncorrectable read */
+#define G_SURV     226u   /* 226..241: the first 8 surveyed pages as {logical page, physical page} pairs */
+#define SURVEY_PART 2u    /* the recovery rootfs: the only partition whose pages are surveyed */
 #ifdef NO_WRITE_CODE
 /* no-write builds only (device qualification): the NAND's protect/feature registers re-read AFTER the verdict, and the
  * run's duration. CP0 Count wraps within seconds at CPU clock rates, so it is sampled on every NAND command (cmd), every
@@ -346,6 +379,18 @@ static const u32 PART_KIND[3] = { 0u, 0u, 1u };            /* 0 uImage, 1 squash
 static u32 be32p(const u8 *p){ return ((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3]; }
 static u32 le32p(const u8 *p){ return ((u32)p[3]<<24)|((u32)p[2]<<16)|((u32)p[1]<<8)|p[0]; }
 
+/* A gate page read: an uncorrectable read is repeated up to two more times (fresh PAGE_READs, no reset - a reset is not
+ * proven to keep the protect/ECC state on the Disc). Returns read_page_ecc's verdict for the last read; a later read
+ * that succeeds counts in G_RECOVERED and its bytes are used. */
+static int gate_read_page(volatile u32 *dbg, u32 page, u8 *dst){
+    u32 t;
+    int e = read_page_ecc(page, dst);
+    for(t = 0; e == -1 && t < 2u; t++){
+        e = read_page_ecc(page, dst);
+        if(e >= 0) dbg[G_RECOVERED]++;
+    }
+    return e;
+}
 /* Hash one base partition: logical blocks = its good physical blocks in order (per-partition skip, never past its
  * end). Length from its own header. Returns 0, or a DEAD code. Fills len + digest + bad count into dbg. */
 static u32 hash_partition(volatile u32 *dbg, u32 which, u32 want_len, int check_len, u32 *ecc_corr){
@@ -353,14 +398,16 @@ static u32 hash_partition(volatile u32 *dbg, u32 which, u32 want_len, int check_
     u8 page[2048] __attribute__((aligned(4)));
     volatile u32 *out = dbg + G_PART + which * 10u;
     for(b = 0; b < PART_BLOCKS[which]; b++){
-        int v = oob_verdict(PART_START[which] + b);
+        int v = oob_verdict(PART_START[which] + b, 1);
+        if(v == -2) return 0xDEAD0001u;                                          /* reset/register read failed */
+        if(v == -3) return 0xDEAD000Au;                                          /* left the power-on state */
         if(v < 0){ dbg[G_SUBCODE] = PART_START[which] + b; return 0xDEAD000Cu; }   /* marker unreadable */
         if(v == 1){ if(nbad < 8u) dbg[G_BADPOS + which * 8u + nbad] = PART_START[which] + b; nbad++; }
         else good[ngood++] = PART_START[which] + b;
     }
     out[9] = nbad;
     if(ngood == 0) return 0xDEAD000Du;
-    int e = read_page_ecc(good[0] * 64u, page);
+    int e = gate_read_page(dbg, good[0] * 64u, page);                          /* logical page 0: always strict */
     if(e == -1){ dbg[G_ECC_BAD] = good[0] * 64u; return 0xDEAD000Bu; }
     if(e < 0) return 0xDEAD000Eu;
     if(e == 1) (*ecc_corr)++;
@@ -384,10 +431,18 @@ static u32 hash_partition(volatile u32 *dbg, u32 which, u32 want_len, int check_
     while(left){
         u32 n = left > PAGE_SZ ? PAGE_SZ : left;
         if(!(lb == 0 && pg == 0)){                                               /* page 0 of block 0 already read */
-            e = read_page_ecc(good[lb] * 64u + pg, page);
-            if(e == -1){ dbg[G_ECC_BAD] = good[lb] * 64u + pg; return 0xDEAD000Bu; }
-            if(e < 0) return 0xDEAD000Eu;
-            if(e == 1) (*ecc_corr)++;
+            e = gate_read_page(dbg, good[lb] * 64u + pg, page);
+            if(e == -1){
+                if(which != SURVEY_PART){ dbg[G_ECC_BAD] = good[lb] * 64u + pg; return 0xDEAD000Bu; }   /* kernels: strict */
+                {   /* recovery rootfs, logical page >= 1: survey it, hash n zero bytes in its place, keep walking */
+                    u32 k = dbg[G_SURV_N];
+                    if(k < MAX_EXCLUDED){ dbg[G_SURV + 2u * k] = lb * 64u + pg; dbg[G_SURV + 2u * k + 1u] = good[lb] * 64u + pg; }
+                    dbg[G_SURV_N] = k + 1u;
+                    for(i = 0; i < n; i++) page[i] = 0;
+                }
+            }
+            else if(e < 0) return 0xDEAD000Eu;
+            else if(e == 1) (*ecc_corr)++;
         }
         sha256_update(&c, page, n);
         TICK(dbg);
@@ -401,7 +456,7 @@ static u32 hash_partition(volatile u32 *dbg, u32 which, u32 want_len, int check_
 
 /* Returns 1 when the gate passed. PROBE_ONLY: reports the base, never passes. */
 static int base_gate(volatile u32 *dbg){
-    u32 i, a0 = 0, b0 = 0, corr = 0, r;
+    u32 i, a0 = 0, b0 = 0, corr = 0, r, schema = 0, nlist = 0, list[MAX_EXCLUDED];
     int expect = 1;
 #ifdef PROBE_ONLY
     expect = 0;
@@ -409,12 +464,27 @@ static int base_gate(volatile u32 *dbg){
     const volatile u32 *bl = BLOBP;
     if(expect){
         /* 1. the flash plan */
-        if(bl[0] != BLOB_MAGIC || bl[1] != BLOB_SCHEMA || bl[2] != BLOB_WORDS * 4u || bl[3] != 0u){ dbg[G_SUBCODE] = 1; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
-        for(i = 52; i < 60; i++) if(bl[i] != 0u){ dbg[G_SUBCODE] = 2; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
+        schema = bl[1];
+        if(bl[0] != BLOB_MAGIC || (schema != BLOB_SCHEMA && schema != BLOB_SCHEMA2) || bl[2] != BLOB_WORDS * 4u
+           || bl[3] != (schema == BLOB_SCHEMA2 ? 1u : 0u)){ dbg[G_SUBCODE] = 1; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
+        if(schema == BLOB_SCHEMA){
+            for(i = 52; i < 60; i++) if(bl[i] != 0u){ dbg[G_SUBCODE] = 2; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
+        } else {
+            /* 1..8 strictly increasing logical pages of the recovery rootfs, never its first page, then only padding */
+            u32 npages = bl[26] / PAGE_SZ + (bl[26] % PAGE_SZ != 0u);
+            for(i = 52; i < 60 && bl[i] != 0xFFFFFFFFu; i++){
+                u32 x = bl[i];
+                if(x == 0u || x >= npages || (nlist && x <= list[nlist - 1u])){ dbg[G_SUBCODE] = 5; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
+                list[nlist++] = x;
+            }
+            for(; i < 60; i++) if(bl[i] != 0xFFFFFFFFu){ dbg[G_SUBCODE] = 5; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
+            if(nlist == 0u){ dbg[G_SUBCODE] = 5; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }
+        }
         { sha256_ctx c; u32 d[8], j; u8 w[4]; sha256_init(&c);
           for(j = 0; j < 60; j++){ u32 x = bl[j]; w[0] = (u8)x; w[1] = (u8)(x >> 8); w[2] = (u8)(x >> 16); w[3] = (u8)(x >> 24); sha256_update(&c, w, 4); }
           sha256_final(&c, d);
           for(j = 0; j < 8; j++) if(d[j] != bl[60 + j]){ dbg[G_SUBCODE] = 3; return (dbg[G_RESULT] = 0xDEAD0007u), 0; } }
+        dbg[G_SCHEMA] = schema;
         /* 2. the image being written must be the one the plan was made for */
         { u32 ilen = bl[35], j, d[8]; sha256_ctx c;
           if(ilen != NLOGBLOCKS * 64u * PAGE_SZ){ dbg[G_SUBCODE] = 4; return (dbg[G_RESULT] = 0xDEAD0007u), 0; }   /* the plan must cover EVERY byte written */
@@ -439,7 +509,7 @@ static int base_gate(volatile u32 *dbg){
     /* A0: BP2..BP0 (bits 5:3) = 111 with CMP (bit 1) = 0 is "every block protected" (the power-on state; GD5F2GM7
      * datasheet - the exact value is recorded in dbg and qualified by the PROBE_ONLY run). Anything else means
      * something changed the NAND before us. */
-    if((b0 & 0x10u) == 0u || (a0 & 0x3Au) != 0x38u) return (dbg[G_RESULT] = 0xDEAD000Au), 0;   /* power-cycle and retry */
+    if(!power_on_state(a0, b0)) return (dbg[G_RESULT] = 0xDEAD000Au), 0;   /* power-cycle and retry */
     /* 4. the base partitions */
     for(i = 0; i < 3u; i++){
         r = hash_partition(dbg, i, expect ? bl[8u + i * 9u] : 0u, expect, &corr);
@@ -447,10 +517,18 @@ static int base_gate(volatile u32 *dbg){
         if(r) return (dbg[G_RESULT] = r), 0;
     }
     if(!expect){ dbg[G_RESULT] = 0x9A7E0B5Eu; return 0; }                           /* PROBE_ONLY: reported, not passed */
-    for(i = 0; i < 3u; i++){
+    /* the verdict, in order: another kernel or recovery kernel (wrong base wins), then the survey, then the recovery
+     * rootfs digest (schema 2: the plan's digest has exactly the confirmed pages zeroed, as the survey hashed them) */
+    for(i = 0; i < 2u; i++){
         u32 j;
         for(j = 0; j < 8u; j++) if(dbg[G_PART + i * 10u + 1u + j] != bl[9u + i * 9u + j]) return (dbg[G_RESULT] = 0xDEAD0008u), 0;
     }
+    if(schema == BLOB_SCHEMA2){
+        if(dbg[G_SURV_N] != nlist) return (dbg[G_RESULT] = 0xDEAD0013u), 0;          /* added, recovered or all recovered */
+        for(i = 0; i < nlist; i++) if(dbg[G_SURV + 2u * i] != list[i]) return (dbg[G_RESULT] = 0xDEAD0013u), 0;
+    } else if(dbg[G_SURV_N] != 0u) return (dbg[G_RESULT] = 0xDEAD0013u), 0;      /* unconfirmed unreadable pages */
+    { u32 j;
+      for(j = 0; j < 8u; j++) if(dbg[G_PART + 2u * 10u + 1u + j] != bl[9u + 2u * 9u + j]) return (dbg[G_RESULT] = 0xDEAD0008u), 0; }
     dbg[G_RESULT] = 1u;
     return 1;
 }
@@ -510,7 +588,7 @@ __attribute__((noinline)) static int write_block_verify(volatile u32 *dbg, u32 p
  * the PROBE_ONLY/GATE_ONLY builds do not) */
 /* Build descriptor: lets the installer identify this binary's protocol without trusting code offsets. */
 __attribute__((used, section(".rodata.desc"))) static const u32 DESCRIPTOR[8] = {
-    0x44574744u /* "DGWD" */, 6u /* my_write6 */, VARIANT, BLOB_SCHEMA,
+    0x44574744u /* "DGWD" */, 6u /* my_write6 */, VARIANT, WRITER_SCHEMAS,
 #ifdef NO_WRITE_CODE
     0u, 0u,
 #else
@@ -558,7 +636,7 @@ __attribute__((section(".text.entry"))) void my_write(void){
     cmd(CMD_SET_FEATURE,1,ADDR_FEATURE,1,0,1,1); { u32 z=0; wr(&z); }
     cmd(CMD_GET_FEATURE,1,ADDR_FEATURE,1,0,1,0); rd(&feat,1); dbg[22]=feat;
     for(b=START_BLOCK; b<PART_END; b++){
-        int v = oob_verdict(b);
+        int v = oob_verdict(b, 0);
         if(v < 0){ dbg[16]=0xDEAD0006u; dbg[17]=b; dbg[9]=0x55555555u; return; }
         if(v == 1){ if(nbad < MAXBAD){ badlist[nbad]=b; dbg[40u+nbad]=b; } nbad++; }
     }

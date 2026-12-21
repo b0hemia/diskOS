@@ -235,8 +235,53 @@ static void id3_decode(int enc, const unsigned char *in, int n, char *out, int c
     }
     *o=0; str_trim(out);
 }
-/* "(13)" or "13" style ID3 numeric genre -> leave as-is if it's plain text; we don't map the
- * 148 legacy IDs (rarely used in modern tags), just strip a leading "(N)" wrapper. */
+/* ID3v1 genre numbers 0-191 -> names. 0-147 are spelled exactly as the stock player's tag reader writes them (V2.57
+ * usr/lib/libavformat.so.58.29.100 = FFmpeg 4.2 ff_id3v1_genre_str, read from the binary), so diskOS reads the same
+ * genre text the stock tag reader returns (that a stock scan stores it unchanged in SONG.GENRE is unverified). 148-191 are the Winamp extensions as FFmpeg (libavformat/id3v1.c, current) and TagLib
+ * (id3v1genres.cpp) list them; the stock reader stops at 147 and leaves those numbers as digits. One deliberate
+ * difference from stock: entry 133 is stored as its plain number "133", not the table's name for it. */
+static const char *const ID3V1_GENRES[192] = {
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal", "New Age",
+    "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska",
+    "Death Metal", "Pranks", "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion",
+    "Trance", "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise", "AlternRock",
+    "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic",
+    "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy",
+    "Cult", "Gangsta", "Top 40", "Christian Rap", "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave",
+    "Psychadelic", "Rave", "Showtunes", "Trailer", "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro",
+    "Musical", "Rock & Roll", "Hard Rock", "Folk", "Folk-Rock", "National Folk", "Swing", "Fast Fusion", "Bebob",
+    "Latin", "Revival", "Celtic", "Bluegrass", "Avantgarde", "Gothic Rock", "Progressive Rock", "Psychedelic Rock",
+    "Symphonic Rock", "Slow Rock", "Big Band", "Chorus", "Easy Listening", "Acoustic", "Humour", "Speech", "Chanson",
+    "Opera", "Chamber Music", "Sonata", "Symphony", "Booty Bass", "Primus", "Porn Groove", "Satire", "Slow Jam",
+    "Club", "Tango", "Samba", "Folklore", "Ballad", "Power Ballad", "Rhythmic Soul", "Freestyle", "Duet", "Punk Rock",
+    "Drum Solo", "A capella", "Euro-House", "Dance Hall", "Goa", "Drum & Bass", "Club-House", "Hardcore", "Terror",
+    "Indie", "BritPop", "133", "Polsk Punk", "Beat", "Christian Gangsta", "Heavy Metal", "Black Metal",
+    "Crossover", "Contemporary Christian", "Christian Rock", "Merengue", "Salsa", "Thrash Metal", "Anime", "JPop",
+    "SynthPop", "Abstract", "Art Rock", "Baroque", "Bhangra", "Big Beat", "Breakbeat", "Chillout", "Downtempo", "Dub",
+    "EBM", "Eclectic", "Electro", "Electroclash", "Emo", "Experimental", "Garage", "Global", "IDM", "Illbient",
+    "Industro-Goth", "Jam Band", "Krautrock", "Leftfield", "Lounge", "Math Rock", "New Romantic", "Nu-Breakz",
+    "Post-Punk", "Post-Rock", "Psytrance", "Shoegaze", "Space Rock", "Trop Rock", "World Music", "Neoclassical",
+    "Audiobook", "Audio Theatre", "Neue Deutsche Welle", "Podcast", "Indie Rock", "G-Funk", "Dubstep", "Garage Rock",
+    "Psybient",
+};
+/* A TCON/ID3v1 genre number -> its name; NULL when out of range. */
+static const char *id3v1_genre_name(long n){ return n >= 0 && n < 192 ? ID3V1_GENRES[n] : NULL; }
+/* ID3v2 TCON numeric references, mapped the way the stock reader maps them (FFmpeg 4.2 id3v2.c read_ttag): "(n)"
+ * and a bare "n" become the name for n, and "(n)Refinement" also becomes the name for n (stock keeps the number's
+ * name, not the refinement text). Stricter than stock in one place: a bare number must be the whole value, so text
+ * that only starts with digits ("80s", "2 Tone") stays text. 1 = mapped, 0 = not a known number (unchanged). */
+static int genre_from_number(char *g){
+    const char *p = g; int paren = (*p == '('); if(paren) p++;
+    long n = 0; int digits = 0;
+    while(*p >= '0' && *p <= '9'){ if(++digits > 3) return 0; n = n * 10 + (*p++ - '0'); }
+    if(!digits || (paren ? *p != ')' : *p != 0)) return 0;
+    const char *name = id3v1_genre_name(n);
+    if(!name) return 0;
+    snprintf(g, TAGLEN, "%s", name);
+    return 1;
+}
+/* Other "(xx)Text" forms (out-of-range numbers, "(RX)"/"(CR)" with refinement text): keep the text after the first
+ * "(..)" wrapper, as before. */
 static void genre_clean(char *g){
     if(g[0]=='(' ){ char *e=strchr(g,')'); if(e && e[1]) memmove(g, e+1, strlen(e+1)+1); }
     str_trim(g);
@@ -368,13 +413,102 @@ static int id3_frame_used(const char *id){
     return 0;
 }
 
+/* Would the stock tag reader (FFmpeg 4.2 id3v2.c read_ttag/read_comment/read_uslt, V2.57 libavformat.so.58.29.100) put an
+ * entry in its metadata dictionary for this frame? The frame body is read as that reader reads it: a data-length
+ * indicator's 4 bytes first, unsynchronisation undone, each string decoded by its decode_str rules (a UTF-16 string
+ * without a valid BOM is a decode error that drops the frame). A text frame counts when its text is not empty; TXXX,
+ * COMM (v2.2 COM) and USLT count when both of their strings decode, empty or not; nothing else (APIC, PRIV, ...) counts. */
+typedef struct { const unsigned char *mem; long n, i; FILE *f; off_t *at; long raw; unsigned char buf[256]; int bn, bi, err; } id3_src;
+static int id3_get(id3_src *s){                   /* next body byte; past the end reads as 0, like the reader's frame buffer */
+    if(s->mem) return s->i < s->n ? s->mem[s->i++] : 0;
+    if(s->bi >= s->bn){
+        if(s->raw <= 0) return 0;
+        size_t want = s->raw < (long)sizeof s->buf ? (size_t)s->raw : sizeof s->buf;
+        if(fread(s->buf, 1, want, s->f) != want){ s->err = 1; s->raw = 0; return 0; }
+        *s->at += (off_t)want; s->raw -= (long)want; s->bn = (int)want; s->bi = 0;
+    }
+    return s->buf[s->bi++];
+}
+/* decode_str: -1 = decode error, 0 = empty, 1 = not empty; *left is updated the way decode_str updates it. */
+static int id3_ff_str(id3_src *s, int enc, long *left){
+    long l = *left; unsigned ch = 1; int any = 0, le = 0;
+    switch(enc){
+    case 0: case 3:
+        while(l && ch){ ch = (unsigned)id3_get(s); l--; if(ch) any = 1; }
+        break;
+    case 1:
+        if((l -= 2) < 0){ *left = l; return -1; }
+        { unsigned a = (unsigned)id3_get(s), b = (unsigned)id3_get(s);
+          if(a == 0xff && b == 0xfe) le = 1; else if(!(a == 0xfe && b == 0xff)){ *left = l; return -1; } }
+        /* fall through */
+    case 2:
+        while(l > 1 && ch){
+            l -= 2;
+            unsigned u0 = (unsigned)id3_get(s), u1 = (unsigned)id3_get(s);
+            ch = le ? (u1 << 8 | u0) : (u0 << 8 | u1);
+            unsigned hi = ch - 0xD800;
+            if(hi < 0x800){
+                unsigned lo = 0;
+                if((l -= 2) >= 0){ unsigned v0 = (unsigned)id3_get(s), v1 = (unsigned)id3_get(s); lo = le ? (v1 << 8 | v0) : (v0 << 8 | v1); }
+                lo -= 0xDC00;
+                if(lo > 0x3FF || hi > 0x3FF) break;
+                ch = lo + (hi << 10) + 0x10000;
+            }
+            if(ch) any = 1;
+        }
+        if(l < 0) l += 2;
+        break;
+    default: break;                               /* unknown encoding: nothing read, an empty string */
+    }
+    *left = l;
+    return any;
+}
+static int id3_frame_meta(id3_src *s, const char *id, int ver, long len){   /* len = the body size the reader sees */
+    if(id[0] == 'T'){
+        if(len < 1) return 0;
+        int enc = id3_get(s); long left = len - 1;
+        int r = id3_ff_str(s, enc, &left);
+        if(r < 0) return 0;
+        if(!strcmp(id, "TXXX") || !strcmp(id, "TXX")) return id3_ff_str(s, enc, &left) >= 0;   /* key, then value */
+        return r;
+    }
+    if(!strcmp(id, ver==2 ? "COM" : "COMM") || (ver>=3 && !strcmp(id, "USLT"))){
+        if(len < 4) return 0;                     /* COMM: too short; USLT: the 3-byte language read fails */
+        int enc = id3_get(s); id3_get(s); id3_get(s); id3_get(s);
+        long left = len - 4;
+        if(id3_ff_str(s, enc, &left) < 0) return 0;                 /* descriptor */
+        return id3_ff_str(s, enc, &left) >= 0;                      /* text */
+    }
+    return 0;
+}
+static int id3_meta_mem(const char *id, int ver, const unsigned char *b, long n, int unsync, int dlen){
+    if(dlen){ if(n < 4) return 0; b += 4; n -= 4; }
+    unsigned char *u = NULL;
+    if(unsync){
+        u = malloc(n > 0 ? (size_t)n : 1);
+        if(!u) return -1;                         /* no memory: a read failure (the caller keeps the old row) */
+        long m = 0;
+        for(long i = 0; i < n; ){ u[m++] = b[i++]; if(i < n && b[i-1] == 0xff && !b[i]) i++; }
+        b = u; n = m;
+    }
+    id3_src s; memset(&s, 0, sizeof s); s.mem = b; s.n = n;
+    int r = id3_frame_meta(&s, id, ver, n);
+    free(u);
+    return r;
+}
+
 /* Read ID3v2 text frames (TIT2/TPE1/TALB/TCON/TRCK/TPOS/TPE2, or the v2.2 3-char ids). Returns 1 if the
- * header was present. Fields it doesn't find are left untouched. Walks the frame headers in the file and reads only
+ * header was present. *meta (optional) = 1 when the tag holds any frame the stock reader keeps as metadata
+ * (id3_frame_meta, one decision per frame): the stock MP3 reader then never reads the ID3v1 tag (FFmpeg 4.2 mp3dec.c).
+ * Frame flags are read the way that reader reads them (its flag bits for v2.3 and v2.4 alike): a compressed or encrypted
+ * frame is skipped whole, here too (V2.57's libavformat has no zlib); a data-length frame shorter than its 4-byte
+ * indicator ends the stock walk, so later frames no longer count. Fields it doesn't find are left untouched. Walks the frame headers in the file and reads only
  * the bodies of the frames above: the rest are seeked past. A tag that runs past the end of the file is ignored
  * whole (the whole-tag read it replaces got a short read there). */
 static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
-                      char *album_artist, int *track, int *disc, int *rerr){
+                      char *album_artist, int *track, int *disc, int *rerr, int *meta){
     unsigned char h[10];
+    if(meta) *meta=0;
     size_t nh=fread(h,1,10,f);
     if(nh!=10){ if(nh>=3 && !memcmp(h,"ID3",3) && rerr)*rerr=1; return 0; }
     if(memcmp(h,"ID3",3)!=0) return 0;
@@ -401,7 +535,7 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
         else      { long es=be32(e);         if(es>=6 && es<=tagsize-4) p+=4+es; else ok=0; }    /* v2.3: excl the 4 size bytes */
     }
     (void)unsync;
-    int idlen = (ver==2)?3:4, fhdr=(ver==2)?6:10;
+    int idlen = (ver==2)?3:4, fhdr=(ver==2)?6:10, ff_stop = 0;
     while(ok && p + fhdr <= tagsize){
         unsigned char fh[10];
         int sk = skip_to(f, &at, base + p);
@@ -415,9 +549,41 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
         else if(ver==4){ if((fh[4]|fh[5]|fh[6]|fh[7])&0x80){ ok=0; break; } fsize = synch32(fh+4); }
         else fsize = be32(fh+4);
         if(fsize<=0 || fsize > tagsize - p - fhdr){ ok=0; break; }   /* overflow-safe (tagsize-p-fhdr >= 0) */
-        if(id[0]=='T' && id3_frame_used(id)){     /* text frame: enc byte + text */
-            int sort=!strcmp(id,"TSOP") || !strcmp(id,"TSO2") || !strcmp(id,"TSOA") || !strcmp(id,"TXXX");
-            if(sort && fsize>4*LIBSORT_LEN){
+        int fl = ver>=3 ? fh[9] : 0, dlen = (fl & 0x01) != 0, funsync = unsync || (fl & 0x02);
+        if(dlen && fsize < 4) ff_stop = 1;        /* the stock walk ends at this frame: no later frame counts, and an MP3
+                                                     takes no later genre (its ID3v1 genre can then still apply) */
+        if(fl & 0x0c){ p += fhdr + fsize; continue; }   /* compressed or encrypted: skipped by the stock reader and here */
+        int used = id[0]=='T' && id3_frame_used(id);
+        int sort = used && (!strcmp(id,"TSOP") || !strcmp(id,"TSO2") || !strcmp(id,"TSOA") || !strcmp(id,"TXXX"));
+        int bigsort = sort && fsize > 4*LIBSORT_LEN, readbody = used && !bigsort;
+        int cand = meta && !*meta && !ff_stop &&
+                   (id[0]=='T' || !strcmp(id, ver==2 ? "COM" : "COMM") || (ver>=3 && !strcmp(id,"USLT")));
+        if(cand && !readbody){                    /* a frame whose fields are not read here: decide from its body alone */
+            if(funsync){
+                unsigned char *b = malloc((size_t)fsize);
+                if(!b){ if(rerr)*rerr=1; ok=0; break; }
+                if(fread(b,1,(size_t)fsize,f) != (size_t)fsize){ free(b); ok=0; break; }
+                at += fsize;
+                *meta = id3_meta_mem(id, ver, b, fsize, 1, dlen);
+                free(b);
+                if(*meta < 0){ *meta=0; if(rerr) *rerr=1; ok=0; break; }
+            } else {
+                id3_src src; memset(&src, 0, sizeof src); src.f = f; src.at = &at; src.raw = fsize;
+                if(dlen){ id3_get(&src); id3_get(&src); id3_get(&src); id3_get(&src); }
+                long len = fsize - (dlen ? 4 : 0);
+                off_t start = base + p + fhdr + (dlen ? 4 : 0);
+                if(!strcmp(id, "USLT") && len > 0 && len < 4){   /* the stock reader reads the 3 language bytes from the
+                    file past this short frame, then two empty strings: an entry unless UTF-16 (BOM) or end of file */
+                    int enc = id3_get(&src);
+                    *meta = st.st_size - start >= 4 && enc != 1;
+                } else {
+                    *meta = id3_frame_meta(&src, id, ver, len);
+                }
+                if(src.err){ ok=0; break; }
+            }
+        }
+        if(used){                                 /* text frame: enc byte + text */
+            if(bigsort){
                 if(!strcmp(id,"TSO2") && !g_tag_sort.native_aa){ g_tag_sort.native_aa=1; g_tag_sort.value[1][0]=0; }
                 p+=fhdr+fsize; continue;   /* oversized scalar, not a failed container read */
             }
@@ -425,6 +591,8 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
             if(!body){ if(rerr)*rerr=1; ok=0; break; }                             /* OOM: a real read failure (ferror won't catch it) */
             if(fread(body,1,(size_t)fsize,f) != (size_t)fsize){ free(body); ok=0; break; }
             at += fsize;
+            if(cand) *meta = id3_meta_mem(id, ver, body, fsize, funsync, dlen);
+            if(cand && *meta < 0){ free(body); *meta=0; if(rerr) *rerr=1; ok=0; break; }
             if(ver==2 || (!unsync && fh[9]==0)) sort_id3(id,body,(size_t)fsize);
             int enc=body[0];
             char val[TAGLEN]; id3_decode(enc, body+1, (int)fsize-1, val, sizeof val);
@@ -434,7 +602,10 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
                 if(!strcmp(k,"TIT2")||!strcmp(k,"TT2")) snprintf(title,TAGLEN,"%s",val);
                 else if(!strcmp(k,"TPE1")||!strcmp(k,"TP1")) snprintf(artist,TAGLEN,"%s",val);
                 else if(!strcmp(k,"TALB")||!strcmp(k,"TAL")) snprintf(album,TAGLEN,"%s",val);
-                else if(!strcmp(k,"TCON")||!strcmp(k,"TCO")){ snprintf(genre,TAGLEN,"%s",val); genre_clean(genre); }
+                else if((!meta || !ff_stop) && (!strcmp(k,"TCON") || !strcmp(k,"TCO"))){
+                    snprintf(genre, TAGLEN, "%s", val);
+                    if(!genre_from_number(genre)) genre_clean(genre);
+                }
                 else if(!strcmp(k,"TRCK")||!strcmp(k,"TRK")) *track = tag_int(val);  /* "5" or "5/12" */
                 else if(!strcmp(k,"TPOS")||!strcmp(k,"TPA")) *disc  = tag_int(val);  /* part-of-set */
                 else if(!strcmp(k,"TPE2")||!strcmp(k,"TP2")){ if(!album_artist[0]) snprintf(album_artist,TAGLEN,"%s",val); }
@@ -445,8 +616,9 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
     if(!ok || (!err0 && ferror(f))){ if(rerr)*rerr=1; tags_restore(&saved, title, artist, album, genre, album_artist, track, disc); }
     return 1;
 }
-/* ID3v1: last 128 bytes "TAG" + 30+30+30 title/artist/album (Latin-1). Fallback only. */
-static void id3v1_read(FILE *f, char *title,char *artist,char *album, int *rerr){
+/* ID3v1: last 128 bytes "TAG" + 30+30+30 title/artist/album (Latin-1), genre number at byte 127. Fallback only. `genre` NULL =
+ * leave the genre alone; else an empty genre takes the byte's name (255 and other unknown numbers = none). */
+static void id3v1_read(FILE *f, char *title,char *artist,char *album, char *genre, int *rerr){
     /* fseek does NOT set the stream error indicator, so ferror() won't catch a seek IO failure.
      * A file smaller than 128 bytes fails this seek with EINVAL (benign -> just no ID3v1); only a
      * real media error (EIO) should preserve the existing row. */
@@ -458,12 +630,17 @@ static void id3v1_read(FILE *f, char *title,char *artist,char *album, int *rerr)
     if(!title[0]){  id3_decode(0, t+3,  30, tmp,sizeof tmp); if(tmp[0]) snprintf(title, TAGLEN,"%s",tmp); }
     if(!artist[0]){ id3_decode(0, t+33, 30, tmp,sizeof tmp); if(tmp[0]) snprintf(artist,TAGLEN,"%s",tmp); }
     if(!album[0]){  id3_decode(0, t+63, 30, tmp,sizeof tmp); if(tmp[0]) snprintf(album, TAGLEN,"%s",tmp); }
+    if(genre && !genre[0]){ const char *name = id3v1_genre_name(t[127]); if(name) snprintf(genre, TAGLEN, "%s", name); }
 }
 
 static uint32_t le32(const unsigned char *p){ return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 
 /* A Vorbis comment body (vendor length + vendor + count + "KEY=value" items, little-endian lengths), as in a FLAC
- * VORBIS_COMMENT block and an Ogg Vorbis comment packet after its 7-byte "\x03vorbis" id. Fills only empty fields. */
+ * VORBIS_COMMENT block and an Ogg Vorbis comment packet after its 7-byte "\x03vorbis" id. Fills only empty fields, except
+ * GENRE: repeated non-empty GENRE fields are joined with ';' in file order, as the stock tag reader does (FFmpeg 4.2
+ * oggparsevorbis.c ff_vorbis_comment, AV_DICT_APPEND; FLAC uses the same parser), up to the tag size: only whole values
+ * are joined and the first that does not fit ends the join, so a joined genre is never cut (not even inside a character).
+ * A lone GENRE field is read as before. The Genres list splits the joined value again. */
 static int comments_with_provenance(const unsigned char *b, uint32_t len, char *title,char *artist,char *album,char *genre,
                             char *album_artist, int *track, int *disc, int *title_tag){
     /* overflow-safe bounds: need 4(vendor-len field) + vlen(vendor) + 4(comment count) <= len, i.e. vlen <= len-8.
@@ -476,15 +653,34 @@ static int comments_with_provenance(const unsigned char *b, uint32_t len, char *
     /* Validate the complete declared table before publishing any field. A damaged late
      * entry must not leave a believable-looking partial title/artist in the caller. */
     uint32_t check=off;
+    unsigned genres = 0;                            /* non-empty GENRE fields: more than one -> they are joined */
     for(uint32_t i=0;i<cnt;i++){
         if(check > len-4) return 0;
         uint32_t clen=le32(b+check); check+=4;
         if(clen>len-check) return 0;
+        if(clen > 6 && b[check + 6] && !strncasecmp((const char *)b + check, "GENRE=", 6))
+            genres++;
         check+=clen;
     }
+    int genre_full = genre[0] != 0;                 /* a genre already set is kept; a value that does not fit ends the join */
     for(uint32_t i=0;i<cnt;i++){
         uint32_t clen=le32(b+off); off+=4;
         if(sort_comment(b+off,clen)){ off+=clen; continue; }
+        if(genres > 1 && clen >= 6 && !strncasecmp((const char *)b + off, "GENRE=", 6)){
+            const unsigned char *v = b + off + 6, *z = memchr(v, 0, clen - 6);
+            size_t vl = z ? (size_t)(z - v) : clen - 6;
+            if(vl && !genre_full){
+                size_t gl = strlen(genre), sep = gl != 0;
+                if(gl + sep + vl >= TAGLEN) genre_full = 1;
+                else {
+                    if(sep) genre[gl++] = ';';
+                    memcpy(genre + gl, v, vl);
+                    genre[gl + vl] = 0;
+                }
+            }
+            off += clen;
+            continue;
+        }
         char kv[1088];
         if(clen>=sizeof kv && ad_comment_wanted(b+off,clen)) return 0;
         if(clen < sizeof kv){
@@ -578,8 +774,11 @@ static void mp4_str(const unsigned char *v, long vn, char *out){
 }
 
 /* `key` = the 4-byte ilst atom id; v/vn = the value inside its `data` atom (past the 8-byte type/flags). */
+/* gnre (a numeric genre, used when the file has no text (c)gen): read the way the stock tag reader reads it (FFmpeg 4.2
+ * mov.c mov_metadata_gnre): the second payload byte n, valid for 1..148, names ID3v1 genre n-1 (with diskOS's one
+ * deliberate difference, entry 133 as its number). The last valid gnre wins, as there. */
 static void mp4_take(const unsigned char *key, const unsigned char *v, long vn,
-                     char *title,char *artist,char *album,char *genre,char *album_artist,int *track,int *disc){
+                     char *title,char *artist,char *album,char *genre,char *album_artist,int *track,int *disc,char *gnre){
     if(vn <= 0) return;
     if(!memcmp(key,"soar",4)) sort_take(0,v,(size_t)vn);
     else if(!memcmp(key,"soaa",4)) sort_take(1,v,(size_t)vn);
@@ -589,6 +788,7 @@ static void mp4_take(const unsigned char *key, const unsigned char *v, long vn,
     else if(key[0]==0xA9 && key[1]=='a'&&key[2]=='l'&&key[3]=='b' && !album[0])        mp4_str(v,vn,album);
     else if(key[0]==0xA9 && key[1]=='g'&&key[2]=='e'&&key[3]=='n' && !genre[0])        mp4_str(v,vn,genre);
     else if(!memcmp(key,"aART",4) && !album_artist[0])                                 mp4_str(v,vn,album_artist);
+    else if(!memcmp(key,"gnre",4) && gnre && vn>=2 && v[1]>=1 && v[1]<=148)            snprintf(gnre,TAGLEN,"%s",ID3V1_GENRES[v[1]-1]);
     else if(!memcmp(key,"trkn",4) && vn>=4){ int t = ((int)v[2]<<8)|v[3]; if(t>0) *track = t; }  /* binary: [2 rsv][2 num][2 tot] */
     else if(!memcmp(key,"disk",4) && vn>=4){ int d = ((int)v[2]<<8)|v[3]; if(d>0) *disc  = d; }
 }
@@ -670,7 +870,8 @@ static int mp4_load_udta(FILE *f, unsigned char **out_buf, uint64_t *out_sz, int
 /* The ilst items mp4_take uses; every other item (the covr artwork above all) is seeked past, never read. */
 static int mp4_item_used(const unsigned char *key){
     static const unsigned char used[][4] = { {0xA9,'n','a','m'}, {0xA9,'A','R','T'}, {0xA9,'a','l','b'},
-                                             {0xA9,'g','e','n'}, {'a','A','R','T'}, {'t','r','k','n'}, {'d','i','s','k'}, {'s','o','a','r'}, {'s','o','a','a'}, {'s','o','a','l'} };
+                                             {0xA9,'g','e','n'}, {'a','A','R','T'}, {'t','r','k','n'}, {'d','i','s','k'}, {'s','o','a','r'}, {'s','o','a','a'}, {'s','o','a','l'},
+                                             {'g','n','r','e'} };
     for(unsigned i = 0; i < sizeof used / sizeof used[0]; i++) if(!memcmp(key, used[i], 4)) return 1;
     return 0;
 }
@@ -683,6 +884,7 @@ static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
     if(!mp4_find_udta(f, &up, &usz, rerr)) return;
     tag_fields saved; tags_save(&saved, title, artist, album, genre, album_artist, track, disc);
     int err0 = ferror(f), ok = 1;
+    char gnre[TAGLEN] = "";
     off_t mts, is; uint64_t msz, isz;
     if(mp4_find_child(f, up, up + (off_t)usz, "meta", &mts, &msz, rerr)){
         if(msz && msz<4){ if(rerr)*rerr=1; return; }
@@ -725,7 +927,7 @@ static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
                     if(size-8<LIBSORT_LEN){
                         unsigned char value[LIBSORT_LEN]; size_t n=(size_t)(size-8);
                         if(!ad_read_at(f,data+8,value,n)){ ok=0; break; }
-                        mp4_take(h+4,value,(long)n,title,artist,album,genre,album_artist,track,disc);
+                        mp4_take(h+4,value,(long)n,title,artist,album,genre,album_artist,track,disc,gnre);
                     }
                     at=ftello(f);
                     if(at<0){ ok=0; break; }
@@ -737,8 +939,8 @@ static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
                     at += (off_t)n;
                     long dts, dte;
                     if(mp4_child(b, 0, (long)n, "data", &dts, &dte) && dte - dts >= 8)
-                        mp4_take(h+4, b+dts+8, dte-dts-8, title,artist,album,genre,album_artist,track,disc);
-                    else ok=0;
+                        mp4_take(h+4, b+dts+8, dte-dts-8, title,artist,album,genre,album_artist,track,disc,gnre);
+                    else if(memcmp(h+4,"gnre",4)) ok=0;          /* a gnre with no usable data is skipped, as before it was read */
                     free(b);
                     if(!ok) break;
                 }
@@ -747,6 +949,7 @@ static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
             if(p!=ie) ok=0;
         }
     }
+    if(ok && !genre[0] && gnre[0]) snprintf(genre, TAGLEN, "%s", gnre);   /* text (c)gen first, else the numeric gnre */
     if(!ok || (!err0 && ferror(f))){ if(rerr)*rerr=1; tags_restore(&saved, title, artist, album, genre, album_artist, track, disc); }
 }
 
@@ -777,7 +980,8 @@ static int mp4_chapters(const unsigned char *buf, uint64_t udta_sz, chapter_t *o
                     if(cl > CHAP_TITLE - 1){ cl = CHAP_TITLE - 1; while(cl > 0 && (buf[q+cl] & 0xC0) == 0x80) cl--; }  /* don't split UTF-8 */
                     memcpy(out[n].title, buf+q, (size_t)cl); out[n].title[cl] = 0;
                     str_trim(out[n].title);
-                    if(!out[n].title[0]) snprintf(out[n].title, CHAP_TITLE, "Chapter %d", n+1);
+                    out[n].generated_title = !out[n].title[0];
+                    if(out[n].generated_title) snprintf(out[n].title, CHAP_TITLE, "Chapter %d", n+1);
                     n++;
                 }
                 q += tl;
@@ -997,7 +1201,7 @@ static void id3v2_read_bounded(FILE *f, off_t room, char *title,char *artist,cha
     off_t need = 10 + (off_t)synch32(h+6);
     if(need > room){ if(rerr)*rerr=1; return; }                                   /* claims more than its chunk: not read */
     if(fseeko(f, at, SEEK_SET)!=0){ if(rerr) *rerr=1; return; }
-    id3v2_read(f,title,artist,album,genre,album_artist,track,disc,rerr);
+    id3v2_read(f,title,artist,album,genre,album_artist,track,disc,rerr,NULL);
 }
 /* ---- RIFF / RF64 WAVE ----
  * Seek over every unwanted payload, including data. Bound both chunk walks together to 256 headers,
@@ -1264,16 +1468,21 @@ static int tags_with_provenance(const char *path, const char *fname,
         return 0;   /* unopened: preserve the entire existing row (incl. length), no new row */
     if(f){
         if(has_ext(fname,".flac")) flac_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
-        else if(has_ext(fname,".mp3")){ id3v2_read(f,title,artist,album,genre,album_artist,track,disc,&rerr); id3v1_read(f,title,artist,album,&rerr); }
+        else if(has_ext(fname,".mp3")){ int v2meta = 0;
+                                        id3v2_read(f,title,artist,album,genre,album_artist,track,disc,&rerr,&v2meta);
+                                        /* the ID3v1 genre only for a file whose ID3v2 tag left the stock reader's metadata empty:
+                                         * it reads ID3v1 only then (FFmpeg 4.2 mp3dec.c, V2.57 libavformat 0x49a74-0x49a98).
+                                         * Title, artist and album keep diskOS's own ID3v1 fallback. */
+                                        id3v1_read(f,title,artist,album,v2meta ? NULL : genre,&rerr); }
         else if(has_ext(fname,".m4a") || has_ext(fname,".m4b")) mp4_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
         else if(has_ext(fname,".ogg") || has_ext(fname,".opus") || has_ext(fname,".oga")) ogg_read(f,title,artist,album,genre,album_artist,track,disc,&rerr,title_tag);
         else if(has_ext(fname,".ape")){ ape_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
-                                        if(!title[0] && fseek(f,0,SEEK_SET)==0) id3v1_read(f,title,artist,album,&rerr); }
+                                        if(!title[0] && fseek(f,0,SEEK_SET)==0) id3v1_read(f,title,artist,album,NULL,&rerr); }
         else if(has_ext(fname,".wav")) wav_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
         else if(has_ext(fname,".aif") || has_ext(fname,".aiff")) aiff_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
         else if(has_ext(fname,".dsf")) dsf_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
         else if(has_ext(fname,".wma")) wma_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);
-        else if(has_ext(fname,".aac")) id3v2_read(f,title,artist,album,genre,album_artist,track,disc,&rerr);  /* ADTS may lead with ID3v2 */
+        else if(has_ext(fname,".aac")) id3v2_read(f,title,artist,album,genre,album_artist,track,disc,&rerr,NULL);  /* ADTS may lead with ID3v2 */
         /* .dff/.dts (and any other accepted container) -> filename fallback below. */
         if(ferror(f)) rerr=1;   /* ANY stream IO error during tag reads (headers/seeks/body) -> a read failure,
                                  * not "no tags" (feof/clean EOF does NOT set this, so a short valid file still

@@ -28,3 +28,17 @@
 对败결뢰링신실알패페확환
 # Rename (2026-10-23)
 름
+# OTA rollback notice (2026-11-20)
+为因版装覆繰때렸았几点获幾獲點누됩몇
+# Power key and charging notices (2026-11-20)
+抜拔鍵键뽑완집케
+# Max Volume and Wi-Fi password notices (2026-11-21)
+码碼达달밀비
+# DAC Filter help lines (2026-11-21)
+延陡느롤린带采頻광논역
+# OTA rollback notice text revision (2026-11-23)
+运행험
+# 1.3.0 translation pass: every shown text in all 11 languages (2026-11-24)
+与丢两串乱倒偵允冒准击刚删刪别刷剩効双叭听哈响喇围址坏坦城埠头尾并弃录彩径徑总承护拒损换損擊操昵暱朗权栏棄權毀湊率现称稱箱簽类絕絞级细经绝继绪署聴范誤记许访识误负账资较这进远适途逾錄鑰钥错问队难雜须顿飽餘饱駆驅骤갈값같갱교구권급까꼭꿨끌난남낭내낼냄널능단닫담답덱델독될들딩락램랫류릭립맞믹방백베빈셋손숫승식심씩악앱얼예올옴응임잘절졌주준진창채처춤침캔컨켤켭코클특편표피향허헤현형황히；？
+# the corrected Korean reset text (반영)
+영

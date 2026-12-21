@@ -13,8 +13,8 @@
 #include <sys/wait.h>
 #include "config.h"
 
-#define TDIR "/tmp/diskos_cfgtest"
-#define CFGP TDIR "/diskos.conf"
+#define TDIR CFG_DIR
+#define CFGP CFG_PATH
 
 static int file_has(const char *needle){
     FILE *f = fopen(CFGP, "r"); if(!f) return 0;

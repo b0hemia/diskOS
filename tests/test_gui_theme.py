@@ -2,6 +2,7 @@
 # Copyright (C) 2026 diskOS contributors
 """Theme tables and the Welcome mode mapping of the GUI (display tests skip without Tk/display)."""
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -95,6 +96,241 @@ class ValidationRefusalText(unittest.TestCase):
         self.assertFalse(gui.error_info(str(error), flashing=True)["nothing_written"])
 
 
+class RecoveryDialogCopy(unittest.TestCase):
+    def test_dialog_uses_survey_version_page_and_offset(self):
+        summary, ack, button = gui.App._recovery_confirm_content({
+            "action": service.RECOVERY_PAGES_ACTION, "pages": [1234],
+            "version": "V2.57", "operation": "installing diskOS",
+        })
+        self.assertEqual(summary["title"], "Nothing was written: unreadable recovery page")
+        rows = dict(summary["rows"])
+        self.assertEqual(list(rows), ["This install", "Checked", "Unreadable", "Next"])
+        self.assertIn("match FiiO V2.57.", rows["Checked"])
+        self.assertEqual(rows["Unreadable"], "Recovery page 1234 (offset 0x269000). Your Disc can still play normally.")
+        self.assertEqual(summary["warning"], service.RECOVERY_UPDATE_WARNING)
+        self.assertEqual(ack, "I understand. Leave out only recovery page 1234.")
+        self.assertEqual(button, "Continue")
+
+
+class RecoveryRegressions(unittest.TestCase):
+    def _check_in_fresh_process(self, method):
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "faulthandler", "-m", "unittest", "-v",
+             f"test_gui_theme.RecoveryRegressions.{method}"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_main_waits_for_the_pending_backup_discard_on_close(self):
+        self._check_in_fresh_process("_check_pending_backup_discard_on_close")
+
+    def test_saved_backup_recovery_refusal_selects_the_matching_firmware_zip(self):
+        self._check_in_fresh_process("_check_saved_backup_recovery_refusal")
+
+    def _check_pending_backup_discard_on_close(self):
+        from test_recovery_pages import ServiceFlow
+
+        flow = ServiceFlow()
+        flow.setUp()
+        self.addCleanup(flow.tearDown)
+        root = mock.Mock()
+        app = gui.App.__new__(gui.App)
+        app.root = root
+        app.q = gui.queue.Queue()
+        app._confirm_lock = threading.Lock()
+        app._confirm_event = threading.Event()
+        app._confirm_pending = app._closing = False
+        discard_started = threading.Event()
+        allow_discard = threading.Event()
+        discard = gui.state.discard_generation
+        results = []
+
+        def hold_discard(generation):
+            discard_started.set()
+            if not allow_discard.wait(10):
+                raise AssertionError("shutdown did not release the discard")
+            return discard(generation)
+
+        def run():
+            def confirm(summary):
+                if summary["action"] == "install":
+                    return True
+                return app._worker_confirm(summary)
+
+            confirm.recovery_pages = confirm.recheck_recovery_pages = True
+            results.extend(flow.install([flow.survey_refusal()], confirm))
+
+        worker = app.worker = threading.Thread(target=run, daemon=True)
+        join = worker.join
+
+        def mainloop():
+            worker.start()
+            kind, summary = app.q.get(timeout=5)
+            self.assertEqual((kind, summary["action"]), ("confirm", service.RECOVERY_PAGES_ACTION))
+            self.assertEqual(len(gui.state._gen_names()), 1)
+            app._on_destroy(mock.Mock(widget=root))
+            self.assertTrue(discard_started.wait(5))
+
+        def join_worker():
+            allow_discard.set()
+            join(5)
+
+        root.mainloop.side_effect = mainloop
+        with mock.patch("tkinter.Tk", return_value=root), mock.patch.object(gui, "App", return_value=app), \
+                mock.patch.object(gui.state, "discard_generation", side_effect=hold_discard), \
+                mock.patch.object(worker, "join", side_effect=join_worker):
+            try:
+                self.assertEqual(gui.main(), 0)
+                self.assertFalse(worker.is_alive(), "main returned while the backup discard was pending")
+                self.assertEqual(gui.state._gen_names(), [])
+                outcome, calls = results
+                self.assertTrue(outcome["aborted"])
+                self.assertEqual(len(calls), 1)
+            finally:
+                app._on_destroy(mock.Mock(widget=root))
+                allow_discard.set()
+                if worker.ident is not None:
+                    join(5)
+
+    def _check_saved_backup_recovery_refusal(self):
+        from test_recovery_pages import SIM, ServiceFlow
+
+        flow = ServiceFlow()
+        flow.setUp()
+        self.addCleanup(flow.tearDown)
+        confirm, _ = flow.confirm()
+        confirm.recheck_recovery_pages = True
+        with mock.patch.dict(gui.basegate.CATALOGUE, {"240": dict(SIM, name="V2.40")}):
+            refusal, calls = flow.restore([flow.survey_refusal()], confirm,
+                                          firmware=None, saved=True, mver="240")
+        self.assertIsInstance(refusal, service.flasher.BaseRefused)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(gui.state.current_generation(), calls[0]["current"])
+
+        def restore(params, rep, confirm):
+            raise refusal
+
+        app = gui.App.__new__(gui.App)
+        app.q = gui.queue.Queue()
+        app.mode = mock.Mock()
+        app.mode.get.return_value = "restore"
+        app._driver_running = False
+        app._restore_why = None
+        app.reporter = mock.Mock()
+        for name in ("_set_controls", "_clear_finish_extra", "bar", "status_lbl", "elapsed_lbl", "phase_lbl",
+                     "_toggle_details", "_enter_run_view", "_sync_progress", "_fail", "_build_config",
+                     "fw_ver_var", "_fw_dropdown"):
+            setattr(app, name, mock.Mock())
+
+        app._launch(restore, {"firmware": None})
+        app.worker.join(5)
+        kind, payload = app.q.get_nowait()
+        self.assertEqual(kind, "failed")
+        app._handle_event(kind, payload)
+        self.assertEqual(app._restore_why, "checking recovery requires the official FiiO V2.40 ZIP")
+        app._build_config.assert_called_once_with()
+        app.fw_ver_var.set.assert_called_once_with("V2.40")
+        app._fw_dropdown.assert_called_once_with()
+
+    def test_back_from_saved_backup_refusal_refreshes_readiness(self):
+        app = gui.App.__new__(gui.App)
+        app.state = gui.IDLE
+        app._run_view = False
+        app._ready_view = None
+        app._ready_probe = {"os": "linux", "count": 1, "access": ("ok", ""), "missing_tools": []}
+        app.mode = mock.Mock()
+        app.mode.get.return_value = "restore"
+        app.restore_fw_var = mock.Mock()
+        app.restore_fw_var.get.return_value = ""
+        app.fw_ver_var = mock.Mock()
+        app.fw_ver_var.get.return_value = "V2.40"
+        for name in ("ready_frame", "ready_title", "ready_rows", "ready_help", "_ready_head", "ttk",
+                     "bar", "phase_lbl", "status_lbl", "elapsed_lbl", "_clear_finish_extra",
+                     "_scroll_top", "_toggle_details", "_sync_progress"):
+            setattr(app, name, mock.Mock())
+        app.ready_rows.winfo_children.return_value = []
+
+        with mock.patch.object(gui.state, "stock_image_exists", return_value=True), \
+                mock.patch.object(t, "dot"), mock.patch.object(t, "dot_top", return_value=0), \
+                mock.patch.object(t, "set_status") as status:
+            app._ready_render()
+            status.assert_called_once_with(app.ready_title, "Ready - 1 Disc found in flash mode", gui.OKC)
+            app.state = gui.FAILED
+            app._run_view = True
+            app._saved_pack = []
+            app.fw_get = app.fw_combo = mock.Mock()
+            app._ready_render()  # The refusal's ZIP picker is configured while Welcome is hidden.
+            status.assert_called_once()
+
+            app._back_to_start()
+
+            status.assert_called_with(app.ready_title, "1 to sort out - you can still continue", gui.WARN)
+
+    def test_recovery_reconnect_clears_writing_labels_and_restarts_the_flash_timer(self):
+        app = gui.App.__new__(gui.App)
+        app.root = mock.Mock()
+        app.root.winfo_fpixels.return_value = 96
+        app._confirm_lock = threading.Lock()
+        app._confirm_event = threading.Event()
+        app._confirm_pending = True
+        app._closing = False
+        app._confirm_cancel = None
+        app.flashing = True
+        now = time.monotonic()
+        app.start_time = app._flash_start = now - 1300
+        app._expect_secs = 1200
+        app._progress = (1, 100)
+        app.phase_lbl, app.status_lbl = mock.Mock(), mock.Mock()
+        app._hide_flash_ui = mock.Mock()
+
+        # Stop at widget construction, after the dialog has updated the run screen.
+        with mock.patch("tkinter.Toplevel", side_effect=RuntimeError("no display")) as toplevel:
+            app._show_confirm_dialog({"action": service.RECOVERY_RECONNECT_ACTION})
+        toplevel.assert_called_once_with(app.root)
+        self.assertFalse(app.flashing)
+        app._hide_flash_ui.assert_called_once_with()
+        app.phase_lbl.config.assert_called_once_with(text="Nothing was written to the Disc.")
+        app.status_lbl.config.assert_called_once_with(text="")
+        self.assertIsNone(app._flash_start)
+        self.assertIsNone(app._expect_secs)
+        self.assertIsNone(app._progress)
+
+        app.flashing = True  # Begin on the retry.
+        self.assertEqual(app._timing_text(now), "elapsed 0m00s")
+
+    def test_verified_recovery_success_shows_the_unreadable_page_list(self):
+        from test_recovery_pages import ServiceFlow
+
+        note = "Recovery pages 5, 9 are still unreadable and were left out of the check, as you confirmed."
+        for operation in ("install", "restore"):
+            with self.subTest(operation=operation):
+                flow = ServiceFlow()
+                flow.setUp()
+                try:
+                    confirm, _ = flow.confirm()
+                    confirm.recheck_recovery_pages = True
+                    outcome, _ = getattr(flow, operation)([flow.survey_refusal((5, 9)), flow.passed((5, 9))],
+                                                         confirm)
+                finally:
+                    flow.tearDown()
+                self.assertTrue(outcome["ok"])
+
+                app = gui.App.__new__(gui.App)
+                app.mode = mock.Mock()
+                app.mode.get.return_value = operation
+                app.bar = mock.MagicMock()
+                for name in ("_hide_flash_ui", "_set_controls", "_present", "_refresh_state_labels",
+                             "_toggle_details"):
+                    setattr(app, name, mock.Mock())
+                app._finish(outcome)
+                self.assertEqual(app.state, gui.SUCCESS)
+                self.assertEqual(app._present.call_args.kwargs.get("note"), note)
+                app._toggle_details.assert_not_called()
+
+
 class FontChoice(unittest.TestCase):
     """make_fonts(): on Windows use Segoe UI only when Tk lists it, else keep TkDefaultFont's family."""
 
@@ -153,6 +389,10 @@ def _find(widget, cls=None, text=None):
             if ok:
                 out.append(w)
     return out
+
+
+_REAL_DO_INSTALL = gui.service.do_install    # captured before AppFlows._make patches them
+_REAL_DO_RESTORE = gui.service.do_restore
 
 
 class AppFlows(unittest.TestCase):
@@ -272,7 +512,10 @@ class AppFlows(unittest.TestCase):
         btn[0].invoke()
 
     def _finish(self):
-        self._pump(lambda: self.app.state != gui.RUNNING, "operation end")
+        # Install and Restore verify the firmware path off the UI thread first and launch only when that check posts
+        # back, so "not running" alone is also true before the launch: wait for the check, the launch and the end.
+        self._pump(lambda: not self.app._fw_busy and self.app.worker is not None and self.app.state != gui.RUNNING,
+                   "operation end")
         self.app.worker.join(5)
 
     def _button(self, text):
@@ -284,6 +527,126 @@ class AppFlows(unittest.TestCase):
         if firmware is not None:
             self.app.fw_var.set(firmware)
         self.app.action_btn.invoke()
+
+    def _recovery_flow(self, flashes, operation="install"):
+        from test_recovery_pages import ServiceFlow
+
+        flow = ServiceFlow()
+        flow.setUp()
+        self.addCleanup(flow.tearDown)
+        app = self._make()
+        # ServiceFlow drives the real service functions; undo the _make fakes for this flow only.
+        for name, real in (("do_install", _REAL_DO_INSTALL), ("do_restore", _REAL_DO_RESTORE)):
+            patcher = mock.patch.object(gui.service, name, real)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        results = []
+
+        def run(_params, rep, confirm):
+            flow.rep = rep
+            outcome, calls = getattr(flow, operation)(flashes(flow), confirm)
+            results.extend((outcome, calls))
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        if operation == "restore":
+            app.mode.set("restore")
+        app._launch(run, {})
+
+        def release_worker():
+            app._on_destroy(mock.Mock(widget=app.root))
+            app.worker.join(5)
+
+        self.addCleanup(release_worker)
+        self._answer(True)
+        return results
+
+    def test_recovery_continue_requires_the_acknowledgement_and_cancel_discards(self):
+        results = self._recovery_flow(lambda flow: [flow.survey_refusal()])
+        dlg = self._dialog()
+        self.assertEqual(dlg.title(), "Nothing was written: unreadable recovery page")
+        self.assertIn("Recovery page 5 (offset 0x2800). Your Disc can still play normally.", self._texts(dlg))
+        tick, = _find(dlg, "TCheckbutton", "I understand. Leave out only recovery page 5.")
+        proceed, = _find(dlg, "TButton", "Continue")
+        self.assertTrue(proceed.instate(("disabled",)))
+        proceed.invoke()
+        self.assertTrue(dlg.winfo_exists())
+        tick.invoke()
+        self.assertTrue(proceed.instate(("!disabled",)))
+        tick.invoke()
+        self.assertTrue(proceed.instate(("disabled",)))
+        self._answer(False)
+        self._finish()
+        outcome, calls = results
+        self.assertTrue(outcome["aborted"])
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(calls[0]["exclusion"])
+        self.assertEqual(gui.state._gen_names(), [])
+
+    def test_recovery_restore_cancel_at_reconnect_discards(self):
+        results = self._recovery_flow(lambda flow: [flow.survey_refusal((5, 9))], operation="restore")
+        dlg = self._dialog()
+        self.assertIn("Restore stock firmware with only these pages left out of the check. "
+                      "Every check runs again before anything is written.", self._texts(dlg))
+        _find(dlg, "TCheckbutton", "I understand. Leave out only recovery pages 5, 9.")[0].invoke()
+        _find(dlg, "TButton", "Continue")[0].invoke()
+        dlg = self._dialog()
+        self.assertEqual(dlg.title(), "Reconnect the Disc")
+        self.assertIn("If the page list changes, nothing is written and the question comes back.", self._texts(dlg))
+        self.assertFalse(self.app.flashing)
+        self._answer(False)
+        self._finish()
+        outcome, calls = results
+        self.assertTrue(outcome["aborted"])
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(calls[0]["exclusion"])
+        self.assertEqual(gui.state._gen_names(), [])
+        self.assertEqual(gui.state.load()["recovery_pages_confirmed"], [5, 9])
+        self.assertIsNone(gui.state.load()["recovery_pages_excluded"])
+
+    def _accept_recovery_retry(self):
+        dlg = self._dialog()
+        _find(dlg, "TCheckbutton")[0].invoke()
+        _find(dlg, "TButton", "Continue")[0].invoke()
+        dlg = self._dialog()
+        self.assertEqual(dlg.title(), "Reconnect the Disc")
+        _find(dlg, "TButton", "Check again")[0].invoke()
+        dlg = self._dialog()
+        self.assertFalse(self.app.flashing)
+        self.assertTrue(_find(dlg, "TButton", gui.BEGIN_TEXT)[0].instate(("disabled",)))
+        self._answer(True)
+
+    def test_recovery_second_run_is_bound_to_the_confirmed_survey(self):
+        results = self._recovery_flow(lambda flow: [flow.survey_refusal(), flow.passed()])
+        self._accept_recovery_retry()
+        self._finish()
+        outcome, (first, second) = results
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(second["exclusion"]["pages"], [5])
+        self.assertEqual(second["exclusion"]["image_sha256"], first["image_sha"])
+        self.assertEqual(first["image"], second["image"])
+        self.assertEqual(first["mver"], second["mver"])
+        self.assertEqual(first["pending"], second["pending"])
+        self.assertTrue(second["append_log"])
+        self.assertEqual(gui.state.current_generation(), first["pending"][0])
+
+    def test_recovery_changed_page_list_opens_a_new_unticked_question(self):
+        results = self._recovery_flow(lambda flow: [flow.survey_refusal(),
+                                                   flow.survey_refusal((5, 9), schema=2)])
+        self._accept_recovery_retry()
+        dlg = self._dialog()
+        tick, = _find(dlg, "TCheckbutton", "I understand. Leave out only recovery pages 5, 9.")
+        self.assertFalse(tick.instate(("selected",)))
+        self.assertTrue(_find(dlg, "TButton", "Continue")[0].instate(("disabled",)))
+        self.assertFalse(self.app.flashing)
+        self._answer(False)
+        self._finish()
+        outcome, calls = results
+        self.assertTrue(outcome["aborted"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["exclusion"]["pages"], [5])
+        self.assertEqual(gui.state._gen_names(), [])
 
     # ---- install ----
     def test_install_public_exact_arguments(self):

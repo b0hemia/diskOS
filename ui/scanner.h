@@ -21,7 +21,7 @@ int  scanner_unsupported(void);               /* count of audio files present bu
 
 /* Audiobook chapters (Nero 'chpl' in an M4B/M4A). */
 #define CHAP_TITLE 128
-typedef struct { long start_ms; char title[CHAP_TITLE]; } chapter_t;
+typedef struct { long start_ms; char title[CHAP_TITLE]; int generated_title; } chapter_t;
 /* Blocking worker reader. Caller owns buffers; no shared state or UI calls.
  * Invalid arguments yield READ_FAILURE. Non-OK fields have count/string cleared. */
 typedef enum {

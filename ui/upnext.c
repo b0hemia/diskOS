@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
+#include "touch_scroll.h"
 #include "indic.h"
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "config.h"
+#include "fwcaps.h"
 #include "musicdb.h"
 #include "ipc.h"
 #include "playback.h"
 #include "cast_ctlw.h"
+#include <errno.h>
 #include "airplay_ipc.h"
 #include "audio_stock.h"
 extern unsigned ui_airplay_attempt(void);
@@ -33,6 +37,8 @@ static lv_timer_t *g_un_fill, *g_un_watch;
 static mdb_qrow_t  g_un_rows[UN_SHOW + 1];
 static int         g_un_n, g_un_fill_i, g_un_more, g_un_retries, g_un_retry;   /* g_un_retry: last read was transient */
 static int         g_un_mode = -1;     /* the play mode the list was read in */
+static int         g_un_qtype;         /* the known queue type then (main.c ui_queue_list_type; 0 = unknown) */
+static int         g_un_fj;            /* Play Through Folders applies to the list shown: ONE answer for caption and footer */
 static char        g_un_path[TRACK_PATH_MAX];     /* the song that was current when the list was read */
 static int         g_un_pos;           /* its pos_id then (0 = unknown) */
 static unsigned    g_un_seq;           /* its path_seq then: a track change since means the list is stale */
@@ -52,7 +58,7 @@ static void un_fmt_dur(int ms, char *out, size_t n){
 
 static lv_obj_t *un_note(const char *msg){
     lv_obj_t *l = indic_label_create(g_un_list);
-    lv_label_set_text(l, msg);
+    lv_label_set_text(l, tr(msg));   /* a catalog key, or text already formatted from one */
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(l, 260);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
@@ -90,7 +96,7 @@ static void un_update_title(const track_state_t *st){
     const char *text = "";
     if(st->have_track && st->path_seq == g_un_seq && st->pos_id == g_un_pos &&
        !strcmp(st->path, g_un_path) && !strcmp(st->path, g_un_rows[0].path))
-        text = st->title_ready ? (st->title[0] ? st->title : "Untitled") : "";
+        text = st->title_ready ? (ipc_display_title(st)[0] ? ipc_display_title(st) : tr("Untitled")) : "";
     if(strcmp(lv_label_get_text(g_un_title), text)) {
         lv_label_set_text(g_un_title, text);
         lv_obj_t *row = lv_obj_get_parent(g_un_title);
@@ -120,14 +126,14 @@ static void un_edit_open(lv_event_t *e){
     lv_obj_set_pos(title, 65, 75); lv_obj_set_size(title, 230, 40); lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(title, TF(USER_16), 0); lv_obj_set_style_text_color(title, TC(TEXT_PRIMARY), 0);
     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-    const char *labels[] = {"Play next", "Remove from Up Next", "Cancel"};
+    static const char *const labels[] = {N_("Play next"), N_("Remove from Up Next"), N_("Cancel")};
     const unsigned operations[] = {APS_QUEUE_MOVE_NEXT, APS_QUEUE_REMOVE, 0};
     for(unsigned k = 0; k < 3; k++){
         lv_obj_t *button = lv_button_create(g_un_edit); lv_obj_remove_style_all(button);
         lv_obj_set_pos(button, 58, 135+(int)k*52); lv_obj_set_size(button, 244, 44);
         lv_obj_set_style_radius(button, 12, 0); lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(button, TC(SURFACE_RAISED), 0); lv_obj_set_style_bg_color(button, TC(RAISED_PRESSED), LV_STATE_PRESSED);
-        lv_obj_t *label = indic_label_create(button); lv_label_set_text(label, labels[k]); lv_obj_center(label);
+        lv_obj_t *label = indic_label_create(button); lv_label_set_text(label, tr(labels[k])); lv_obj_center(label);
         lv_obj_set_style_text_font(label, TF(UI_14), 0); lv_obj_set_style_text_color(label, TC(TEXT_PRIMARY), 0);
         ui_on(button, un_edit_choose, LV_EVENT_CLICKED, (void *)(uintptr_t)operations[k], "upnext.edit.choose", UI_CORE);
     }
@@ -152,13 +158,16 @@ static void un_row_cb(lv_event_t *e){
     int v = mdb_queue_row_valid(g_un_rows[i].base_id, g_un_rows[i].ord, g_un_rows[i].path);
     if(v < 0){ ui_toast("Queue is busy - try again"); return; }
     if(v == 0){ un_rebuild(); ui_toast("Queue changed"); return; }
-    if(ui_queue_jump(g_un_rows[i].ord) == 0) screen_return_to(SCR_NOWPLAYING);
+    int rc = ui_queue_jump(g_un_rows[i].base_id);
+    if(rc == 0) screen_return_to(SCR_NOWPLAYING);
+    else if(rc == -ERANGE) ui_toast("Couldn't play this track");
 }
 
 static void un_add_row(int i){
     const mdb_qrow_t *q = &g_un_rows[i];
     int cur = (i == 0);
     lv_obj_t *r = lv_button_create(g_un_list);
+    kit_tag(r, KIT_ROW);
     lv_obj_remove_style_all(r);
     lv_obj_set_size(r, 268, 52);
     lv_obj_set_style_radius(r, 10, 0);
@@ -170,12 +179,12 @@ static void un_add_row(int i){
     ui_on(r, un_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i, "upnext.un_row", UI_CORE);
 
     lv_obj_t *t = indic_label_create(r);                           /* title (may be non-Latin) */
+    kit_tag(t, KIT_ROW_TEXT);
     if(cur && !g_un_cast){
         g_un_title = t;
         track_state_t st; ipc_get_state(&st); un_update_title(&st);
-    } else lv_label_set_text(t, q->title[0] ? q->title : "Untitled");
-    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(t, 14, 6); lv_obj_set_size(t, 186, 21);
+    } else lv_label_set_text(t, q->title[0] ? q->title : tr("Untitled"));
+    lv_obj_set_pos(t, 14, 6); lv_obj_set_width(t, 186); theme_label_one_line(t);
     lv_obj_set_style_text_font(t, TF(USER_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
 
@@ -187,8 +196,7 @@ static void un_add_row(int i){
         else if(g_un_view.fl[i] & CQ_F_CUE) subtitle = "CUE track can't be beamed";
     }
     lv_label_set_text(s, subtitle);
-    lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(s, 14, 28); lv_obj_set_size(s, 186, 17);
+    lv_obj_set_pos(s, 14, theme_stack_y(TF(USER_16), 6, cur ? TF(UI_14) : TF(USER_14), 30)); lv_obj_set_width(s, 186); theme_label_one_line(s);
     lv_obj_set_style_text_font(s, cur ? TF(UI_14) : TF(USER_14), 0);
     lv_obj_set_style_text_color(s, cur ? TC(ACCENT_PRIMARY) : TC(TEXT_MUTED), 0);
 
@@ -197,7 +205,7 @@ static void un_add_row(int i){
     if(dur[0]){
         lv_obj_t *d = indic_label_create(r);                       /* length, right-aligned */
         lv_label_set_text(d, dur);
-        lv_obj_set_pos(d, 202, 17); lv_obj_set_size(d, 54, 18);
+        lv_obj_set_pos(d, 202, 17); lv_obj_set_width(d, 54); theme_label_one_line(d);
         lv_obj_set_style_text_align(d, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_set_style_text_font(d, TF(UI_12), 0);
         lv_obj_set_style_text_color(d, TC(TEXT_MUTED), 0);
@@ -205,14 +213,30 @@ static void un_add_row(int i){
     }
 }
 
+/* Play Through Folders (stock FOLDER_JUMP, cfg "folder_jump") applies at the end of the queue only for the play modes and
+ * list types its player check accepts (V2.57 mq_player 0x4522cc: modes 0, 1 and 3; types 2, 3, 4, 7, 8, 10 = mask 0x59c;
+ * docs/COMMAND_MAP.md 0687), and the player's automatic advance tries it BEFORE Repeat All (0x452594-0x4525b0 ->
+ * 0x4527c0). What it then does depends on the library (the next group; past the last group mode 0 stops and mode 3 goes
+ * back to the first), so the note says the switch applies, not what plays. queue_type 0 = a queue diskOS did not start or
+ * has not proven (main.c ui_queue_list_type): the old text. */
+static int un_folder_next(int mode, int queue_type, int folder_jump){
+    return folder_jump && (mode == 0 || mode == 1 || mode == 3) &&
+           queue_type > 0 && queue_type <= 10 && ((0x59cu >> queue_type) & 1u);
+}
+static int un_folder_eligible(void){
+    return !g_un_cast && un_folder_next(g_un_mode, g_un_qtype, fw_folder_jump_settable() && cfg_get_int("folder_jump", 0));
+}
 static void un_footer(void){
     if(g_un_mode == 2) return;                                  /* Repeat One: the caption already says it */
     if(g_un_n == 1 && !g_un_more){
+        if(g_un_fj){ un_note("Play Through Folders is on"); return; }
         un_note(g_un_mode == 3 ? "End of the queue - then it starts again" : "Nothing after this song");
         return;
     }
     if(g_un_more > 0){
-        char b[48]; snprintf(b, sizeof b, "+ %d more song%s", g_un_more, g_un_more == 1 ? "" : "s");
+        char b[96];
+        if(g_un_more == 1) snprintf(b, sizeof b, "%s", tr("+ 1 more song"));
+        else snprintf(b, sizeof b, tr("+ %d more songs"), g_un_more);
         un_note(b);
     }
 }
@@ -225,12 +249,13 @@ static void un_fill_cb(lv_timer_t *t){
     if(g_un_fill_i >= g_un_n){ un_fill_stop(); un_footer(); }
 }
 
-/* A caption for the play modes where "what plays next" is not simply the next row. */
+/* A caption for the play modes where "what plays next" is not simply the next row. Under Play Through Folders (g_un_fj)
+ * Repeat All does not simply restart this queue, so its caption makes no such promise. */
 static void un_mode_caption(int mode){
-    const char *c = mode == 1 ? "Shuffle is on - this is the shuffled order"
-                  : mode == 2 ? "Repeat One - this song repeats"
-                  : mode == 3 ? "Repeat All - the queue starts again after the last song"
-                  : mode == 4 ? "Single - playback stops after this song"
+    const char *c = mode == 1 ? N_("Shuffle is on - this is the shuffled order")
+                  : mode == 2 ? N_("Repeat One - this song repeats")
+                  : mode == 3 ? (g_un_fj ? N_("Repeat All") : N_("Repeat All - the queue starts again after the last song"))
+                  : mode == 4 ? N_("Single - playback stops after this song")
                   : NULL;
     if(c) un_note(c);
 }
@@ -238,6 +263,7 @@ static void un_mode_caption(int mode){
 static void un_show(int n, int mode){   /* n rows are read: caption, the first screenful, the rest a few per tick, the footer */
     g_un_retries = 0;
     g_un_n = n;
+    g_un_fj = un_folder_eligible();                              /* read once: the caption and the footer agree */
     un_mode_caption(mode);
     g_un_fill_i = 0;
     int first = n < UN_FIRST ? n : UN_FIRST;
@@ -266,11 +292,13 @@ static void un_rebuild_cast(cw *w){
 static void un_rebuild(void){
     un_edit_close();
     if(!g_un_list) return;
+    touch_scroll_model_reset(g_un_list);
     un_fill_stop();
     g_un_title = NULL;
     lv_obj_clean(g_un_list);
     lv_obj_scroll_to_y(g_un_list, 0, LV_ANIM_OFF);
-    g_un_n = 0; g_un_more = 0; g_un_path[0] = 0; g_un_pos = 0; g_un_retry = 0; g_un_mode = -1; g_un_cast = 0;
+    g_un_n = 0; g_un_more = 0; g_un_path[0] = 0; g_un_pos = 0; g_un_retry = 0; g_un_mode = -1; g_un_cast = 0; g_un_fj = 0;
+    g_un_qtype = ui_queue_list_type();                           /* read once per rebuild, like the play mode */
     cw *cwk = un_cast_cw();
     if(remote_queue_active()){ un_rebuild_cast(cwk); return; }
     track_state_t st; ipc_get_state(&st);
@@ -300,7 +328,8 @@ static void un_watch_cb(lv_timer_t *t){
     if(g_un_cast || remote_queue_active()){ if(!un_still_current()){ g_un_retries = 0; un_rebuild(); } return; }   /* Cast: the published view changed (or the source did) */
     /* a new track, a new queue row for the same file (CUE), a pos_id that became known, or a new play mode */
     track_state_t st; ipc_get_state(&st);
-    if(st.path_seq != g_un_seq || st.pos_id != g_un_pos || ui_play_mode_now() != g_un_mode){ g_un_retries = 0; un_rebuild(); }
+    if(st.path_seq != g_un_seq || st.pos_id != g_un_pos || ui_play_mode_now() != g_un_mode ||
+       ui_queue_list_type() != g_un_qtype){ g_un_retries = 0; un_rebuild(); }   /* or the known queue type changed (footer) */
     else un_update_title(&st);
 }
 
@@ -318,8 +347,8 @@ void upnext_create(lv_obj_t *root){
     lv_obj_set_flex_align(g_un_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(g_un_list, 6, 0);
     lv_obj_set_scroll_dir(g_un_list, LV_DIR_VER);
+    touch_scroll_attach(g_un_list);
     lv_obj_set_scrollbar_mode(g_un_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_un_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 }
 
 /* Called on every SCR_UPNEXT show (screenmgr), so a deep link or a back-navigation also reads the queue fresh. */

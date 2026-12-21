@@ -143,6 +143,53 @@ class ManualZipTests(Base):
             fr.identify_zip(str(self.root / 'nope.zip'))
 
 
+class V273ZipTests(Base):
+    """FiiO's official V2.73 ZIP is a known, user-supplied file; it is never downloaded as a ZIP."""
+
+    def setUp(self):
+        super().setUp()
+        self.data273 = self.data + b'-v273'
+        pin = fw.Firmware('https://fiio-firmware.fiio.net/test273.zip', len(self.data273),
+                          hashlib.sha256(self.data273).hexdigest(), 'FiiO V2.73')
+        patch = mock.patch.dict(fw.__dict__, CATALOGUE=dict(fw.CATALOGUE, **{'273': pin}))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_identify_zip_recognises_the_v273_zip_by_its_pin(self):
+        path = self.write_zip('v273.zip', self.data273)
+        self.assertEqual(fr.identify_zip(path, expected='273'), fr.ZipIdentity('273', path))
+        self.assertEqual(fr.identify_zip(path, expected=('257', '273')).version, '273')
+        with self.assertRaises(fr.WrongVersion):
+            fr.identify_zip(path, expected='257')
+        with self.assertRaises(fr.WrongVersion) as c:
+            fr.identify_zip(path, expected=('257', '240'))
+        self.assertIn('V2.57 or FiiO V2.40', c.exception.message)
+
+    def test_get_firmware_never_downloads_the_v273_zip(self):
+        sup = FakeSupervisor()
+        with self.assertRaises(fr.UnknownVersion):
+            fr.resolve_firmware('273', self.lock, supervisor=sup)
+        self.assertEqual(sup.calls, [])
+        self.assertFalse(fw.downloadable('273'))
+        self.assertTrue(fw.downloadable('257'))
+
+
+class V273PinTests(unittest.TestCase):
+    PIN = ('https://fiio-firmware.fiio.net/DISC/SNOWSKY_DISC_update_20261216_v273.zip', 106704739,
+           'ea48a14a4867495ed0867ce7c123819b64db42a98fbe29f5a36c097cf5cd8b63')
+    LOCAL = os.environ.get('DISKOS_FW273_ZIP', '')
+
+    def test_official_pin_is_in_the_catalogue(self):
+        pin = fw.CATALOGUE['273']
+        self.assertEqual((pin.url, pin.size, pin.sha256, pin.name), self.PIN + ('FiiO V2.73',))
+        self.assertEqual(fw.RECOVERY_REFERENCES, ('257', '273'))
+        self.assertEqual(fw.RECOVERY_REFERENCE, '257')
+
+    @unittest.skipUnless(os.path.isfile(LOCAL), 'FiiO V2.73 ZIP not present locally (never stored in the repo)')
+    def test_local_official_zip_is_identified(self):
+        self.assertEqual(fr.identify_zip(self.LOCAL, expected='273').version, '273')
+
+
 class RestoreTests(Base):
     def stage(self, mver='240', record=True, commit=True, payload=b'hsqs' + b'\0' * 64):
         src = self.root / 'img.bin'

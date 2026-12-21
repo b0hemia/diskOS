@@ -201,6 +201,22 @@ def bundled_tool():
     return tool, bundle.native_env(tool)  # existing recursive PE/DLL closure
 
 
+def plan_admitted(raw, target, image, exclusion=None):
+    from diskos_installer import basegate
+
+    if exclusion is None:
+        return raw == basegate.build_plan(target, image)
+    try:
+        basegate.validate_exclusion(exclusion)
+        expected = basegate.build_plan(
+            target, image, excluded=exclusion["pages"],
+            recovery_rootfs_path=checked_path(exclusion["recovery_rootfs"]),
+            expected_image_sha256=exclusion["image_sha256"])
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    return raw == expected
+
+
 def authorized_command(request):
     """Admit the normal flash recipe only, with all existing gates repeated."""
     from diskos_installer import basegate, bundle, flasher
@@ -223,13 +239,15 @@ def authorized_command(request):
         raise ValueError("readback must be a new file")
     writer = checked_path(bundle.native(flasher.WRITER_NAME), bundle.resource_root())
     spl = checked_path(bundle.native("disc_spl_lpddr3.bin"), bundle.resource_root())
-    if flasher._writer_descriptor(writer) != (flasher.IMG_SIZE // (128 * 1024), basegate.BLOB_SCHEMA):
+    if flasher._writer_descriptor(writer) != (flasher.IMG_SIZE // (128 * 1024), basegate.WRITER_SCHEMAS):
         raise ValueError("writer identity or capacity is invalid")
     expected = flasher._flash_command(tool, spl, writer, image, plan, poison, dbg)
     if cmd != expected:
         raise ValueError("arguments differ from the authorized flash recipe")
+    if "exclusion" in request and request["exclusion"] is None:
+        raise ValueError("null recovery-page confirmation")
     with open(plan, "rb") as f:
-        if f.read() != basegate.build_plan(target, image):
+        if not plan_admitted(f.read(), target, image, request.get("exclusion")):
             raise ValueError("plan does not bind this image and firmware base")
     with open(poison, "rb") as f:
         if f.read() != b"\xee" * 128:
@@ -252,8 +270,9 @@ def main(argv=None):
         if len(raw) > 65536:
             raise ValueError("oversized parent capability")
         request = json.loads(raw)
-        if (not isinstance(request, dict) or set(request) !=
-                {"nonce", "parent", "dev_requested", "cmd", "target"}
+        fields = {"nonce", "parent", "dev_requested", "cmd", "target"}
+        if (not isinstance(request, dict)
+                or set(request) not in (fields, fields | {"exclusion"})
                 or request["nonce"] != argv[1] or type(request["parent"]) is not int
                 or request["parent"] <= 0 or type(request["dev_requested"]) is not bool):
             raise ValueError("invalid parent capability")

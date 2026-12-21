@@ -179,6 +179,8 @@ typedef struct {
 #endif
     lv_mutex_t circle_cache_mutex;
     bool task_running;
+    bool sweep_alloc_failed;   /*diskOS: a layer buffer allocation failed since lv_draw_sweep_begin()*/
+    bool sweep_progress;       /*diskOS: a task ran, became ready or queued, or was removed since then*/
 } lv_draw_global_info_t;
 
 /**********************

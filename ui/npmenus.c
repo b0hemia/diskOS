@@ -4,6 +4,7 @@
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
+#include "theme_engine.h"
 #include "anim.h"
 #include "config.h"
 #include "i18n.h"
@@ -60,6 +61,7 @@ static void first_artist(const char *raw, char *out, int n){
 /* ---- generic list row --------------------------------------------------- */
 static lv_obj_t *menu_row(lv_obj_t *list, const char *text, lv_event_cb_t cb, void *ud){
     lv_obj_t *r = lv_button_create(list);
+    kit_tag(r, KIT_ROW);
     lv_obj_remove_style_all(r);
     lv_obj_set_size(r, 268, 52);
     lv_obj_set_style_radius(r, 12, 0);
@@ -69,6 +71,7 @@ static lv_obj_t *menu_row(lv_obj_t *list, const char *text, lv_event_cb_t cb, vo
     lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     ui_on(r, cb, LV_EVENT_CLICKED, ud, "npmenus.cb", UI_CORE);
     lv_obj_t *l = indic_label_create(r);
+    kit_tag(l, KIT_ROW_TEXT);
     lv_label_set_text(l, tr(text));
     lv_obj_set_pos(l, 16, 16);
     lv_obj_set_style_text_font(l, TF(USER_16), 0);   /* rows carry playlist names: chain (issue #3) */
@@ -216,7 +219,8 @@ static int pick_refuse_unsure(void){
 static void pick_added_toast(int n, const char *one, const char *fail){
     if(n<0){ ui_toast("Couldn't add - try again"); return; }
     if(g_pick_path[0]){ ui_toast(n ? one : fail); return; }
-    if(n > 0){ char m[40]; snprintf(m, sizeof m, "Added %d songs", n); ui_toast(m); }
+    if(n == 1) ui_toast("Added 1 song");
+    else if(n > 0){ char m[96]; snprintf(m, sizeof m, tr("Added %d songs"), n); ui_toast(m); }
     else ui_toast("Nothing new to add");
 }
 /* duplicate-confirm dialog */
@@ -268,7 +272,14 @@ static void show_dup(long pid){
     lv_label_set_text(t, tr("Already in this playlist"));
     lv_obj_set_style_text_font(t, TF(UI_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
+    /* wraps inside the dialog (one line did not fit in the monospace themes, nor in Japanese), centred in the room
+     * above the first button at y 70 */
+    lv_obj_set_width(t, 220);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_update_layout(t);
+    int th = lv_obj_get_height(t), ty = (70 - th) / 2;
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, ty < 6 ? 6 : ty);
     dlg_btn(g_dup_dlg, 70,  "Add anyway", TC(SURFACE_RAISED), TC(TEXT_PRIMARY), dup_add_cb);
     dlg_btn(g_dup_dlg, 116, "Cancel",     TC(SURFACE_RAISED), TC(TEXT_MUTED), dup_cancel_cb);
 }
@@ -282,10 +293,10 @@ static void pick_add_cb(lv_event_t *e){
 }
 static long g_new_pid;
 static const char *pick_new_save(const char *name){
-    if(!name || !name[0]) return "Enter a name";
-    if(pick_refuse_unsure()) return "Track unknown - try again";
+    if(!name || !name[0]) return N_("Enter a name");
+    if(pick_refuse_unsure()) return N_("Track unknown - try again");
     g_new_pid=mdb_playlist_create(name);
-    if(g_new_pid<=0){ ui_toast("Couldn't create playlist - try again"); return "Try saving again"; }
+    if(g_new_pid<=0){ ui_toast("Couldn't create playlist - try again"); return N_("Try saving again"); }
     return NULL;
 }
 static void pick_newname_done(const char *name){
@@ -304,7 +315,7 @@ static void pick_new_cb(lv_event_t *e){
 static void plpick_reload_read(void){
     if(!g_pick_list) return;
     lv_obj_clean(g_pick_list);
-    menu_row(g_pick_list, LV_SYMBOL_PLUS "  New Playlist", pick_new_cb, NULL);
+    menu_row(g_pick_list, tr_sym(LV_SYMBOL_PLUS, "New Playlist"), pick_new_cb, NULL);
     /* size to the real playlist count (no 64 cap). pick_add_cb takes the id by value, so
      * names/ids are only needed during this build loop -> malloc + free here. */
     int num = mdb_playlist_num();
@@ -362,12 +373,12 @@ static void beam_row(lv_obj_t *list){
     lv_obj_set_pos(g, 14, 19);
     lv_obj_move_to_index(g, 0);
     lv_obj_t *w = lv_obj_get_child(r, 1);   /* the word: a fixed box, so a theme that narrows icon rows (Bauhaus) cannot wrap it */
-    lv_obj_set_x(w, 42); lv_obj_set_width(w, 100); lv_label_set_long_mode(w, LV_LABEL_LONG_DOT);
+    lv_obj_set_x(w, 42); lv_obj_set_width(w, 100); theme_label_one_line(w);
     kit_row_layout(r, KIT_ROW_ICON);
     lv_obj_t *v = lv_label_create(r);
     snprintf(g_beam_shown, sizeof g_beam_shown, "%s", beam_value());
     lv_label_set_text(v, beam_value());
-    lv_label_set_long_mode(v, LV_LABEL_LONG_DOT); lv_obj_set_width(v, 130); lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_width(v, 130); theme_label_one_line(v); lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);   /* a long receiver name wrapped */
     static lv_font_t value_font;
     value_font = *TF(UI_12);
     value_font.fallback = ui_font_cjk(12);
@@ -388,17 +399,22 @@ static void nphub_populate(void){
     theme_title_text(g_hub_header, tr(rx ? "AIRPLAY" : "Options"));
     lv_obj_set_pos(g_hub_list, rx ? 60 : 46, rx ? 108 : 76);
     lv_obj_set_size(g_hub_list, rx ? 240 : 280, rx ? 144 : 250);
-    lv_obj_set_style_text_color(g_hub_header, rx ? theme_preset_color(0, THEME_CLR_ACCENT_PRIMARY) : g_hub_color, 0);
+    const theme_engine_t *engine = theme_engine_active();
+    lv_color_t rx_ink = engine && engine->rx_hub_role != THEME_ENGINE_SCREEN ?
+        theme_engine_ink(engine->rx_hub_role, g_hub_color) : theme_preset_color(0, THEME_CLR_ACCENT_PRIMARY);
+    lv_obj_set_style_text_color(g_hub_header, rx ? rx_ink : g_hub_color, 0);
     if(rx){
         lv_obj_t *row = menu_row(g_hub_list, "Return to Local", hub_local_cb, NULL);
         lv_obj_set_width(row, 240);
         row = menu_row(g_hub_list, "Source", hub_source_cb, NULL);
         lv_obj_set_width(row, 240);
+        screen_nphub_rebuilt(1, 0, "");
         return;
     }
     track_state_t raw, st; ipc_get_state(&raw); playback_display_state(&st, &raw);   /* 15b: the Cast track never gets the book menu */
     int book = st.path[0] && ui_view_is_book(st.path);
     beam_row(g_hub_list);
+    screen_nphub_rebuilt(0, book, beam_on() ? g_beam_shown : "");
     if(book){
         /* navigate, understand the book, then the rest - the order the listener reaches for most first */
         menu_row(g_hub_list, "Chapters",        hub_chapters_cb, NULL);
@@ -545,6 +561,7 @@ void tune_create(lv_obj_t *root){
     g_tune_built = 1;
 
     lv_obj_t *cust = lv_button_create(root);
+    kit_tag_fill(cust, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(cust);
     lv_obj_set_size(cust, 180, 40); lv_obj_align(cust, LV_ALIGN_TOP_MID, 0, 236);
     lv_obj_set_style_radius(cust, 20, 0);

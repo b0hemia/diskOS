@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "config.h"
@@ -15,6 +16,7 @@
 
 LV_FONT_DECLARE(font_weather16)
 static lv_font_t s_appwfont;   /* montserrat_22 + weather-icon fallback */
+static lv_font_t s_appwicons;  /* the weather icons, then the text face's own chain (the language's glyphs) */
 
 /* Weather via wttr.in (auto-geolocates by IP). Fetched on a detached thread so
  * the blocking wget never stalls the UI; the result is picked up on the main
@@ -122,6 +124,14 @@ static int wx_parse_temp(const char *s, int *val, int *unit)
     if (*s) return 0;
     *val = neg ? -n : n;
     return 1;
+}
+
+/* Pure scheduling decision: failures retry even with a last-good reading. Tick
+ * subtraction keeps the existing wrap-safe clock and start-to-start schedule. */
+static int wx_fetch_due(uint32_t now, uint32_t last, int have, int net, uint32_t back)
+{
+    uint32_t interval = net > 0 && back ? back : have ? 600000u : 20000u;
+    return now - last > interval;
 }
 
 /* percent-encode into a URL-safe AND shell-safe form (only [A-Za-z0-9-_.~] + %XX),
@@ -256,8 +266,25 @@ void weather_fetch_async(void)
     weather_start(wifi_connectivity());
 }
 
-/* Main-thread tick: apply a finished fetch, and retry every 20s until the first
- * success (connected failures back off to 10 min), then refresh every 10 min.
+/* Main-thread wake edge: recover an old reading without waiting for retry backoff.
+ * A running fetch or an unapplied success already serves this wake. */
+void weather_wake(void)
+{
+    uint64_t now = wx_now_ms_locked();
+    if (!cfg_get_int("weather_on", 1) || !g_have || !g_upd_at ||
+        now == UINT64_MAX || now < g_upd_at ||
+        now - g_upd_at <= 600000u) return;
+
+    pthread_mutex_lock(&g_wx_mu);
+    int active = g_inflight || (g_wready && !g_wfail);
+    pthread_mutex_unlock(&g_wx_mu);
+    if (!active) g_wwant = 1;
+}
+
+/* Main-thread tick: apply a finished fetch. Connected failures retry after 20s,
+ * 40s, 80s, 160s, 320s, then 10 min, whether or not a reading is cached. Success
+ * resets retries and restores the 10 min interval. Delays count from fetch start;
+ * the 1s poll starts only after the delay, and pauses while the screen is off.
  * Asked refreshes (location change, stale result, reconnect, Settings on) never
  * wait for that backoff. Offline fetches fail without a worker. */
 static void weather_app_refresh(void);   /* fwd */
@@ -272,7 +299,7 @@ void weather_set_enabled(int on)
     if (on) {
         g_wwant = 1; g_wback = 0;
         pthread_mutex_lock(&g_wx_mu);
-        home_set_weather(g_have ? g_wbuf : "Weather unavailable");
+        home_set_weather(g_have ? g_wbuf : tr("Weather unavailable"));
         pthread_mutex_unlock(&g_wx_mu);
     }
     else    { home_set_weather(""); saver_set_weather(""); }
@@ -324,7 +351,7 @@ void weather_poll(lv_timer_t *t)
             if (rr.ok) wx_snap_accept(rr.icon, rr.temp, rr.unit);   /* stamped now, at acceptance */
             home_set_weather(g_wbuf);
             saver_set_weather(g_wbuf);
-        } else if (g_wjobnet > 0 && !g_have) {   /* connected failure: 20s, doubling to 10 min */
+        } else if (g_wjobnet > 0) {   /* connected failure: 20s, doubling to 10 min */
             g_wback = g_wback ? g_wback * 2 : 20000u;
             if (g_wback > 600000u) g_wback = 600000u;
         }
@@ -336,14 +363,13 @@ void weather_poll(lv_timer_t *t)
     }
     /* Keep the glance-to-editor path even before the first usable response.
      * A stale reading still wins after a transient failure; the saver stays quiet. */
-    if (!g_have) home_set_weather("Weather unavailable");
+    if (!g_have) home_set_weather(tr("Weather unavailable"));
     if (g_app_upd) {   /* keep "Updated" current ("5 min ago", clock set later); only redraw on a change */
-        char u[48];
+        char u[96];
         wx_updated_text(u, sizeof u);
         if (strcmp(lv_label_get_text(g_app_upd), u)) lv_label_set_text(g_app_upd, u);
     }
-    uint32_t interval = g_have ? 600000u : net > 0 && g_wback ? g_wback : 20000u;
-    if (!inflight && (g_wwant || lv_tick_get() - g_last > interval)) weather_start(net);
+    if (!inflight && (g_wwant || wx_fetch_due(lv_tick_get(), g_last, g_have, net, g_wback))) weather_start(net);
 }
 
 /* ---- Weather app: set the location used for home + screensaver weather ---- */
@@ -354,12 +380,12 @@ static lv_obj_t *g_app_loc;  /* current location line */
  * so a clock set or corrected after the fetch still shows the right time. */
 static void wx_updated_text(char *out, int cap)
 {
-    if (g_wasked) { snprintf(out, cap, "Updating..."); return; }
+    if (g_wasked) { snprintf(out, cap, "%s", tr("Updating...")); return; }
     uint64_t now = wx_now_ms_locked();
     if (!g_upd_at || now == UINT64_MAX || now < g_upd_at) { out[0] = 0; return; }
-    char when[24];
+    char when[48];
     ui_clock_text_ago(now - g_upd_at, when, sizeof when);
-    snprintf(out, cap, "Updated %s", when);
+    snprintf(out, cap, tr("Updated %s"), when);
 }
 
 static void weather_app_refresh(void)
@@ -373,16 +399,16 @@ static void weather_app_refresh(void)
         wfail = g_wfail;   /* snapshot the guarded flag under the SAME lock (was an unlocked read) */
         pthread_mutex_unlock(&g_wx_mu);
         lv_label_set_text(g_app_w, g_have ? snap
-                                          : (wfail ? "Weather unavailable" : "Fetching..."));
+                                          : tr(wfail ? "Weather unavailable" : "Fetching..."));
     }
     if (g_app_loc) {
         const char *l = cfg_get_str("weather_loc", "");
-        char b[128];
-        snprintf(b, sizeof b, "Location:  %s", (l && l[0]) ? l : "Auto (by IP)");
+        char b[200];
+        snprintf(b, sizeof b, tr("Location:  %s"), (l && l[0]) ? l : tr("Auto (by IP)"));
         lv_label_set_text(g_app_loc, b);
     }
     if (g_app_upd) {
-        char u[48];
+        char u[96];
         wx_updated_text(u, sizeof u);
         lv_label_set_text(g_app_upd, u);
     }
@@ -468,6 +494,7 @@ static void refresh_cb(lv_event_t *e)
 static lv_obj_t *wapp_btn(lv_obj_t *root, const char *label, lv_event_cb_t cb)
 {
     lv_obj_t *b = lv_button_create(root);
+    kit_tag(b, KIT_ROW);
     lv_obj_remove_style_all(b);
     lv_obj_set_size(b, 260, 52);
     lv_obj_set_style_radius(b, 26, 0);
@@ -477,7 +504,8 @@ static lv_obj_t *wapp_btn(lv_obj_t *root, const char *label, lv_event_cb_t cb)
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);
     ui_on(b, cb, LV_EVENT_CLICKED, NULL, "weather.cb", UI_CORE);
     lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, label);
+    kit_tag(l, KIT_ROW_TEXT);
+    lv_label_set_text(l, tr(label));
     lv_obj_set_style_text_font(l, TF(UI_16), 0);
     lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
     lv_obj_center(l);
@@ -504,7 +532,9 @@ void weather_app_create(lv_obj_t *root)
     lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
 
     s_appwfont = *TF(UI_22);
-    s_appwfont.fallback = &font_weather16;
+    s_appwicons = font_weather16;
+    s_appwicons.fallback = s_appwfont.fallback;   /* "Fetching..." is translated: keep the CJK chain */
+    s_appwfont.fallback = &s_appwicons;
     g_app_w = lv_label_create(body);
     lv_obj_set_width(g_app_w, 300);
     lv_obj_set_style_text_align(g_app_w, LV_TEXT_ALIGN_CENTER, 0);

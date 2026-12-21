@@ -12,6 +12,7 @@
  * A 500ms timer rebuilds the body only when the state signature changes, and stops the
  * setup web server whenever we leave the screen. Round-screen-aware header (clear corners). */
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "lastfm.h"
@@ -29,7 +30,7 @@ static lv_obj_t *body_label(const char *txt, const lv_font_t *font, theme_color_
     lv_obj_t *l = lv_label_create(g_body);
     /* its line breaks suit a face that fits them; in a wider face it is wrapped again here, at spaces only, as full
      * lines (no word left alone, and "Last.fm" is never split at its dot as LVGL's own wrap would) */
-    char buf[192]; lv_snprintf(buf, sizeof buf, "%s", txt);
+    char buf[384]; lv_snprintf(buf, sizeof buf, "%s", tr(txt));   /* a catalog key, or text already formatted from one */
     lv_point_t sz; lv_text_get_size(&sz, buf, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     if(sz.x > 250){
         for(char *c = buf; *c; c++) if(*c == '\n') *c = ' ';
@@ -55,6 +56,7 @@ static lv_obj_t *body_label(const char *txt, const lv_font_t *font, theme_color_
 }
 static lv_obj_t *body_button(const char *txt, lv_event_cb_t cb){
     lv_obj_t *b = lv_button_create(g_body);
+    kit_tag_fill(b, KIT_BUTTON, KIT_FILL_OTHER);
     lv_obj_set_height(b, 44); lv_obj_set_width(b, 190);
     lv_obj_set_style_radius(b, 22, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);     /* no LVGL default-theme drop shadow: every other button is flat */
@@ -62,7 +64,7 @@ static lv_obj_t *body_button(const char *txt, lv_event_cb_t cb){
     lv_obj_set_ext_click_area(b, 6);
     ui_on(b, cb, LV_EVENT_CLICKED, NULL, "lastfm_ui.cb", UI_CORE);
     lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, txt);
+    lv_label_set_text(l, tr(txt));
     lv_obj_set_style_text_font(l, TF(UI_18), 0);
     lv_obj_set_style_text_color(l, TC(FIXED_ON_LASTFM), 0);   /* brand red is fixed, so is its text */
     lv_obj_center(l);
@@ -92,7 +94,7 @@ static void rebuild(void){
     int st = lastfm_auth_state();
 
     if(lastfm_connected()){
-        char b[180]; snprintf(b, sizeof b, "Connected as\n%s", lastfm_username());
+        char b[300]; snprintf(b, sizeof b, tr("Connected as\n%s"), lastfm_username());
         body_label(b, TF(UI_20), THEME_CLR_TEXT_PRIMARY);
         /* Scrobbling on/off */
         lv_obj_t *row = lv_obj_create(g_body);
@@ -100,7 +102,7 @@ static void rebuild(void){
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_t *rl = lv_label_create(row);
-        lv_label_set_text(rl, "Scrobbling");
+        lv_label_set_text(rl, tr("Scrobbling"));
         lv_obj_set_style_text_font(rl, TF(UI_18), 0);
         lv_obj_set_style_text_color(rl, TC(TEXT_SECONDARY), 0);
         lv_obj_t *sw = lv_switch_create(row);
@@ -108,7 +110,8 @@ static void rebuild(void){
         lv_obj_set_style_bg_color(sw, TC(FIXED_LASTFM), LV_PART_INDICATOR | LV_STATE_CHECKED);
         ui_on(sw, on_toggle, LV_EVENT_VALUE_CHANGED, NULL, "lastfm_ui.on_toggle.value", UI_CORE);
         int q = lastfm_queue_count();
-        if(q > 0){ char qb[48]; snprintf(qb,sizeof qb,"%d scrobble%s queued", q, q==1?"":"s");
+        if(q > 0){ char qb[96]; if(q == 1) snprintf(qb, sizeof qb, "%s", tr("1 scrobble queued"));
+                   else snprintf(qb, sizeof qb, tr("%d scrobbles queued"), q);
                    body_label(qb, TF(UI_14), THEME_CLR_TEXT_MUTED); }
         body_button("Disconnect", on_disconnect);
     }

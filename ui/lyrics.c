@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "sdio.h"
@@ -9,6 +10,7 @@
 #include "musicdb.h"
 #include "config.h"
 #include "lrc.h"
+#include "disc_touch.h"   /* disc_touch_press_travel: the travel of coalesced samples */
 #define JSMN_HEADER
 #include "jsmn.h"
 #include <stdio.h>
@@ -39,6 +41,24 @@ static int32_t g_scroll_target = -1; /* the scroll position last asked for (-1 =
 static unsigned g_last_pos_seq = 0;
 static long g_pos_base = 0;        /* last reported position (a1 frames arrive about once a second) */
 static uint32_t g_pos_tick = 0;    /* ...and when it arrived, to interpolate between frames */
+/* Tap a timed line to seek to it. A tap is a press and release on the lyrics that never moved more than LY_TAP_SLOP px
+ * from where it began (latched for the whole press, like theme_kit.c's click guard), was not a long press, did not scroll
+ * the list, and seeks the line that was under the finger when it went down. After the seek the tapped line is shown as
+ * current until the player reports a position near it from the same track (or LY_SEEK_HOLD_MS passes), so the old
+ * position cannot pull the highlight back for a moment. */
+#define LY_TAP_SLOP 16             /* the house tap slop: theme_kit.c UI_CLICK_SLOP */
+#define LY_SEEK_HOLD_MS 2500
+static lv_point_t g_tap_at;        /* where the press began */
+static int g_tap_ok;               /* the press began on a timed line and has not moved or scrolled */
+static int g_tap_line;             /* the line under the finger when it went down */
+static uint64_t g_tap_token;       /* ...and the lyrics' track at that moment */
+static unsigned g_tap_generation;
+static long g_seek_ms = -1;        /* the position just sought to (-1 = none) */
+static unsigned g_seek_seq;        /* the position report current when the seek went out */
+static uint32_t g_seek_tick;
+static long g_seek_from_ms;        /* the reported position when the seek went out */
+static uint64_t g_seek_token;      /* the track the seek went to */
+static unsigned g_seek_generation;
 
 /* worker->main handoff guarded by a mutex (volatile gives no cross-thread memory
  * ordering - on the dual-core X2000 the main thread could see g_lready set before the
@@ -262,7 +282,7 @@ static void *lyrics_thread(void *arg)
     }
 
     if(!g_lbuf[0]){
-        snprintf(g_lbuf, sizeof g_lbuf, "No lyrics found.");
+        snprintf(g_lbuf, sizeof g_lbuf, "%s", N_("No lyrics found."));
         g_lkind = 0;
     }
 
@@ -281,7 +301,7 @@ static void show_text(const char *txt, int message);
 /* a status message in the theme's message style (a bare label text change would skip the theme's sticker/plate) */
 static void show_status(const char *txt)
 {
-    if(g_text && strcmp(lv_label_get_text(g_text), txt)) show_text(txt, 1);
+    if(g_text && strcmp(lv_label_get_text(g_text), tr(txt))) show_text(txt, 1);
 }
 /* Claim the single fetch slot and launch a worker with a snapshot of the current
  * request (req + query + path), all read on the main thread before pthread_create. */
@@ -323,7 +343,7 @@ static void show_text(const char *txt, int message)
 {
     g_nll = 0; g_lcur = -2;
     if(g_lines_box){ lv_obj_clean(g_lines_box); lv_obj_add_flag(g_lines_box, LV_OBJ_FLAG_HIDDEN); }
-    if(g_text){ lv_obj_remove_flag(g_text, LV_OBJ_FLAG_HIDDEN); lv_label_set_text(g_text, txt);
+    if(g_text){ lv_obj_remove_flag(g_text, LV_OBJ_FLAG_HIDDEN); lv_label_set_text(g_text, message ? tr(txt) : txt);   /* a message is a catalog key */
         lv_obj_set_style_translate_y(g_text, 0, 0);
         if(message) theme_kit()->empty_state(KIT_EMPTY_LYRICS, g_text);
         else {
@@ -359,7 +379,7 @@ static int show_timed(const char *lrc)
         lv_obj_set_style_text_color(l, TC(TEXT_MUTED), 0);
         lv_label_set_text(l, g_ltext[g_ll[i].text] ? g_ltext + g_ll[i].text : " ");   /* an empty timed line is a pause */
     }
-    g_nll = n; g_lcur = -2; g_holding = 0; g_scroll_target = -1;
+    g_nll = n; g_lcur = -2; g_holding = 0; g_scroll_target = -1; g_seek_ms = -1; g_tap_ok = 0;
     if(g_text) lv_obj_add_flag(g_text, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(g_lines_box, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(g_scroll);
@@ -379,10 +399,23 @@ static long lyrics_position(void)
     if(st.pos_seq != g_last_pos_seq || st.position_ms != g_pos_base){   /* a new report (or a seeded/first one) */
         g_last_pos_seq = st.pos_seq; g_pos_base = st.position_ms; g_pos_tick = now;
     }
-    long est = g_pos_base;
-    if(ui_view_playing()){ uint32_t d = now - g_pos_tick; est += d > 1500 ? 1500 : (long)d; }
-    return est;
+    if(g_seek_ms >= 0){   /* a tapped line: hold it until the player reports a position near it from the same track */
+        int same = playback_source() == PB_SRC_LOCAL && st.have_track &&
+                   !strcmp(st.path, g_path) && st.playback_token == g_seek_token &&
+                   st.player_generation == g_seek_generation;
+        int64_t offset = (int64_t)st.position_ms - g_seek_ms;
+        int arrived = st.pos_seq != g_seek_seq && offset > -1500 && offset < 3000 &&
+                      (st.position_ms != g_seek_from_ms || offset == 0);
+        if(same && !arrived && now - g_seek_tick < LY_SEEK_HOLD_MS)
+            return g_seek_ms;
+        g_seek_ms = -1;
+    }
+    uint32_t elapsed = now - g_pos_tick;
+    return g_pos_base + (ui_view_playing() ? (elapsed > 1500 ? 1500 : (long)elapsed) : 0);
 }
+#ifdef DISKOS_HOST
+long lyrics_host_position(void){ return lyrics_position(); }   /* tests: the position the highlight follows */
+#endif
 
 /* highlight the line at the playback position and keep it in the middle */
 static void lyrics_follow(void)
@@ -404,14 +437,81 @@ static void lyrics_follow(void)
     lv_obj_get_coords(l, &la); lv_obj_get_coords(g_scroll, &sa);
     int32_t y = lv_obj_get_scroll_y(g_scroll) + (la.y1 + la.y2) / 2 - (sa.y1 + sa.y2) / 2;
     if(y < 0) y = 0;
-    if(y != g_scroll_target){ g_scroll_target = y; lv_obj_scroll_to_y(g_scroll, y, LV_ANIM_ON); }
+    if(y != g_scroll_target){ g_scroll_target = y; lv_obj_scroll_to_y(g_scroll, y, screen_anim_on() ? LV_ANIM_ON : LV_ANIM_OFF); }
 }
 
+/* the timed line under screen point y, or -1 (between lines counts for the nearer one: half the row gap each side) */
+static int line_at(int32_t y)
+{
+    int32_t half = lv_obj_get_style_pad_row(g_lines_box, 0) / 2;
+    for(int i = 0; i < g_nll; i++){
+        lv_area_t a; lv_obj_get_coords(lv_obj_get_child(g_lines_box, i), &a);
+        if(y >= a.y1 - half && y <= a.y2 + half) return i;
+    }
+    return -1;
+}
+/* A tap on a timed line: seek there through the identity-checked path, so the seek reaches only the track these
+ * lyrics belong to; a paused song stays paused. Plain lyrics, messages and a beam (Cast) have no seek here. */
+static void lyrics_tap(int idx)
+{
+    if(idx < 0 || idx >= g_nll || !g_lines_box || playback_source() != PB_SRC_LOCAL) return;
+    track_state_t st; ly_state(&st);
+    if(!st.have_track || strcmp(st.path, g_path) || st.playback_token != g_token || st.player_generation != g_generation)
+        return;   /* the lyrics are for another track: lyrics_poll reloads them */
+    long ms = g_ll[idx].ms < 0 ? 0 : g_ll[idx].ms;
+    unsigned seq = st.pos_seq;
+    int rc = ui_output_seek(ms, g_generation, &st);
+    if(rc < 0) ui_toast("Couldn't seek - try again");   /* not sent; IPC_SEND_DEFERRED (the track changed meanwhile) stays quiet */
+    if(rc != 0) return;
+    g_seek_ms = ms; g_seek_seq = seq; g_seek_tick = lv_tick_get();
+    g_seek_from_ms = st.position_ms; g_seek_token = st.playback_token; g_seek_generation = st.player_generation;
+    ui_book_user_seeked(ms);   /* as a Now Playing seek: a pending book resume no longer applies */
+    g_holding = 0; g_scroll_target = -1;   /* bring the tapped line to the middle now */
+    lyrics_follow();
+}
 static void scroll_cb(lv_event_t *e)
 {
-    lv_event_code_t c = lv_event_get_code(e);
-    if(c == LV_EVENT_PRESSED || (c == LV_EVENT_SCROLL_BEGIN && lv_indev_active()))
-        { g_holding = 1; g_hold_until = lv_tick_get() + 4000; }
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *in = lv_indev_active();
+
+    if(code == LV_EVENT_PRESSED || (code == LV_EVENT_SCROLL_BEGIN && in)){
+        g_holding = 1;
+        g_hold_until = lv_tick_get() + 4000;
+    }
+    if(code == LV_EVENT_PRESS_LOST || (code == LV_EVENT_SCROLL_BEGIN && in)){
+        g_tap_ok = 0;
+        return;
+    }
+    if(code == LV_EVENT_PRESSED){
+        g_tap_ok = 0;
+        if(!g_nll || !in || lv_indev_get_type(in) != LV_INDEV_TYPE_POINTER) return;
+        lv_indev_get_point(in, &g_tap_at);
+    #if LV_USE_EVDEV
+        if(disc_touch_press_origin(in, &g_tap_at) &&
+           !lv_obj_hit_test(g_scroll, &g_tap_at)) return;
+    #endif
+        g_tap_line = line_at(g_tap_at.y);
+        g_tap_token = g_token;
+        g_tap_generation = g_generation;
+        g_tap_ok = g_tap_line >= 0;
+        return;
+    }
+    if(!g_tap_ok || !in || lv_indev_get_type(in) != LV_INDEV_TYPE_POINTER) return;
+
+    lv_point_t p;
+    lv_indev_get_point(in, &p);
+    if(LV_ABS(p.x - g_tap_at.x) > LY_TAP_SLOP ||
+       LV_ABS(p.y - g_tap_at.y) > LY_TAP_SLOP)
+        g_tap_ok = 0;
+#if LV_USE_EVDEV
+    if(disc_touch_press_travel(in) > LY_TAP_SLOP) g_tap_ok = 0;
+#endif
+    if(code == LV_EVENT_SHORT_CLICKED){
+        int commit = g_tap_ok && screen_current() == SCR_LYRICS &&
+                     g_tap_token == g_token && g_tap_generation == g_generation;
+        g_tap_ok = 0;
+        if(commit) lyrics_tap(g_tap_line);
+    }
 }
 
 /* Two independent state pieces: g_path/g_req and the local outcome own the
@@ -443,7 +543,7 @@ static void lyrics_query(const track_state_t *st)
 {
     char title[IPC_TITLE_CAPACITY] = "", artist[200] = "";
     int ready = !st->have_track || st->title_ready;
-    if(ready) snprintf(title, sizeof title, "%s", st->title);
+    if(ready) snprintf(title, sizeof title, "%s", ipc_display_title(st));
     snprintf(artist, sizeof artist, "%s", st->artist);
     if(ready && !title[0] && playback_source() == PB_SRC_LOCAL){   /* 15b: the DB "current play" is the LOCAL track, never a Cast track's title */
         mdb_song_t cur; int pm, pl;
@@ -460,7 +560,7 @@ static void lyrics_query(const track_state_t *st)
 void lyrics_open(void)
 {
     track_state_t st; ly_state(&st);
-    int needs_db=playback_source()==PB_SRC_LOCAL && (!st.have_track || st.title_ready) && !st.title[0];
+    int needs_db=playback_source()==PB_SRC_LOCAL && (!st.have_track || st.title_ready) && !ipc_display_title(&st)[0];
     if(needs_db && !mdb_ui_read_begin()){ ui_toast("Library busy - try again"); return; }
     g_req++;   /* path/view request supersedes any in-flight fetch */
     g_local_done = g_local_found = 0;
@@ -489,7 +589,7 @@ static void lyrics_commit_title(const track_state_t *st)
     pthread_mutex_unlock(&g_ly_mu);
     if(waiting || !g_local_done) return;
     if(g_local_found){ g_title_pending=0; return; }
-    int needs_db=playback_source()==PB_SRC_LOCAL && !st->title[0];
+    int needs_db=playback_source()==PB_SRC_LOCAL && !ipc_display_title(st)[0];
     if(needs_db && !mdb_ui_read_begin()) return;
     lyrics_query(st);
     if(needs_db) mdb_ui_read_end();
@@ -573,4 +673,7 @@ void lyrics_create(lv_obj_t *root)
     g_nll = 0; g_lcur = -2;
     lv_obj_add_event_cb(g_scroll, scroll_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(g_scroll, scroll_cb, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(g_scroll, scroll_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(g_scroll, scroll_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_scroll, scroll_cb, LV_EVENT_PRESS_LOST, NULL);
 }

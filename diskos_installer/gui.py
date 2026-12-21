@@ -11,6 +11,7 @@ Architecture:
     window-close is intercepted while flashing.
 """
 
+import errno
 import math
 import os
 import queue
@@ -19,7 +20,7 @@ import sys
 import threading
 import time
 
-from diskos_installer import (__version__, bundle, errors, firmware_catalogue, firmware_download, firmware_resolve,
+from diskos_installer import (__version__, basegate, bundle, errors, firmware_catalogue, firmware_download, firmware_resolve,
                               gui_theme, imagebuild, platform_probe, readiness, service, state, windows_usb)
 from diskos_installer.reporter import QueueReporter
 
@@ -30,7 +31,14 @@ PANEL, WARN, OKC, ERRC = gui_theme.PANEL, gui_theme.WARN, gui_theme.OK, gui_them
 IDLE, RUNNING, CONFIRM, SUCCESS, FAILED = "idle", "running", "confirm", "success", "failed"
 
 # firmware the Disc may run: (catalogue version, dropdown label); the first is preselected
-FW_CHOICES = (("257", "V2.57 (latest)"), ("240", "V2.40"), ("228", "V2.28"), ("209", "V2.09"))
+FW_CHOICES = (("257", "V2.57"), ("273", "V2.73"), ("240", "V2.40"), ("228", "V2.28"), ("209", "V2.09"))
+FW_DEFAULT = "257"
+OTA_VER = "273"                    # "Get firmware" takes its stock image from FiiO's signed OTA set (its ZIP also works)
+OTA_READY = "ota:273"              # _fw_verified marker: the OTA set is downloaded and checked (not a ZIP path)
+FW_HELP_273 = ("Downloads FiiO V2.73 from FiiO. Internet is needed the first time. "
+               "A V2.57 or V2.73 ZIP may also be needed to check recovery.")
+REF_LINE = "Checking recovery needs an official V2.57 or V2.73 ZIP."
+REF_ROW = ("FiiO V2.57 or V2.73 ZIP needed to check recovery", "Press Get V2.57 ZIP or Browse for it.")
 FW_HINT = ("On the Disc: Settings > System > Device Info > Firmware (diskOS), or "
            "Settings > System Settings > About device (stock FiiO).")
 MB = 10 ** 6
@@ -160,6 +168,9 @@ def ota_params(ticked, key_available):
 class App:
     # firmware acquisition state (see "firmware: pick, download, verify"); class defaults so a bare App is safe
     _fw_tok, _fw_ctx, _fw_busy = 0, None, False      # run token: events of older runs are dropped
+    _ref_zip = None                    # V2.57 ZIP the V2.73 recovery check reads (Get firmware / Browse)
+    _restore_saved = False
+    _ref_required = False              # the service asked for the V2.57 ZIP: no launch until one is chosen
     _fw_verified = _fw_filled = _fw_row = _restore_why = None   # verified path, path we filled in, checklist note
     _fw_setting = False
     fw_get = fw_browse = fw_entry = fw_combo = fw_state = None
@@ -481,6 +492,7 @@ class App:
         self._fw_verified = self._fw_filled = None
         self.ota_cb = None
         self.fw_err = None
+        self._restore_saved = self._ref_required = False
         sp, sec = gui_theme.SP, gui_theme.SECTION
         gui_theme.rule(self.cfg).pack(fill="x")
         inner = ttk.Frame(self.cfg, style="Panel.TFrame")
@@ -533,15 +545,10 @@ class App:
             gui_theme.kicker(inner, "Stock firmware").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, sp["m"]))
             ttk.Label(inner, text=msg, style="Panel.TLabel", wraplength=540).grid(
                 row=1, column=0, columnspan=2, sticky="w", pady=(0, sp["m"] if not have else 0))
-            self.restore_fw_var = None          # only the no-saved-image field below sets this
-            if not have:
-                self.restore_fw_var = tk.StringVar()
-                self.restore_fw_var.trace_add("write", lambda *a: self._fw_changed())
-                self._build_fw_section(inner, self.restore_fw_var, 2)
-            else:
-                self.fw_state = ttk.Frame(inner, style="Panel.TFrame")
-                self.fw_state.grid(row=2, column=0, columnspan=2, sticky="we")
-                self._fw_idle()
+            self._restore_saved = have          # the selector stays; an empty path still restores the saved image
+            self.restore_fw_var = tk.StringVar()
+            self.restore_fw_var.trace_add("write", lambda *a: self._fw_changed())
+            self._build_fw_section(inner, self.restore_fw_var, 2)
             inner.columnconfigure(0, weight=1)
         else:  # remove
             driver_note = (WINDOWS_REMOVE_NOTE + " "
@@ -563,7 +570,7 @@ class App:
             row=row, column=0, columnspan=2, sticky="w")
         top = ttk.Frame(inner, style="Panel.TFrame")
         top.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(sp["s"], 0))
-        self.fw_ver_var = tk.StringVar(value=FW_CHOICES[0][1])
+        self.fw_ver_var = tk.StringVar(value=dict(FW_CHOICES)[FW_DEFAULT])
         self.fw_combo = ttk.Combobox(top, textvariable=self.fw_ver_var, state="readonly", width=14,
                                      values=[label for _, label in FW_CHOICES])
         self.fw_combo.pack(side="left")
@@ -585,9 +592,11 @@ class App:
 
     def _fw_version(self):
         label = self.fw_ver_var.get() if self.fw_combo is not None else None
-        return next((v for v, text in FW_CHOICES if text == label), FW_CHOICES[0][0])
+        return next((v for v, text in FW_CHOICES if text == label), FW_DEFAULT)
 
     def _fw_name(self, ver):
+        if ver == OTA_VER:
+            return "FiiO V2.73"
         return firmware_catalogue.CATALOGUE[ver].name
 
     def _fw_show(self, lines=(), buttons=(), bar=None, url=None, row=None):
@@ -628,14 +637,22 @@ class App:
         self._ready_render()
 
     def _fw_idle(self):
-        if self.fw_get is None:            # restore with a saved image: nothing to choose, nothing to download
+        if self.fw_get is None:
             return self._fw_show([("Nothing is downloaded.", "sub")])
         ver = self._fw_version()
+        if ver == OTA_VER:
+            if self._ref_needed():
+                return self._fw_show([(REF_LINE, "text")], self._ref_buttons(), row=REF_ROW)
+            return self._fw_show([(FW_HELP_273, "sub")])
+        if self._restore_saved:            # restore with a saved image: nothing needs downloading
+            return self._fw_show([("Nothing is downloaded.", "sub")])
         pin = firmware_catalogue.CATALOGUE[ver]
         self._fw_show([("Get firmware downloads the official %s firmware (%d MB) and checks it. "
                         "Nothing is sent about your Disc." % (pin.name, round(pin.size / MB)), "sub")])
 
     def _fw_fallbacks(self):
+        if self._fw_version() == OTA_VER:      # no ZIP page or Downloads copy exists for V2.73
+            return [("Retry", self._fw_get_click)]
         return [("Open FiiO download page", self._fw_open_page), ("Check Downloads", self._fw_scan_click)]
 
     def _fw_lock(self, busy):
@@ -658,10 +675,13 @@ class App:
         self._fw_install_ticket = None
         self._fw_lock(False)
 
-    def _fw_begin(self, kind, lines, bar):
+    def _fw_begin(self, kind, lines, bar, ref=False):
+        prior = self._fw_verified
         self._fw_stop()
+        if ref:                            # a V2.57 reference run leaves the V2.73 readiness alone
+            self._fw_verified = prior
         tok = self._fw_tok
-        self._fw_ctx = {"cancel": threading.Event(), "handle": None, "kind": kind}
+        self._fw_ctx = {"cancel": threading.Event(), "handle": None, "kind": kind, "ref": ref}
         self._fw_busy = True
         self._fw_lock(True)
         self._fw_error("")
@@ -700,6 +720,14 @@ class App:
             return None
         if self._fw_busy:
             return (True, "", "")          # a run is under way: no warning row
+        if self._fw_version() == OTA_VER and not self._active_fw_var().get().strip():
+            if self._ref_needed():
+                return (False,) + REF_ROW
+            if self._fw_verified == OTA_READY or self._restore_saved:
+                return (True, "", "")      # restore re-checks/fetches the set itself when the backup is not V2.73
+            if self._fw_row is not None:
+                return (False,) + tuple(self._fw_row)
+            return (False, "%s firmware not downloaded yet" % self._fw_name(OTA_VER), "Press Get firmware.")
         path = self._active_fw_var().get().strip()
         if self._fw_verified and self._fw_verified == path:
             return (True, "", "")
@@ -707,31 +735,97 @@ class App:
             return (False,) + tuple(self._fw_row)
         if path:
             return None                    # typed/browsed but not checked yet: Install checks it first
+        if self._restore_saved:
+            return None                    # no file chosen: the saved image is restored
         return (False, "%s firmware not downloaded yet" % self._fw_name(self._fw_version()), "Press Get firmware.")
 
-    def _fw_get_click(self):
+    def _ota_fetch(self, progress, cancel):
+        """Seam: FiiO's signed V2.73 OTA set into the cache the service reads (resumes, verifies)."""
+        from . import otaset
+        return otaset.fetch(os.path.join(state.state_dir(), "otaset", "ota_v" + otaset.PINS.version),
+                            progress=progress, cancel=cancel)
+
+    def _fw_get_ota(self):
+        from . import otaset
+        total = sum(size for size, _sha in otaset.PINS.files.values())
+        tok, ctx = self._fw_begin("get", [("Downloading %s firmware from FiiO..." % self._fw_name(OTA_VER), "text")],
+                                  ("det", "0 of %d MB - 0%%" % round(total / MB)))
+
+        def run():
+            try:
+                self._ota_fetch(lambda done, tot: self._fw_post(tok, "progress", done=done, total=tot),
+                                ctx["cancel"].is_set)
+                self._fw_post(tok, "verified", path=OTA_READY, how="ota", ver=OTA_VER)
+            except Exception as exc:
+                kind = ("cancel" if getattr(exc, "code", None) == "E268"
+                        else "space" if getattr(exc, "errno", None) == errno.ENOSPC else "other")
+                self._fw_post(tok, "error", kind=kind, ver=OTA_VER, exc=exc, scan=None)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _ref_needed(self):
+        if self._fw_version() == OTA_VER and self._active_fw_var().get().strip():
+            return False                   # the V2.73 ZIP chosen as the firmware is its own recovery reference
+        return self._ref_required and not (self._ref_zip and os.path.isfile(self._ref_zip))
+
+    def _ref_zip_path(self):
+        """The V2.57 (or V2.73) ZIP for the V2.73 recovery check: the one the user got/chose, else the cached one.
+        cached() rehashes the ZIP: call this off the Tk thread."""
+        if self._ref_zip and os.path.isfile(self._ref_zip):
+            return self._ref_zip
+        try:
+            return firmware_catalogue.cached(firmware_catalogue.RECOVERY_REFERENCE, self.run_lock)
+        except Exception:
+            return None
+
+    def _ref_buttons(self):
+        return [("Get V2.57 ZIP", lambda: self._fw_get_click(ref=True)), ("Browse for V2.57 or V2.73 ZIP...", self._pick_ref)]
+
+    def _pick_ref(self):
+        from tkinter import filedialog
         if self._fw_busy:
             return
-        ver = self._fw_version()
+        path = filedialog.askopenfilename(title="Select FiiO V2.57 or V2.73 firmware .zip",
+                                          filetypes=[("Firmware zip", "*.zip"), ("All", "*")])
+        if not path:
+            return
+        tok, ctx = self._fw_begin("manual", [("Checking the file...", "text")], ("ind", ""), ref=True)
+
+        def run():
+            try:
+                ident = self._fr.identify_zip(path, expected=firmware_catalogue.RECOVERY_REFERENCES)
+                self._fw_post(tok, "verified", path=path, how="manual", ver=ident.version, ref=True)
+            except Exception as exc:
+                self._fw_post(tok, "rejected", ver="257", exc=exc, ref=True)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _fw_get_click(self, ref=False):
+        if self._fw_busy:
+            return
+        ref = ref or (self._fw_version() == OTA_VER and self._ref_needed())
+        ver = firmware_catalogue.RECOVERY_REFERENCE if ref else self._fw_version()
+        if ver == OTA_VER:
+            return self._fw_get_ota()
         tok, ctx = self._fw_begin("get", [("Downloading %s firmware from FiiO..." % self._fw_name(ver), "text")],
-                                  ("det", "0 of %d MB - 0%%" % round(firmware_catalogue.CATALOGUE[ver].size / MB)))
+                                  ("det", "0 of %d MB - 0%%" % round(firmware_catalogue.CATALOGUE[ver].size / MB)), ref=ref)
         post = lambda op, kind, done, total: self._fw_post(tok, kind, done=done, total=total)
 
         def run():
             try:
                 res = self._fr.resolve_firmware(ver, self.run_lock, post)
                 if res.kind == "cached":
-                    return self._fw_post(tok, "verified", path=res.path, how="cache", ver=ver)
+                    return self._fw_post(tok, "verified", path=res.path, how="cache", ver=ver, ref=ref)
                 ctx["handle"] = res.handle
                 if ctx["cancel"].is_set():
                     return res.handle.cancel()
-                self._fw_post(tok, "verified", path=res.handle.wait(), how="download", ver=ver)
+                self._fw_post(tok, "verified", path=res.handle.wait(), how="download", ver=ver, ref=ref)
             except Exception as exc:
                 kind = ("tls" if isinstance(exc, firmware_download.TlsError)
                         else "space" if isinstance(exc, (firmware_download.DiskFull, firmware_resolve.InsufficientSpace))
                         else "cancel" if isinstance(exc, firmware_download.Cancelled) else "other")
-                self._fw_post(tok, "error", kind=kind, ver=ver, exc=exc,
-                              scan=self._fw_scan_now(ver, ctx) if kind == "other" else None)
+                scan = self._fw_scan_now(ver, ctx) if kind == "other" else None
+                if ref and scan is not None and scan.kind == "found":    # a verified Downloads copy is the reference
+                    return self._fw_post(tok, "verified", path=scan.path, how="cache", ver=ver, ref=True)
+                self._fw_post(tok, "error", kind=kind, ver=ver, exc=exc, scan=scan, ref=ref)
         threading.Thread(target=run, daemon=True).start()
 
     def _fw_scan_now(self, ver, ctx):
@@ -764,8 +858,13 @@ class App:
 
     def _fw_cancel(self):
         kind = self._fw_ctx["kind"] if self._fw_ctx else "get"
+        ref = bool(self._fw_ctx and self._fw_ctx.get("ref"))
         ver = self._fw_version()
+        prior = self._fw_verified
         self._fw_stop()
+        if ref:
+            self._fw_verified = prior
+            return self._fw_show([("Cancelled.", "text")], self._ref_buttons(), row=REF_ROW)
         if kind == "get":
             self._fw_show([("Firmware download cancelled.", "text")], [("Retry", self._fw_get_click)],
                           row=("%s firmware not downloaded yet" % self._fw_name(ver), "Press Retry or Get firmware."))
@@ -814,13 +913,23 @@ class App:
             self._fw_bar.stop()
         self._fw_lock(False)
         if ev == "verified":
-            self._fw_verified = p["path"]
+            ref = p.get("ref")
+            if ref:
+                self._ref_zip = p["path"]
+            if not ref:                    # a reference ZIP never touches V2.73 readiness
+                self._fw_verified = p["path"]
             name = self._fw_name(ver)
             tail = {"cache": "Saved on this computer from an earlier run - no download needed.",
                     "download": "Downloaded from FiiO and saved on this computer for next time.",
+                    "ota": "Downloaded from FiiO and saved on this computer for next time.",
                     "manual": "Using the file you chose."}[p["how"]]
             self._fw_show([("%s firmware verified." % name, "ok"), (tail, "sub")])
-            if p["how"] != "manual":
+            if ref:
+                self._ready_render()
+            elif p["how"] == "ota":
+                self._fw_set_path("")      # the downloaded set replaces any ZIP path that was in the field
+                self._ready_render()
+            elif p["how"] != "manual":
                 self._fw_set_path(p["path"])
             else:
                 self._ready_render()
@@ -828,9 +937,11 @@ class App:
                 self._fw_install_ticket = (p["tok"], p["path"])
                 self._on_action()
         elif ev == "rejected":
-            self._fw_show([("This file does not match the verified %s download. It cannot be used." % self._fw_name(ver), "err")],
-                          self._fw_fallbacks(), row=("The chosen file is not verified FiiO firmware",
-                                                     "Pick another file, or press Get firmware."))
+            self._fw_show([("This file is not an official FiiO V2.57 or V2.73 ZIP. It cannot be used." if p.get("ref") else
+                            "This file does not match the verified %s download. It cannot be used." % self._fw_name(ver), "err")],
+                          self._ref_buttons() if p.get("ref") else self._fw_fallbacks(),
+                          row=REF_ROW if p.get("ref") else ("The chosen file is not verified FiiO firmware",
+                                                            "Pick another file, or press Get firmware."))
         elif ev == "scan":
             scan = p["scan"]
             if scan is not None and scan.kind == "found":
@@ -842,14 +953,18 @@ class App:
         elif ev == "error":
             self._fw_error_view(ver, p)
         elif ev == "plan":
-            if p["ok"]:
+            if p["ok"] and p.get("version") == OTA_VER:      # a saved V2.73 image: recovery stays on V2.73
+                self.fw_ver_var.set(dict(FW_CHOICES)[OTA_VER])
+                self._fw_dropdown()
+                self._on_action()
+            elif p["ok"]:
                 self._launch(service.do_restore, {"firmware": None})
             else:
                 self._restore_why = p["why"]
                 self._build_config()
                 self._ready_render()
 
-    def _fw_space(self, ver, exc, retry):
+    def _fw_space(self, ver, exc, retry, ref=False):
         where = getattr(exc, "where", None) or state._state_base()
         if isinstance(exc, firmware_resolve.InsufficientSpace):
             shortfall = -(-max(exc.needed - exc.available, 1) // MB)
@@ -858,6 +973,8 @@ class App:
         else:
             text = ("Not enough space to save the firmware in %s. "
                     "Free some space, then retry." % where)
+        if ref:
+            return self._fw_show([(text, "err")], self._ref_buttons(), row=REF_ROW)
         self._fw_show(
             [(text, "err")], [("Retry", retry)],
             row=("%s firmware not downloaded yet" % self._fw_name(ver),
@@ -868,11 +985,22 @@ class App:
 
     def _fw_error_view(self, ver, p):
         exc, kind, name = p["exc"], p["kind"], self._fw_name(ver)
+        if p.get("ref"):                   # V2.57 reference run: keep the recovery buttons
+            if kind == "space":
+                return self._fw_space(ver, exc, self._fw_get_click, ref=True)
+            msg = str(getattr(exc, "message", exc)).rstrip(".")
+            line = ("Cancelled.", "text") if kind == "cancel" else (
+                "Could not download firmware: %s." % (msg[:1].lower() + msg[1:]), "err")
+            return self._fw_show([line], self._ref_buttons(), row=REF_ROW)
         if kind == "cancel":
             return self._fw_cancel_view(ver)
         if kind == "space":
             return self._fw_space(ver, exc, self._fw_get_click)
         row = ("%s firmware not downloaded yet" % name, "Press Get firmware to retry, or Browse for a ZIP.")
+        if ver == OTA_VER:
+            msg = str(getattr(exc, "message", exc)).rstrip(".")
+            return self._fw_show([("Could not download firmware: %s." % (msg[:1].lower() + msg[1:]), "err")],
+                                 self._fw_fallbacks(), row=("%s firmware not downloaded yet" % name, "Press Retry."))
         if kind == "tls":
             return self._fw_show([("Could not verify FiiO's secure connection. Check this computer's date or use the "
                                    "browser download.", "err")], self._fw_fallbacks(), row=row)
@@ -1142,12 +1270,46 @@ class App:
             return False
         return True
 
+    def _ota_gate(self):
+        """V2.73 Install/Restore needs the OTA set fetched first (the service re-checks it) and room to build."""
+        if self._fw_verified != OTA_READY:
+            self._log("Get the V2.73 firmware first.")
+            self._fw_error("Press Get firmware to download V2.73 first.")
+            return False
+        try:
+            self._fr.check_space(OTA_VER)
+        except firmware_resolve.InsufficientSpace as exc:
+            self._fw_space(OTA_VER, exc, self._on_action)
+            return False
+        return True
+
+    def _base_273(self):
+        return {"base": OTA_VER}              # recovery_zip is added off the Tk thread in _launch
+
     def _on_action(self):
         if self.state == RUNNING or self._fw_busy:
             return
         m = self.mode.get()
         params = {}
-        if m == "install":
+        ota = m in ("install", "restore") and self.fw_get is not None and self._fw_version() == OTA_VER
+        zip273 = ota and bool(self._active_fw_var().get().strip())   # FiiO's V2.73 ZIP chosen: the usual ZIP flow
+        ota = ota and not zip273
+        if ota and self._ref_needed():
+            self._fw_show([(REF_LINE, "text")], self._ref_buttons(), row=REF_ROW)
+            return
+        if m == "install" and ota:
+            if not self._ota_gate():
+                return
+            params = {"variant": self.variant.get()}
+            params.update(ota_params(self.ota_var.get(), self.ota_key))
+            params.update(self._base_273())
+            fn = service.do_install
+        elif m == "restore" and ota:
+            if not self._restore_saved and not self._ota_gate():
+                return
+            params = self._base_273()
+            fn = service.do_restore
+        elif m == "install":
             fw = getattr(self, "fw_var", None) and self.fw_var.get().strip()
             if not self._fw_gate(fw):
                 return
@@ -1156,13 +1318,13 @@ class App:
             fn = service.do_install
         elif m == "restore":
             fw = getattr(self, "restore_fw_var", None)       # never the Install page's field
-            if fw is None:                                   # saved image: plan it off the UI thread
+            if self._restore_saved and not fw.get().strip():   # saved image: plan it off the UI thread
                 tok, _ = self._fw_begin("plan", [("Checking the saved stock image...", "text")], None)
 
                 def plan():
                     try:
-                        self._fr.plan_restore(None)
-                        self._fw_post(tok, "plan", ok=True)
+                        plan = self._fr.plan_restore(None)
+                        self._fw_post(tok, "plan", ok=True, version=plan.version)
                     except Exception as exc:
                         why = str(getattr(exc, "message", exc))
                         self._fw_post(tok, "plan", ok=False,
@@ -1176,6 +1338,8 @@ class App:
         else:
             params = {"force": False}
             fn = service.do_remove
+        if zip273:
+            params["base"] = OTA_VER           # the service checks the file is FiiO's V2.73 ZIP and uses it for recovery
         self._launch(fn, params)
 
     def _launch(self, fn, params):
@@ -1194,13 +1358,17 @@ class App:
 
         def run():
             try:
-                r = fn(params, self.reporter, self._worker_confirm)
+                p = params
+                if p.get("base") == OTA_VER and not p.get("firmware"):
+                    p = dict(p, recovery_zip=self._ref_zip_path())
+                r = fn(p, self.reporter, self._worker_confirm)
                 self.q.put(("done", r))
             except Exception as e:  # BuildError/FlashError/etc.
                 # the engine's own fields travel with the text so the result screen can show them apart
                 self.q.put(("failed", {"error": str(e), "code": getattr(e, "code", None),
                                        "message": getattr(e, "message", None),
                                        "action": getattr(e, "action", None),
+                                       "required_firmware": getattr(e, "required_firmware", None),
                                        "pre_launch": bool(getattr(e, "pre_launch", False))}))
 
         self.worker = threading.Thread(target=run, daemon=True)
@@ -1291,11 +1459,14 @@ class App:
         self.status_lbl.config(text="")
         self.elapsed_lbl.config(text="")
         self._toggle_details(False)
+        self._ready_render()
         self._sync_progress()
 
     def _on_destroy(self, event):
-        if event.widget is not self.root:
-            return
+        if event.widget is self.root:
+            self._stop_confirmations()
+
+    def _stop_confirmations(self):
         with self._confirm_lock:
             self._closing = True
             if self._confirm_pending and not self._confirm_event.is_set():
@@ -1320,8 +1491,11 @@ class App:
             with self._confirm_lock:
                 self._confirm_pending = False
 
+    _worker_confirm.recovery_pages = True
+    _worker_confirm.recheck_recovery_pages = True
+
     def _show_confirm_dialog(self, summary):
-        """Only an acknowledged Begin can accept; every dialog failure rejects the request."""
+        """Resolve a confirmation on the main thread. Dialog failures reject the request."""
         with self._confirm_lock:
             if self._closing or not self._confirm_pending or self._confirm_event.is_set():
                 return
@@ -1329,6 +1503,7 @@ class App:
             return
         dlg = ack = None
         destructive = False
+        ack_text = None
         done = [False]
 
         def _resolve(val):
@@ -1336,7 +1511,7 @@ class App:
                 return
             accepted = False
             try:
-                if val and destructive and not ack.get():
+                if val and ack_text and not ack.get():
                     return
                 done[0] = True
                 if val and destructive:
@@ -1381,18 +1556,28 @@ class App:
             import tkinter as tk
             action = summary.get("action", "confirm")
             destructive = action in ("install", "restore-stock")
+            recovery = action in (service.RECOVERY_PAGES_ACTION, service.RECOVERY_RECONNECT_ACTION)
+            button_text = BEGIN_TEXT if destructive else "Proceed"
+            ack_text = ACK_TEXT if destructive else None
+            if recovery:
+                summary, ack_text, button_text = self._recovery_confirm_content(summary)
+                self.flashing = False
+                self._flash_start = self._expect_secs = self._progress = None
+                self._hide_flash_ui()
+                self.phase_lbl.config(text="Nothing was written to the Disc.")
+                self.status_lbl.config(text="")
             scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
             W = int(gui_theme.DIALOG_W * scale)
             dlg = tk.Toplevel(self.root)
             dlg.bind("<Destroy>", lambda e: _resolve(False) if e.widget is dlg else None)
-            dlg.title("Confirm")
+            dlg.title(summary.get("title", "Confirm"))
             gui_theme.style_dialog(dlg)
             dlg.transient(self.root)
             dlg.resizable(False, False)
-            ack = tk.BooleanVar(master=dlg, value=not destructive)
+            ack = tk.BooleanVar(master=dlg, value=not ack_text)
             body = self._build_confirm_summary(dlg, summary, destructive, W, scale)
             ack_cb, cancel, begin = self._build_confirm_actions(
-                body, destructive, ack, W, scale, _resolve, guard)
+                body, ack_text, ack, button_text, _resolve, guard)
 
             def _enter(_e):
                 f = dlg.focus_get()
@@ -1408,14 +1593,58 @@ class App:
             self.root.update_idletasks()
             px, py = self.root.winfo_rootx(), self.root.winfo_rooty()
             pw = self.root.winfo_width()
-            dlg.geometry(f"{W}x{h}+{px + max(0, (pw - W) // 2)}+{py + 110}")
+            x, y = px + max(0, (pw - W) // 2), py + 110
+            if recovery:
+                y = max(0, min(y, dlg.winfo_screenheight() - h))
+            dlg.geometry(f"{W}x{h}+{x}+{y}")
             dlg.grab_set()
             dlg.protocol("WM_DELETE_WINDOW", lambda: _resolve(False))
             dlg.bind("<Escape>", lambda e: _resolve(False))
             dlg.bind("<Return>", guard(_enter))
-            (ack_cb if destructive else begin).focus_force()
+            (ack_cb or begin).focus_force()
         except Exception:
             _resolve(False)
+
+    @staticmethod
+    def _recovery_confirm_content(summary):
+        if summary["action"] == service.RECOVERY_RECONNECT_ACTION:
+            return {
+                "title": "Reconnect the Disc",
+                "rows": [
+                    ("1", "Unplug the Disc and turn it fully off."),
+                    ("2", "Hold Volume Down and connect it by USB again."),
+                    ("Then", "The installer checks the Disc again, then shows the usual Begin flash step "
+                             "(about 20 minutes)."),
+                ],
+                "note": "If the page list changes, nothing is written and the question comes back.",
+            }, None, "Check again"
+
+        pages = summary["pages"]
+        plural = len(pages) > 1
+        page_word = "pages" if plural else "page"
+        page_numbers = ", ".join(str(page) for page in pages)
+        ack_pages = (" " if len(pages) <= 4 else "\n") + page_numbers
+        offsets = ", ".join(f"0x{page * basegate.PAGE:x}" for page in pages)
+        offset_word = "offsets" if plural else "offset"
+        install = summary["operation"] == "installing diskOS"
+        operation = "Installing diskOS" if install else "Restoring stock firmware"
+        next_action = "Install diskOS" if install else "Restore stock firmware"
+        this = "these pages" if plural else "this page"
+        warning = service.recovery_update_warning(pages)
+        return {
+            "title": f"Nothing was written: unreadable recovery {page_word}",
+            "rows": [
+                ("This install" if install else "This restore",
+                 f"{operation} does not touch the recovery area, so it does not put your Disc at more risk."),
+                ("Checked", "Main kernel, recovery kernel and every readable part of the recovery area "
+                            f"match FiiO {summary['version']}."),
+                ("Unreadable", f"Recovery {page_word} {page_numbers} ({offset_word} {offsets}). "
+                               "Your Disc can still play normally."),
+                ("Next", f"{next_action} with only {this} left out of the check. "
+                         "Every check runs again before anything is written."),
+            ],
+            "warning": warning,
+        }, f"I understand. Leave out only recovery {page_word}{ack_pages}.", "Continue"
 
     def _build_confirm_summary(self, dlg, summary, destructive, W, scale):
         """Title, what will happen (rows), and the warning. Returns the body frame."""
@@ -1426,7 +1655,7 @@ class App:
         inner_w = W - 2 * padx
         body = ttk.Frame(dlg)
         body.pack(fill="both", expand=True, padx=padx, pady=pady)
-        text = CONFIRM_TITLE.get(action, action)
+        text = summary.get("title", CONFIRM_TITLE.get(action, action))
         if action == "install" and summary.get("variant"):
             text += f" ({summary['variant']})"
         th.title(body, text, level="title", wrap=inner_w).pack(anchor="w", pady=(0, th.SP["l"]))
@@ -1437,43 +1666,43 @@ class App:
         kv = ttk.Frame(body)
         kv.pack(fill="x")
         n = 0
-        for label, value in rows:
+        for label, value in summary.get("rows", rows):
             if value:
                 th.kicker(kv, label).grid(row=n, column=0, sticky="nw", pady=th.SP["s"])
                 ttk.Label(kv, text=value, wraplength=inner_w - int(th.KV_LABEL_W * scale), justify="left").grid(
                     row=n, column=1, sticky="nw", padx=(th.SP["l"], 0), pady=th.SP["s"])
                 n += 1
         kv.columnconfigure(1, weight=1)
-        if summary.get("consequence"):
-            if destructive:
-                box = th.panel(body, "warn")
-                box.pack(fill="x", pady=(th.SP["l"], 0))
-                th.panel_row(box, head="Warning.", text=summary["consequence"], head_kind="warn",
-                             wrap=inner_w - 2 * th.SP["xs"])
-            else:
-                ttk.Label(body, text=summary["consequence"], wraplength=inner_w, justify="left").pack(
-                    anchor="w", pady=(th.SP["l"], 0))
+        warning = summary.get("warning") or (summary.get("consequence") if destructive else None)
+        if warning:
+            box = th.panel(body, "warn")
+            box.pack(fill="x", pady=(th.SP["l"], 0))
+            th.panel_row(box, head="Warning.", text=warning, head_kind="warn", wrap=inner_w - 2 * th.SP["xs"])
+        note = summary.get("note") or (summary.get("consequence") if not destructive else None)
+        if note:
+            ttk.Label(body, text=note, wraplength=inner_w, justify="left").pack(
+                anchor="w", pady=(th.SP["l"], 0))
         return body
 
-    def _build_confirm_actions(self, body, destructive, ack, W, scale, resolve, guard):
+    def _build_confirm_actions(self, body, ack_text, ack, button_text, resolve, guard):
         """Acknowledgement + Cancel/Begin. Tab order = creation order: acknowledgement, Cancel, Begin."""
         ttk = self.ttk
         th = gui_theme
         ack_cb = None
         begin = None
-        if destructive:
+        if ack_text:
             ack_cb = th.acknowledgement(
-                body, ACK_TEXT, ack, guard(lambda: begin.config(state=("normal" if ack.get() else "disabled"))))
+                body, ack_text, ack, guard(lambda: begin.config(state=("normal" if ack.get() else "disabled"))))
             ack_cb.pack(anchor="w", pady=(th.SP["xl"], 0))
         th.rule(body).pack(fill="x", pady=(th.SP["xl"], th.SECTION))
         row = ttk.Frame(body)
         row.pack(fill="x")
         cancel = ttk.Button(row, text="Cancel", command=lambda: resolve(False))
-        begin = ttk.Button(row, text=(BEGIN_TEXT if destructive else "Proceed"),
+        begin = ttk.Button(row, text=button_text,
                            style="Accent.TButton", command=lambda: resolve(True))
         begin.pack(side="right")
         cancel.pack(side="right", padx=(0, th.SP["l"]))        # Cancel sits left of Begin
-        if destructive:
+        if ack_text:
             begin.config(state="disabled")
         return ack_cb, cancel, begin
 
@@ -1559,6 +1788,15 @@ class App:
             self._log(p["message"])
             self._refresh_state_labels()
         elif kind == "failed":
+            required = p.get("required_firmware")
+            if required == firmware_catalogue.RECOVERY_REFERENCE and self.fw_get is not None and self._fw_version() == OTA_VER:
+                self._ref_required, self._ref_zip = True, None
+                self._fw_show([(REF_LINE, "text")], self._ref_buttons(), row=REF_ROW)
+            elif required and self.mode.get() == "restore":
+                self._restore_why = f"checking recovery requires the official {self._fw_name(required)} ZIP"
+                self._build_config()
+                self.fw_ver_var.set(dict(FW_CHOICES)[required])
+                self._fw_dropdown()
             self._failure_context = "driver" if self._driver_running else None
             self._driver_running = False
             info = {k: v for k, v in p.items() if k != "error"}
@@ -1690,7 +1928,10 @@ class App:
             self.state = SUCCESS
             self.bar.config(mode="determinate", maximum=100, value=100)
             title, body, nxt = SUCCESS_TEXT.get(mode, SUCCESS_TEXT["install"])
-            self._present("ok", "Success", title, body=body, card=("Next step", nxt))
+            if r.get("startup_note"):
+                nxt = f"{nxt}\n\n{r['startup_note']}"
+            self._present("ok", "Success", title, body=body, card=("Next step", nxt),
+                          note=r.get("recovery_note"))
         self._refresh_state_labels()
 
     def _fail(self, msg, info=None):
@@ -1773,8 +2014,13 @@ def main(run_lock=None):
         return 2
     try:
         root = tk.Tk()
-        App(root, run_lock)
-        root.mainloop()
+        app = App(root, run_lock)
+        try:
+            root.mainloop()
+        finally:
+            app._stop_confirmations()
+            if app.worker is not None:
+                app.worker.join()
         return 0
     except Exception as e:
         if getattr(sys.stderr, "_diskos_log", False):

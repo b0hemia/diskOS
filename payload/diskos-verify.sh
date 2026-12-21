@@ -101,8 +101,24 @@ _is_hex64() { case "$1" in *[!0-9a-f]*) return 1;; esac; [ "${#1}" = 64 ]; }
 _is_uint()  { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "${#1}" -le 18 ]; }
 _sha256() { _v=$(sha256sum "$1" 2>/dev/null) || incomplete "cannot hash: $1"; printf '%s' "${_v%% *}"; }
 
-# _verify_sig <pubkey.pem> <sig> <signed_file>: 0 iff openssl asserts a valid P-256/SHA-256 sig.
-# Success depends only on exit status; diagnostics classify failures conservatively.
+# _p256_pub <pubkey.pem>: 0 iff the PEM holds an ECDSA P-256 public key (named curve, uncompressed point).
+# openssl parses the key and writes it back canonically: one PEM block of the DER SubjectPublicKeyInfo in
+# 64-column base64. Its first 36 base64 characters are exactly the 27 DER bytes
+#   30 59 | 30 13 06 07 2a8648ce3d0201 06 08 2a8648ce3d030107 | 03 42 00 04
+# (89-byte SEQUENCE, id-ecPublicKey, prime256v1, 66-byte BIT STRING, uncompressed point), and 177 characters
+# in all is exactly that 91-byte DER. Any other algorithm, curve or point encoding fails. A key openssl cannot
+# load at all stays a RETRY, as it was before this check (dgst could not load it either).
+_P256_PEM='-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE'
+_p256_pub() {
+    _pk=$("$OPENSSL" pkey -pubin -in "$1" -pubout 2>/dev/null) || incomplete "key check could not complete: $1"
+    case "$_pk" in "$_P256_PEM"*) ;; *) return 1 ;; esac
+    [ "${#_pk}" = 177 ]
+}
+
+# _verify_sig <pubkey.pem> <sig> <signed_file>: 0 iff openssl asserts a valid SHA-256 sig. The caller has
+# already checked the key with _p256_pub. Success depends only on exit status; diagnostics classify failures
+# conservatively.
 _verify_sig() {
     if _sigout=$("$OPENSSL" dgst -sha256 -verify "$1" -signature "$2" "$3" 2>/dev/null); then
         return 0
@@ -132,6 +148,7 @@ MAN="$BDIR/update.manifest"; MAN_SIG="$BDIR/update.manifest.sig"
 _sane_text "$AUTHZ" "$MAXBYTES"; _sane_file "$AUTHZ_SIG" 4096; _sane_file "$LEAFPUB" 4096
 _magic=$(_first "$AUTHZ") || exit $?
 [ "$_magic" = "diskos-keyauthz-v1" ] || reject "authz: bad magic"
+_p256_pub "$ROOTPUB" || reject "authz: root key is not ECDSA P-256"
 _verify_sig "$ROOTPUB" "$AUTHZ_SIG" "$AUTHZ" || reject "authz: root signature invalid"
 _check_schema "$AUTHZ" "keyid keyepoch role pubkey_sha256"
 KEYEPOCH=$(_field "$AUTHZ" keyepoch) || exit $?; _is_uint "$KEYEPOCH" || reject "authz: bad keyepoch"
@@ -146,6 +163,7 @@ _hash=$(_sha256 "$LEAFPUB") || exit $?
 _sane_text "$MAN" "$MAXBYTES"; _sane_file "$MAN_SIG" 4096
 _magic=$(_first "$MAN") || exit $?
 [ "$_magic" = "diskos-update-v1" ] || reject "manifest: bad magic"
+_p256_pub "$LEAFPUB" || reject "manifest: leaf key is not ECDSA P-256"
 _verify_sig "$LEAFPUB" "$MAN_SIG" "$MAN" || reject "manifest: leaf signature invalid"
 _check_schema "$MAN" "component epoch version size sha256 channel"
 COMPONENT=$(_field "$MAN" component) || exit $?; [ "$COMPONENT" = "mq_ui" ] || reject "manifest: component '$COMPONENT' != mq_ui"

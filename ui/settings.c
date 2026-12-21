@@ -1,8 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
+#include "touch_scroll.h"
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
+#include "theme_engine.h"
+#include "theme_selection.h"
+#include "theme_preview.h"
+#include "ui_dialog.h"
 #include "config.h"
 #include "anim.h"
 #include "musicdb.h"
@@ -20,7 +25,6 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <sys/wait.h>
-#include <sys/reboot.h>
 #include "sdio.h"
 #include "art.h"
 #include "scanner.h"
@@ -67,19 +71,6 @@ static void kill_and_reap(pid_t p){
     if(!g_rst_reaper) g_rst_reaper = lv_timer_create(rst_reaper_cb, 1000, NULL);
 }
 
-/* Run a shell command as a bounded child in its OWN process group, and NEVER blocking-reap it: a child
- * stuck in kernel I/O must not be able to hold the UI thread - or a restart - even for a moment. */
-static void bounded_detached(const char *cmd, int ms){
-    pid_t p = fork();
-    if(p == 0){ setsid(); execl("/bin/sh", "sh", "-c", cmd, (char*)NULL); _exit(127); }
-    if(p <= 0) return;
-    for(int i = 0; i < ms/100; i++){
-        if(waitpid(p, NULL, WNOHANG) == p) return;
-        usleep(100000);
-    }
-    kill_and_reap(p);
-}
-
 /* ---- setting model ------------------------------------------------------ */
 typedef enum { ST_TOGGLE, ST_SLIDER, ST_CYCLER, ST_READONLY, ST_ACTION, ST_CHOICE } st_type_t;   /* CHOICE: pick from a list */
 
@@ -113,33 +104,38 @@ void ui_set_track_display(int on);               /* 064d where the player has it
 void ui_set_output(int spdif);
 void ui_set_dac_filter(int idx);
 void ui_set_gapless(int on);
-void ui_set_memory(int mode);
+int  ui_set_memory(int mode);
 void ui_set_maxvol(int v);
 void ui_set_balance(int v);
 
 static void apply_open_colorpick(int v){ (void)v; colorpick_open(); }   /* seed sliders from cfg + open */
 static void apply_debug_mode(int v){ (void)v; debug_open(); }           /* Settings -> Device -> Debug Mode */
 static void apply_artcache(int v){ ui_set_prewarm_mode(v); }   /* every mode preloads album covers; the mode picks the per-track sweep */
-void ui_sd_quiesce_begin(void); int ui_sd_quiesce_drained(void); void ui_sd_quiesce_end(void);   /* main.c: Restart card drain */
 
 static void apply_swipe(int v){ ui_apply_swipe_thresh(v); }   /* live; persisted on slider release */
 static void apply_anim(int v){ screen_set_anim(v); }
 static void apply_weather(int v){ weather_set_enabled(v); }
-static void apply_mode(int v){ if(ui_book_active()) return; ui_set_workmode(v); }   /* an active book stays in Single; cfg still updates for later music */
 static void apply_eq(int v){ ui_eq_select(v); }   /* central: also records eq_last so the drawer A/B stays in sync */
 /* audio cluster: v<0 = "System default" (unmanaged) -> ui_set_* no-ops, leaving the player's
  * own state untouched. A real value sends the live command; persistence is via cfg + the
  * player-ready re-apply in main.c (ui_reapply_audio). */
 static void apply_dre(int v){ ui_set_dre(v); }
-static void apply_replay_gain(int v){ ui_set_replay_gain(v); }
 static void apply_gain(int v){ ui_set_gain(v); }
 static void apply_dac_filter(int v){ ui_set_dac_filter(v); }
 static void apply_gapless(int v){ ui_set_gapless(v); }
 #ifdef DISKOS_TEST_OUTPUTS
 static void apply_spdif(int v){ ui_set_output(v); }   /* SPDIF: stock toggle form: pause -> silent -> 0666 -> 0657 8 -> resume (modes.c); the toggle then mirrors the real route */
 #endif
-static void apply_memory(int v){ ui_set_memory(v); }
-static void apply_maxvol(int v){ ui_set_maxvol(v); }
+/* A drag edits Max Volume live: the value is written (deferred, flushed on release) BEFORE 0711, so the dial reads the
+ * limit being set, then a higher local level is lowered to it (ui_volume_fit_cap). */
+static void apply_maxvol(int v){
+    if(cfg_set_int_deferred("max_vol", v) != 0){
+        ui_toast("Could not save");
+        return;
+    }
+    ui_set_maxvol(v);
+    ui_volume_fit_cap(v);
+}
 static void apply_balance(int v){ ui_set_balance(v); }
 static void apply_time(int v){ (void)v; ui_clock_refresh(); }
 static void apply_sleep(int idx){
@@ -151,6 +147,7 @@ static void apply_np_style(int v){ ui_set_np_style(v); }
  * saved the new value; if the reload is refused (a library scan is running) the old value goes back, and the detail
  * view is rebuilt after this event finishes (it cannot be deleted from inside its own switch/button callback). */
 static int g_set_prev;                                  /* the value set_val replaced */
+static int g_set_prev_present;                          /* and whether its key was saved at all */
 static void detail_refresh_async(void *u){
     (void)u;
     if(screen_current() == SCR_SETLIST) settings_row_values_refresh();
@@ -164,7 +161,6 @@ static void theme_reload_or_revert(const char *key){
 }
 static void apply_appearance(int v){ (void)v; theme_reload_or_revert("theme_variant"); }
 static void apply_outdoor(int v){ (void)v; theme_reload_or_revert("outdoor"); }
-static void apply_theme_preset(int v){ (void)v; theme_reload_or_revert("theme_preset"); }
 /* Font Size and Language change every screen's text: like a theme change, the UI re-launches and re-reads them */
 static void apply_font_size(int v){ (void)v; theme_reload_or_revert("font_size"); }
 static void apply_language(int v){ (void)v; theme_reload_or_revert("language"); }
@@ -340,15 +336,18 @@ static void apply_timezone(int v){
 }
 static void apply_import_m3u(int v){ (void)v;
     int n = mdb_import_m3u_sd("/tmp/sdcard");   /* every folder on the card (bounded walk), like stock V2.57 */
-    char b[48];
-    if(n < 0) snprintf(b, sizeof b, "Couldn't import - try again");
-    else if(n == 0) snprintf(b, sizeof b, "No new playlists found");
-    else       snprintf(b, sizeof b, "Imported %d playlist%s", n, n==1 ? "" : "s");
+    char b[128];
+    if(n < 0) snprintf(b, sizeof b, "%s", tr("Couldn't import - try again"));
+    else if(n == 0) snprintf(b, sizeof b, "%s", tr("No new playlists found"));
+    else if(n == 1) snprintf(b, sizeof b, "%s", tr("Imported 1 playlist"));
+    else       snprintf(b, sizeof b, tr("Imported %d playlists"), n);
     ui_toast(b);
 }
 static void apply_wifi(int v){ (void)v; wifi_open(); }   /* opens SCR_WIFI */
 static void apply_bluetooth_name(int v){ (void)v; dnui_open(1); }
 static void apply_bt(int v){ (void)v; bt_open(); }       /* opens SCR_BT */
+static void radio_bt_set(int on){ bt_power_set(on); }
+static int radio_wifi_toggle(void){ return wifi_power_pending() ? -1 : wifi_toggle(); }
 /* Network radio rows (owner 2026-10-22): the Wi-Fi and Bluetooth rows carry the radio's power switch. The row only
  * calls the page's own power path (wifi.c / bt.c), so saved intent, reconciliation, boot restore and pending states
  * stay in one place. The row shows what the page's switch shows. */
@@ -357,10 +356,11 @@ typedef struct {
     int  (*shown)(void);    /* the page switch's state source */
     int  (*pending)(void);  /* a start from the power path is still settling */
     void (*power)(int on);  /* the page switch's power path */
+    int  (*toggle)(void);   /* guarded switch tap */
 } radio_row_t;
 static const radio_row_t RADIO_ROWS[] = {
-    { apply_wifi, wifi_control_on, wifi_power_pending, wifi_power_set },
-    { apply_bt,   bt_control_on,   bt_power_pending,   bt_power_set },
+    { apply_wifi, wifi_control_on, wifi_power_pending, wifi_power_set, radio_wifi_toggle },
+    { apply_bt,   bt_control_on,   bt_power_pending,   radio_bt_set,    bt_toggle },
 };
 static const radio_row_t *radio_row(const void *apply){
     for(unsigned i = 0; i < sizeof RADIO_ROWS / sizeof RADIO_ROWS[0]; i++)
@@ -388,7 +388,7 @@ static void apply_qsconfig(int v){ (void)v; screen_show(SCR_QSCONFIG); }  /* ope
  * after the boot watchdog was already disarmed. Done natively now - create/remove the flag and fsync only
  * the directory holding it, which is what actually makes the choice durable - with no shell and no
  * global sync. Failure is reported rather than silently diverging from the shown setting. */
-static void apply_boot_default(int v){
+static int write_boot_default(int v){
     const char *flag = "/usr/data/boot_default_stock";
     /* The whole persistence operation runs in a BOUNDED child, pathname operations included. fsync is
      * the obvious blocker, but open() and unlink() on a stalled device block too, and this is the screen
@@ -398,7 +398,7 @@ static void apply_boot_default(int v){
 
     /* A child that times out is killed and collected by the shared reaper (kill_and_reap), never waited on. Make
      * sure it can be parked BEFORE forking: with every slot held by a stuck child, refuse rather than start another. */
-    if(rst_reap_free() < 1){ ui_toast("Couldn't change boot UI"); return; }
+    if(rst_reap_free() < 1) return -1;
 
     int ok = 0;
     pid_t p = fork();
@@ -467,127 +467,117 @@ static void apply_boot_default(int v){
         }
         if(p > 0) kill_and_reap(p);   /* timed out: kill it (group + pid) and have it collected, never blocking */
     }
-    if(!ok) ui_toast("Couldn't change boot UI");
+    return ok ? 0 : -1;
+}
+static void apply_boot_default(int v){
+    if(write_boot_default(v) != 0){
+        /* The flag may have changed before its directory sync failed. */
+        (void)write_boot_default(g_set_prev);
+        ui_toast("Couldn't change boot UI");
+        return;
+    }
+
+    int prior_error = cfg_save_error_pending();
+    cfg_begin();
+    int bad = cfg_set_int_deferred("boot_default", v);
+    int rc = cfg_commit();
+
+    if(bad || rc != 0){
+        if(!prior_error) (void)cfg_take_save_error();
+        if(!bad && rc == -2){
+            ui_toast("Saved - not confirmed yet");
+        } else {
+            (void)write_boot_default(g_set_prev);
+            ui_toast("Couldn't change boot UI");
+        }
+    }
+}
+/* A refused player operation puts the saved value back, so the list picker keeps the old choice ticked and stays.
+ * An active book stays in Single; the saved Play Mode still updates for later music. */
+static void restore_player_setting(const char *key){
+    if(g_set_prev_present) cfg_set_int(key, g_set_prev);
+    else cfg_unset(key);
+}
+
+static void apply_memory(int v){
+    if(ui_set_memory(v) != 0) restore_player_setting("memory_play");
+}
+
+static void apply_replay_gain(int v){
+    if(ui_set_replay_gain(v) != 0) restore_player_setting("replay_gain");
+}
+
+static void apply_mode(int v){
+    if(!ui_book_active() && ui_apply_saved_workmode(v) != 0)
+        restore_player_setting("work_mode");
 }
 
 static lv_obj_t *g_boot_modal;
 static void boot_modal_close(void){ if(g_boot_modal){ lv_obj_delete_async(g_boot_modal); g_boot_modal = NULL; } }
-static lv_timer_t *g_rst_timer;
-static void boot_cancel_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED && !g_rst_timer) boot_modal_close(); }   /* no cancel once a restart is under way */
-/* Restart: only reboots once every admitted SD writer has finished AND a full `sync` has SUCCEEDED; otherwise it
- * refuses, reopens card access and says so. (v1.1.3 withheld it: it gave the flush 2 s, then rebooted regardless.)
- * Runs as a timer state machine, so the UI never blocks while it waits. */
-#define RESTART_WRITERS_MS 10000   /* admitted writers must drain within this */
-#define RESTART_SYNC_MS    15000   /* and the flush must complete within this */
-static int         g_rst_phase;    /* 0 = waiting for writers, 1 = waiting for sync */
-static uint32_t    g_rst_t0;
-static pid_t       g_rst_sync, g_rst_clock;
-static pid_t spawn_detached(const char *cmd){
-    pid_t p = fork();
-    if(p == 0){ setsid(); execl("/bin/sh", "sh", "-c", cmd, (char*)NULL); _exit(127); }
-    return p;
-}
-static void stop_child(pid_t *p){ kill_and_reap(*p); *p = 0; }
-static void restart_fail(const char *why){
-    stop_child(&g_rst_sync); stop_child(&g_rst_clock);
-    if(g_rst_timer){ lv_timer_delete(g_rst_timer); g_rst_timer = NULL; }
-    ui_sd_quiesce_end();           /* reopen card access (readers + writers) if the card is still local */
-    boot_modal_close();
-    ui_toast(why);
-}
-static void restart_tick(lv_timer_t *t){
-    (void)t;
-    rst_reap_sweep();
-    if(g_rst_phase == 0){
-        if(ui_sd_quiesce_drained()){                           /* every admitted reader AND writer has finished */
-            g_rst_sync = spawn_detached("sync");
-            if(g_rst_sync <= 0){ g_rst_sync = 0; restart_fail("Couldn't restart - try again"); return; }
-            g_rst_phase = 1; g_rst_t0 = lv_tick_get();
-        } else if(lv_tick_elaps(g_rst_t0) >= RESTART_WRITERS_MS){
-            restart_fail("Couldn't restart - card busy, try again");
-        }
-        return;
-    }
-    int st = 0;
-    pid_t w = waitpid(g_rst_sync, &st, WNOHANG);
-    if(w == g_rst_sync){
-        g_rst_sync = 0;
-        if(!WIFEXITED(st) || WEXITSTATUS(st) != 0){ restart_fail("Couldn't restart - card flush failed"); return; }
-        stop_child(&g_rst_clock);   /* the RTC save had the whole wait; a still-running one is stuck */
-        reboot(RB_AUTOBOOT);        /* direct syscall: no shell, no PATH, no binary on disk */
-        bounded_detached("reboot", 5000);   /* only reached if the syscall was refused */
-        restart_fail("Couldn't restart - try again");
-        return;
-    }
-    if(lv_tick_elaps(g_rst_t0) >= RESTART_SYNC_MS) restart_fail("Couldn't restart - card busy, try again");
-}
+static void boot_cancel_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) boot_modal_close(); }
 static void boot_confirm_cb(lv_event_t *e){
-    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
-    if(g_rst_timer) return;                         /* already restarting */
-    if(rst_reap_free() < 3){ ui_toast("Couldn't restart - try again"); return; }   /* sync + clock + reboot fallback */
-    /* Stop our own SD work: closing admission alone is not enough - a scan holds one lease for its whole walk and
-     * the prewarm decoder is non-cancellable, so both are stopped explicitly. Then wait for the rest to drain. */
-    ui_sd_quiesce_begin();          /* closes sd_io leases AND sd_write_begin writers; storage_tick won't reopen them */
-    scanner_abort();
-    art_kill_all();
-    /* Save the (NTP-corrected) clock to the RTC alongside - the periodic save runs only every 5 min and the stock
-     * player saves the RTC only on ITS power-off path. Best effort, its own process group, never waited on. */
-    g_rst_clock = spawn_detached("hwclock -w 2>/dev/null");
-    if(g_rst_clock < 0) g_rst_clock = 0;
-    g_rst_phase = 0; g_rst_t0 = lv_tick_get();
-    g_rst_timer = lv_timer_create(restart_tick, 100, NULL);
-    if(!g_rst_timer){ restart_fail("Couldn't restart - try again"); return; }
-    ui_toast("Restarting...");
-}
-static void boot_modal_pill(lv_obj_t *card, int x, const char *txt, theme_color_role_t col, lv_event_cb_t cb){
-    lv_obj_t *b = lv_button_create(card);
-    lv_obj_remove_style_all(b);
-    lv_obj_set_size(b, 108, 42); lv_obj_align(b, LV_ALIGN_BOTTOM_MID, x, -16);
-    lv_obj_set_ext_click_area(b, 4);   /* 42px pill -> ~50px touch target */
-    lv_obj_set_style_radius(b, 12, 0);
-    lv_obj_set_style_bg_color(b, TC(SURFACE_RAISED), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    ui_on(b, cb, LV_EVENT_CLICKED, NULL, "settings.cb", UI_CORE);
-    lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, txt);
-    lv_obj_set_style_text_font(l, TF(UI_16), 0);
-    lv_obj_set_style_text_color(l, theme_color(col), 0);
-    lv_obj_center(l);
+    if(lv_event_get_code(e) != LV_EVENT_CLICKED || !g_boot_modal) return;
+    boot_modal_close();
+    (void)power_restart_request();
 }
 static const char *g_restart_note;   /* one-shot subtitle for the next restart modal (settings_restart_prompt) */
 static void apply_restart(int v){ (void)v;
     boot_modal_close();
-    g_boot_modal = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(g_boot_modal);
-    lv_obj_set_size(g_boot_modal, 360, 360); lv_obj_center(g_boot_modal);
-    lv_obj_set_style_bg_color(g_boot_modal, TC(SCRIM), 0);
-    lv_obj_set_style_bg_opa(g_boot_modal, LV_OPA_70, 0);
-    lv_obj_clear_flag(g_boot_modal, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(g_boot_modal, LV_OBJ_FLAG_CLICKABLE);                       /* absorb taps */
+    /* the shared dialog shell, as every other confirmation: as tall as its text, and a toast still showing (the
+     * reset result says the same words) is dismissed instead of lingering behind the scrim */
+    ui_dialog_cfg_t cfg = { .width = 296, .margin = 4, .scrim = 1, .actions = 1, .fit_width = 1 };
+    ui_dialog_t d = ui_dialog_create(lv_layer_top(), &cfg);
+    g_boot_modal = d.scrim;
     ui_on(g_boot_modal, boot_cancel_cb, LV_EVENT_CLICKED, NULL, "settings.boot_cancel", UI_CORE);  /* tap outside = cancel */
-    lv_obj_t *card = lv_obj_create(g_boot_modal);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 280, 184); lv_obj_center(card);
-    lv_obj_set_style_radius(card, 18, 0);
-    lv_obj_set_style_bg_color(card, TC(SURFACE), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *t = lv_label_create(card);
-    lv_label_set_text(t, "Restart now?");
+    lv_obj_t *t = ui_dialog_label(&d, tr("Restart now?"));
     lv_obj_set_style_text_font(t, TF(UI_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 22);
-    lv_obj_t *s = lv_label_create(card);
-    lv_label_set_text(s, g_restart_note ? g_restart_note : "Boots your default UI. Hold Vol-Up at power-on for the other one.");
+    lv_obj_t *s = ui_dialog_label(&d, g_restart_note ? g_restart_note : tr("Boots your default UI. Hold Vol-Up at power-on for the other one."));   /* a note comes translated */
     g_restart_note = NULL;
-    lv_label_set_long_mode(s, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(s, 236);
-    lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s, TF(UI_14), 0);
     lv_obj_set_style_text_color(s, TC(TEXT_MUTED), 0);
-    lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 50);
-    boot_modal_pill(card, -58, "Cancel",  THEME_CLR_TEXT_SECONDARY, boot_cancel_cb);
-    boot_modal_pill(card,  58, "Restart", THEME_CLR_ACCENT_EMPHASIS, boot_confirm_cb);
+    ui_dialog_button(&d, tr("Cancel"),  THEME_CLR_TEXT_SECONDARY, boot_cancel_cb, "settings.cb");
+    ui_dialog_button(&d, tr("Restart"), THEME_CLR_ACCENT_EMPHASIS, boot_confirm_cb, "settings.cb");
+    ui_dialog_finalize(&d);
+}
+/* Shut down: a confirmation on the shared dialog shell, then the one SD-safe power-off sequence the sleep timer and idle
+ * power-off use (power_shutdown_request: close the card, drain, a `sync` that must succeed, then the player's own
+ * power-off, with the closing animation). A refusal (not this firmware, a failed earlier shutdown) says so in a toast;
+ * a sequence that fails later reopens the card and cancels the animation inside that shared path, exactly as for the
+ * sleep timer. Nothing here retries. */
+static lv_obj_t *g_off_modal;
+/* also called by every shutdown the shared path accepts (power.c real_quiesce_begin), so a sleep-timer or idle shutdown
+ * that starts while this confirmation is open takes it down too: it can never sit behind the closing animation or come
+ * back after a failed sync */
+void settings_shutdown_prompt_dismiss(void)
+{
+    lv_obj_t *scrim = g_off_modal;
+    if(!scrim) return;
+    g_off_modal = NULL;
+    lv_obj_add_flag(scrim, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_delete_async(scrim);
+}
+static void off_cancel_cb(lv_event_t *e){ if(lv_event_get_code(e) == LV_EVENT_CLICKED) settings_shutdown_prompt_dismiss(); }
+static void off_confirm_cb(lv_event_t *e){
+    if(lv_event_get_code(e) != LV_EVENT_CLICKED || !g_off_modal) return;
+    settings_shutdown_prompt_dismiss();
+    (void)power_shutdown_request();
+}
+static void apply_shutdown(int v){ (void)v;
+    if(!power_supported()){ ui_toast(tr("Not available on this firmware")); return; }
+    if(power_shutdown_phase() == PW_PROTECTED){ ui_toast(tr("Shutdown didn't complete - restart the Disc to use the card")); return; }
+    if(power_shutdown_phase() != PW_OFF) return;   /* already shutting down: nothing to confirm */
+    settings_shutdown_prompt_dismiss();
+    ui_dialog_cfg_t cfg = { .width = 296, .margin = 4, .scrim = 1, .actions = 1, .fit_width = 1 };
+    ui_dialog_t d = ui_dialog_create(lv_layer_top(), &cfg);
+    g_off_modal = d.scrim;
+    ui_on(g_off_modal, off_cancel_cb, LV_EVENT_CLICKED, NULL, "settings.off_cancel", UI_CORE);   /* tap outside = cancel */
+    lv_obj_t *t = ui_dialog_label(&d, tr("Shut down"));
+    lv_obj_set_style_text_font(t, TF(UI_16), 0);
+    lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
+    ui_dialog_button(&d, tr("Cancel"), THEME_CLR_TEXT_SECONDARY, off_cancel_cb, "settings.off_cancel");
+    ui_dialog_button(&d, tr("Turn off now"), THEME_CLR_ACCENT_EMPHASIS, off_confirm_cb, "settings.off_confirm");
+    ui_dialog_finalize(&d);
 }
 /* write the backlight sysfs only (no config change) - used for transient dimming.
  * v==0 fully powers the panel backlight DOWN: writing brightness 0 alone leaves the
@@ -655,7 +645,8 @@ void settings_apply_startup(int restore_brightness){
     power_startup_mirror();        /* the player's own Idle poweroff / Charging optimization values */
     controls_startup_mirror();     /* the player's Screen rotation and volume-key actions */
     cfg_set_int("sleep_idx", 0);   /* never auto-arm a sleep timer across reboots */
-    apply_boot_default(cfg_get_int("boot_default", 0));  /* keep the boot-hook flag in sync */
+    if(write_boot_default(cfg_get_int("boot_default", 0)) != 0)   /* keep the boot-hook flag in sync */
+        ui_toast("Couldn't change boot UI");
     ui_set_accent_config(cfg_get_int("accent_mode", 0), cfg_get_int("accent_color", 0xF23260));
     ui_set_prewarm_mode(cfg_get_int("artcache", 0));     /* default "Covers only". Mode only: the boot album walk
                                                           * starts later, behind the SD-features gate (main.c) */
@@ -688,7 +679,7 @@ static const char *const OPT_SLEEP_ACT[] = { "Pause","Shut down" };
 static const char *const OPT_IDLE_OFF[POWER_IDLE_N] = { "Off","5 min","10 min","30 min","60 min","90 min","120 min" };
 static const char *const OPT_POWER[] = { "Off","30 sec","1 min","2 min","5 min" };  /* idx->TMAP secs in main.c */
 static const char *const OPT_NPSTYLE[] = { "Cover", "Vinyl" };
-static const char *const OPT_APPEARANCE[] = { "Dark", "Light" };
+static const char *const OPT_APPEARANCE[] = { "Dark", "Light", "Auto" };   /* Auto: theme.h THEME_VARIANT_AUTO */
 static const char *const OPT_FONTSIZE[] = { "Small", "Medium", "Large" };
 static const char *const OPT_ALBUMVIEW[] = { "List", "Cover Flow" };
 static const char *const OPT_SAVERSTYLE[] = { "Cover", "Analog", "Minimal", "Digital", "Vinyl", "Custom" };
@@ -703,6 +694,9 @@ static const char *const OPT_DRE[]    = { "Off", "On" };
 static const char *const OPT_REPLAYGAIN[] = { "Off", "Track", "Album" };
 static const char *const OPT_GAIN[]   = { "Low", "High" };
 static const char *const OPT_DFILTER[]= { "Fast LL","Slow LL","Slow PC","Fast PC","NOS","Wideband" };
+/* DAC Filter help line, one per value in OPT_DFILTER order: the stock menu's long names (the shown text goes through tr()) */
+static const char *const HELP_DFILTER[]= { "Fast roll-off, low latency","Slow roll-off, low latency","Slow roll-off, phase comp.",
+                                           "Fast roll-off, phase comp.","Non-oversampling","Wideband fast filter" };
 static const char *const OPT_MEMORY[] = { "Off", "Position", "Song" };
 static const char *const OPT_ARTISTCLASS[] = { "By Artist", "By Album Artist" };
 static const char *const OPT_ROTATION[] = { "Normal", "Turn 90", "Turn 180", "Turn 270" };   /* stock values 0..3 */
@@ -746,8 +740,8 @@ static const setting_t TABLE[] = {
     { "Display", "Screen", "Font Size",   ST_CYCLER, "font_size", 0,0,0, OPT_FONTSIZE, 3, NULL, apply_font_size, 1 },
     { "Display", "Screen", "Screen Rotation", ST_CYCLER, CTL_CFG_ROT, 0,0,0, OPT_ROTATION, CTL_ROT_N, NULL, apply_screen_rot, 0 },
     { "Display", "Screen", "Outdoor Mode", ST_TOGGLE, "outdoor",  0,1,1, NULL, 0, NULL, apply_outdoor, 0 },
-    { "Display", "Appearance", "Theme",       ST_CHOICE, "theme_preset", 0,0,0, theme_preset_names, THEME_PRESET_COUNT, NULL, apply_theme_preset, 0 },
-    { "Display", "Appearance", "Appearance",  ST_CYCLER, "theme_variant", 0,0,0, OPT_APPEARANCE, 2, NULL, apply_appearance, 0 },
+    { "Display", "Appearance", "Theme",       ST_CHOICE, "theme_preset", 0,0,0, theme_preset_names, THEME_PRESET_COUNT, NULL, NULL, 0 },
+    { "Display", "Appearance", "Appearance",  ST_CYCLER, "theme_variant", 0,0,0, OPT_APPEARANCE, 3, NULL, apply_appearance, 0 },
     { "Display", "Appearance", "Accent Colour", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, apply_open_colorpick, 0 },
     { "Display", "Appearance", "Animations",  ST_TOGGLE, "anim",      0,1,1, NULL, 0, NULL, apply_anim, 1 },
     { "Display", "Music and Home", "Now Playing", ST_CYCLER, "np_style",   0,0,0, OPT_NPSTYLE, 2, NULL, apply_np_style, 0 },
@@ -776,13 +770,15 @@ static const setting_t TABLE[] = {
     /* ---- Battery & Power ---- */
     { "Battery & Power", NULL, "Charging Limit", ST_TOGGLE, "charge_protect", 0,1,1, NULL, 0, NULL, apply_charge_protect, 0 },
     { "Battery & Power", NULL, "Idle Power-off", ST_CYCLER, "idle_off_idx", 0,0,0, OPT_IDLE_OFF, POWER_IDLE_N, NULL, NULL, 0 },
+    { "Battery & Power", NULL, "Shut down",   ST_ACTION, NULL, 0,0,0, NULL,0, NULL, apply_shutdown, 0 },
     /* ---- Device ---- */
     { "Device", "Language and clock", "Language",    ST_CHOICE, "language", 0,0,0, i18n_lang_names, LANG_COUNT, NULL, apply_language, LANG_EN },
     { "Device", "Language and clock", "Automatic Time", ST_TOGGLE, "auto_time", 0,1,1, NULL, 0, NULL, apply_auto_time, 1 },
     { "Device", "Language and clock", "Set Date & Time", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, apply_open_datetime, 0 },
     { "Device", "Language and clock", "Time Zone",   ST_CHOICE, "tz_idx", 0,0,0, TZ_LABEL, TZ_COUNT, NULL, apply_timezone, 0 },
     { "Device", "Language and clock", "24-Hour Time", ST_TOGGLE, "time_24h",  0,1,1, NULL, 0, NULL, apply_time, 1 },
-    { "Device", "Startup", "Default UI",  ST_CYCLER, "boot_default", 0,0,0, OPT_BOOTDEF, 2, NULL, apply_boot_default, 0 },
+    { "Device", "Startup", "Default UI",  ST_CYCLER, "boot_default", 0,0,0, OPT_BOOTDEF, 2, NULL, apply_boot_default, 0,
+      "Applies after the next restart" },
     { "Device", "Information", "Device Info", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, system_about_open, 0 },
     { "Device", "Updates", "Allow diskOS Updates", ST_TOGGLE, "ota_allow", 0,1,1, NULL, 0, NULL, system_ota_allow_changed, 1 },
     { "Device", "Updates", "Automatic Update Checks", ST_TOGGLE, "ota_auto", 0,1,1, NULL, 0, NULL, system_ota_auto_changed, 0 },
@@ -798,7 +794,10 @@ static int get_val(const setting_t *s){
     if(s->cfg_key && !strcmp(s->cfg_key, "bt_codec")) return mdb_sysconfig_bt_codec();
     if(s->cfg_key && !strcmp(s->cfg_key, "ota_auto"))
         return !strcmp(cfg_get_str(s->cfg_key, "0"), "1");
-    return s->cfg_key ? cfg_get_int(s->cfg_key, s->def) : 0;
+    int value = s->cfg_key ? cfg_get_int(s->cfg_key, s->def) : 0;
+    if(s->cfg_key && !strcmp(s->cfg_key, "theme_variant") && (value < 0 || value > 2))
+        return 0;   /* Appearance: Dark, Light, Auto (theme.h THEME_VARIANT_AUTO); anything else is drawn as Dark */
+    return value;
 }
 static void set_val(const setting_t *s, int v){
     if(s->cfg_key && !strcmp(s->cfg_key, "work_mode") && ui_receiver_in_use()){
@@ -807,6 +806,11 @@ static void set_val(const setting_t *s, int v){
     }
     /* EQ and automatic checks persist after success; stock owns codec storage. */
     g_set_prev = get_val(s);
+    g_set_prev_present = s->cfg_key && cfg_get_str(s->cfg_key, NULL) != NULL;
+    if(s->apply == apply_boot_default){
+        apply_boot_default(v);
+        return;
+    }
     if(s->cfg_key && strcmp(s->cfg_key, "eq_preset") && strcmp(s->cfg_key, "bt_codec") &&
        strcmp(s->cfg_key, "ota_auto")){
         cfg_begin();
@@ -858,6 +862,7 @@ static void fmt_slider(const setting_t *s, int v, char *buf, int n){
  * firmware in fwcaps.c, and an unmapped firmware gets no command). The row stays visible so it is not a mystery,
  * but says so and is not editable - otherwise the menu would show a choice that silently does nothing. */
 static int setting_unavailable(const setting_t *s){
+    if(s->type == ST_ACTION && !strcmp(s->label, "Shut down")) return !power_supported();   /* an action row: no cfg key */
     return s->cfg_key && ((!strcmp(s->cfg_key, "audio_gain") && fw_gain_tag() == NULL)
                        || (!strcmp(s->cfg_key, "artist_class") && !fw_artist_class_settable())
                        || (!strcmp(s->cfg_key, "folder_jump") && !fw_folder_jump_settable())
@@ -869,13 +874,27 @@ static int setting_unavailable(const setting_t *s){
                        || ((!strcmp(s->cfg_key, CTL_CFG_ROT) || !strcmp(s->cfg_key, "key_single")
                             || !strcmp(s->cfg_key, "key_double") || !strcmp(s->cfg_key, "key_long")) && !ctl_supported()));
 }
+static int displayed_setting_value(const setting_t *s){
+    if(s->apply == apply_font_size && ui_theme_setting_pending(s->cfg_key))
+        return theme_font_size();
+    if(s->apply == apply_appearance && ui_theme_setting_pending(s->cfg_key))
+        return theme_variant();
+    return get_val(s);
+}
 static const char *val_text(const setting_t *s, char *buf, int n){
     if(setting_unavailable(s)) return tr(s->cfg_key && (!strcmp(s->cfg_key, "ota_allow") || !strcmp(s->cfg_key, "ota_auto")) ? "Not supported on this install" : "Not on this firmware");
     /* Outdoor Mode overrides these two while it is on: show what is really in effect, not the saved choice (which
      * stays untouched and comes back when Outdoor Mode is turned off) */
-    if(theme_outdoor() && s->cfg_key && !strcmp(s->cfg_key, "theme_variant")) return "Light (Outdoor)";
-    if(theme_outdoor() && s->cfg_key && !strcmp(s->cfg_key, "brightness")) return "Full (Outdoor)";
-    int v = get_val(s);
+    if(theme_outdoor() && s->cfg_key && !strcmp(s->cfg_key, "theme_variant")) return tr("Light (Outdoor)");
+    if(theme_outdoor() && s->cfg_key && !strcmp(s->cfg_key, "brightness")) return tr("Full (Outdoor)");
+    if(s->cfg_key && !strcmp(s->cfg_key, "theme_preset")){
+        theme_selection_t choice = theme_selection_get();
+        const theme_engine_t *engine = theme_engine_active();
+        if(choice.source == THEME_CARD && engine && !engine->builtin) return engine->name;
+        if(choice.source == THEME_LEGACY && theme_custom_active() && engine) return engine->name;
+        return tr(theme_preset_names[choice.source == THEME_BUILTIN ? choice.preset : 0]);
+    }
+    int v = displayed_setting_value(s);
     switch(s->type){
         case ST_TOGGLE:   return tr(v?"On":"Off");
         case ST_SLIDER:   fmt_slider(s, v, buf, n); break;
@@ -910,11 +929,11 @@ static void ota_dot_refresh(void){
 typedef struct { lv_obj_t *lbl, *vl; lv_timer_t *tm; } rescan_row_t;
 static void rescan_row_tick(lv_timer_t *t){
     rescan_row_t *rr = lv_timer_get_user_data(t);
-    char b[40];
+    char b[96];
     if(scanner_active()){
         int done = 0; scanner_progress(&done, NULL);
-        if(done >= 1000) snprintf(b, sizeof b, "Scanning... %d,%03d", done / 1000, done % 1000);
-        else             snprintf(b, sizeof b, "Scanning... %d", done);
+        if(done >= 1000) snprintf(b, sizeof b, tr("Scanning... %d,%03d"), done / 1000, done % 1000);
+        else             snprintf(b, sizeof b, tr("Scanning... %d"), done);
         lv_label_set_text(rr->lbl, b);
         lv_label_set_text(rr->vl, tr("Stop"));
     } else {
@@ -956,24 +975,62 @@ static void setlist_scroll_remember(void){
 
 
 /* ---- detail screen ------------------------------------------------------ */
-static void detail_back_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) screen_back(); }
+static void detail_back_cb(lv_event_t *e){
+    if(lv_event_get_code(e) == LV_EVENT_CLICKED &&
+       screen_current() == SCR_SETTING_DETAIL)
+        screen_back();
+}
 
+static void detail_output_drag_cb(lv_event_t *e){
+    static lv_obj_t *changed;
+    lv_obj_t *sl = lv_event_get_current_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if(code == LV_EVENT_VALUE_CHANGED){
+        changed = sl;
+    } else if(changed == sl){
+        if(code == LV_EVENT_INDEV_RESET){
+            const setting_t *s = lv_event_get_user_data(e);
+            changed = NULL;
+            int v = lv_slider_get_value(sl);
+            if(s->apply != apply_maxvol || cfg_get_int("max_vol", -1) == v)
+                cfg_set_int(s->cfg_key, v);
+        } else if(code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST ||
+                  code == LV_EVENT_DELETE || code == LV_EVENT_PRESSED){
+            changed = NULL;
+        }
+    }
+}
 /* VALUE_CHANGED: apply live only (no flash write); RELEASED persists once. This
- * avoids rewriting the whole config file on every pixel of a slider drag. */
+ * avoids rewriting the whole config file on every pixel of a slider drag. A press that changed nothing saves nothing:
+ * an absent key stays absent (Max Volume: absent = the player keeps its own cap; saving the shown 120 would make it
+ * diskOS's limit without any 0711). */
+static int g_slider_moved;   /* a VALUE_CHANGED since the press (reset when the slider is built and on release) */
 static void detail_slider_cb(lv_event_t *e){
     lv_obj_t *sl = lv_event_get_target(e);
     int v = lv_slider_get_value(sl);
+    g_slider_moved = 1;
     if(g_active->apply) g_active->apply(v);
+    if(g_active->apply == apply_maxvol &&
+       cfg_get_int("max_vol", -1) != v){
+        v = cfg_get_int("max_vol", g_active->def);
+        lv_slider_set_value(sl, v, LV_ANIM_OFF);
+        v = lv_slider_get_value(sl);
+        g_slider_moved = 0;
+    }
     lv_obj_t *vl = lv_event_get_user_data(e);
     if(vl){ char b[16]; fmt_slider(g_active, v, b, sizeof b); lv_label_set_text(vl, b); }   /* keep %/px unit while dragging */
 }
 static int outdoor_holds(const setting_t *s){ return theme_outdoor() && s->cfg_key && !strcmp(s->cfg_key, "brightness"); }
 static void detail_slider_release_cb(lv_event_t *e){
     lv_obj_t *sl = lv_event_get_target(e);
+    int moved = g_slider_moved; g_slider_moved = 0;
     if(outdoor_holds(g_active)) return;                 /* Outdoor keeps the user's own level untouched */
     /* brightness is applied again: a wake during the drag lit the saved level */
+    if(g_active->apply == apply_maxvol &&
+       cfg_get_int("max_vol", -1) != lv_slider_get_value(sl)) return;
     if(g_active->apply == apply_brightness_row) ui_set_brightness(lv_slider_get_value(sl));
-    else if(g_active->cfg_key) cfg_set_int(g_active->cfg_key, lv_slider_get_value(sl));
+    else if(g_active->cfg_key && moved) cfg_set_int(g_active->cfg_key, lv_slider_get_value(sl));
 }
 static void bt_codec_saved_tick(lv_timer_t *t){
     if(screen_current() != SCR_SETTING_DETAIL) return;
@@ -1000,6 +1057,370 @@ static void detail_cycle_cb(lv_event_t *e){
 static lv_obj_t *make_list(lv_obj_t *root);
 static lv_obj_t *setting_card(lv_obj_t *list);
 static void detail_choice_async(void *u){ (void)u; setting_detail_refresh(); }
+/* a long translation (Polish "Idle & Charging" at Large) steps down to the theme's smaller faces before it is dotted */
+static void picker_label_fit(lv_obj_t *lbl, const char *text, int room){
+    const lv_font_t *f = lv_obj_get_style_text_font(lbl, 0), *face = theme_font_substitute(f);
+    if(face) f = face;
+    for(int k = 0; k < 2; k++){
+        lv_point_t sz;
+        lv_text_get_size(&sz, text, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if(sz.x <= room) break;
+        const lv_font_t *sm = theme_font_smaller(f);   /* Default has no theme faces: its small text face */
+        if(!sm && lv_font_get_line_height(TF(UI_14)) < lv_font_get_line_height(f)) sm = TF(UI_14);
+        if(!sm) break;
+        f = sm;
+    }
+    if(f != lv_obj_get_style_text_font(lbl, 0)) lv_obj_set_style_text_font(lbl, f, 0);
+}
+
+/* ---- choices ------------------------------------------------------------------------
+ * A setting with a few named values opens the list picker (the ST_CHOICE page): every value in view, the current one
+ * ticked. Only DAC Filter keeps the < value > carousel, where stepping filter by filter while listening is the point.
+ * Now Playing and Album View, two short and reversible styles, show both values on their own row instead. */
+static int is_inline_pair(const setting_t *s){
+    return s && s->type == ST_CYCLER && s->nopts == 2 && s->cfg_key &&
+           (!strcmp(s->cfg_key, "np_style") || !strcmp(s->cfg_key, "album_view"));
+}
+/* the list picker page; an inline pair reached by a deep link (none today) gets the same two-row list */
+static int is_list_picker(const setting_t *s){
+    return s && (s->type == ST_CHOICE || (s->type == ST_CYCLER && s->apply != apply_dac_filter));
+}
+static int is_converted(const setting_t *s){ return s && s->type == ST_CYCLER && is_list_picker(s); }
+/* Pages that stay open after a pick: Tag Encoding (its Rescan Library action follows the rows) and Bluetooth Codec
+ * (the player stores the codec; the tick follows the value it saved). Every other converted page goes back. */
+static int picker_stays(const setting_t *s){ return s->apply == apply_old_tags || s->apply == apply_bt_codec; }
+static int outdoor_holds_light(const setting_t *s){
+    return theme_outdoor() && s->cfg_key && !strcmp(s->cfg_key, "theme_variant");
+}
+/* the value a picker ticks: what is in effect, as the parent row shows it (Outdoor Mode holds Light) */
+static int picker_value(const setting_t *s){
+    return outdoor_holds_light(s) ? 1 : displayed_setting_value(s);
+}
+
+static lv_obj_t *g_pick_ck;              /* the tick on the open picker; cleared when it is deleted */
+static const setting_t *g_pick_back;     /* a successful pick is going back to this setting's parent (once) */
+static lv_timer_t *g_pick_rot;           /* Screen Rotation: waits for Keep or Revert; owned by the list */
+static int g_pick_rot_val;
+static void pick_ck_deleted(lv_event_t *e){ if(lv_event_get_target(e) == g_pick_ck) g_pick_ck = NULL; }
+/* Keep the blob's default and pressed fills when the selection moves.
+ * Return true if the blob callback paints this row. */
+static bool picker_row_fill(lv_obj_t *row, bool selected){
+    const theme_engine_t *engine = theme_engine_active();
+    bool blob = engine && engine->controls.blob_row;
+    if(blob){
+        if(selected) lv_obj_set_style_bg_color(row, TC(SURFACE_SELECTED), LV_STATE_CHECKED);
+        lv_obj_set_state(row, LV_STATE_CHECKED, selected);
+    } else {
+        lv_obj_set_style_bg_color(row, selected ? TC(SURFACE_SELECTED) : TC(SURFACE), 0);
+    }
+    return blob;
+}
+
+/* the selected look moves with the tick, as a rebuild would draw it (kits that flatten rows keep their own fill) */
+static void picker_mark(lv_obj_t *row){
+    if(!row) return;
+    int fresh = !g_pick_ck;
+    if(fresh){                                   /* the page opened on an unknown value: no tick yet */
+        g_pick_ck = lv_label_create(row);
+        lv_label_set_text(g_pick_ck, LV_SYMBOL_OK);
+        lv_obj_set_style_text_color(g_pick_ck, ui_current_accent(), 0);
+        lv_obj_add_event_cb(g_pick_ck, pick_ck_deleted, LV_EVENT_DELETE, NULL);
+    } else {
+        lv_obj_t *old = lv_obj_get_parent(g_pick_ck);
+        if(old == row) return;
+        picker_row_fill(old, false);
+        lv_obj_set_parent(g_pick_ck, row);
+    }
+    picker_row_fill(row, true);
+    lv_obj_align(g_pick_ck, LV_ALIGN_RIGHT_MID, -16, 0);
+    if(fresh) kit_pass(g_detail_root);           /* the theme's tick (Terminal: a star); only the new label is styled */
+}
+static lv_obj_t *picker_row(lv_obj_t *list, int i){   /* option i's row: the list's i-th child */
+    return list && i >= 0 && i < (int)lv_obj_get_child_count(list) ? lv_obj_get_child(list, i) : NULL;
+}
+static void picker_back_async(void *u){
+    if(g_pick_back != u) return;         /* the page was rebuilt or left meanwhile */
+    g_pick_back = NULL;
+    if(screen_current() == SCR_SETTING_DETAIL && g_active == u) screen_back();
+}
+static void picker_leave(const setting_t *s){
+    g_pick_back = s;
+    lv_async_call(picker_back_async, (void *)s);   /* after this event: the row cannot delete itself */
+}
+/* Screen Rotation: the new picture is not stored until Keep (controls.c). Keep -> the pick succeeded, go back with it;
+ * Revert or the countdown -> the old value stays ticked. */
+static void picker_rot_tick(lv_timer_t *t){
+    if(ctl_rotation_pending()) return;
+    lv_obj_t *list = lv_timer_get_user_data(t);
+    lv_timer_delete(t); g_pick_rot = NULL;
+    if(!g_active || g_active->apply != apply_screen_rot || get_val(g_active) != g_pick_rot_val) return;
+    picker_mark(picker_row(list, g_pick_rot_val));
+    if(screen_current() == SCR_SETTING_DETAIL) picker_leave(g_active);
+}
+static void picker_timer_del(lv_event_t *e){ lv_timer_delete(lv_event_get_user_data(e)); }
+static void picker_rot_del(lv_event_t *e){ (void)e; if(g_pick_rot){ lv_timer_delete(g_pick_rot); g_pick_rot = NULL; } }
+/* Bluetooth Codec: the tick shows the value the player saved, read again every second while the page is open */
+static void picker_codec_tick(lv_timer_t *t){
+    if(screen_current() != SCR_SETTING_DETAIL){ lv_timer_pause(t); return; }   /* every entry rebuilds the list */
+    int v = mdb_sysconfig_bt_codec();
+    if(v >= 0 && v < BT_CODEC_N) picker_mark(picker_row(lv_timer_get_user_data(t), v));   /* busy: keep the last read */
+}
+/* A converted picker's pick. Opening, scrolling and Back write nothing; a pick writes once; a refused one (the apply
+ * hook or the save put the old value back, with its reason) leaves the old value ticked and stays. */
+static void picker_pick(lv_obj_t *row, int i){
+    const setting_t *s = g_active;
+    /* already leaving (an animated Back keeps the outgoing page on top), or a rotation waits for Keep */
+    if(screen_current() != SCR_SETTING_DETAIL || !s || g_pick_back || g_pick_rot)
+        return;
+    if(ui_theme_setting_pending(s->cfg_key)) return;   /* a deferred UI reload decides; its rollback rebuilds this page */
+    /* Bluetooth Codec: the visible tick is the value the player saved (the poll keeps the last good read) */
+    if(s->apply == apply_bt_codec){
+        if(g_pick_ck && lv_obj_get_parent(g_pick_ck) == row){
+            picker_leave(s);
+        } else if(get_val(s) == i){
+            picker_mark(row);
+        } else {
+            set_val(s, i);
+        }
+        return;
+    }
+    if(i == picker_value(s)){                    /* the ticked value: back without writing (Tag Encoding: nothing) */
+        if(s->apply != apply_old_tags) picker_leave(s);
+        return;
+    }
+    if(outdoor_holds_light(s)){ ui_toast("Outdoor Mode keeps Light on"); return; }   /* Dark could not show until it is off */
+    set_val(s, i);
+    if(ui_theme_setting_pending(s->cfg_key)) return;
+    if(s->apply == apply_screen_rot && ctl_rotation_pending()){
+        g_pick_rot_val = i;
+        g_pick_rot = lv_timer_create(picker_rot_tick, 200, lv_obj_get_parent(row));
+        return;
+    }
+    if(get_val(s) != i) return;                  /* refused */
+    picker_mark(row);
+    if(!picker_stays(s)) picker_leave(s);
+}
+/* The list picker's place on the round screen. The viewport starts under the title (a two-line title takes a row's
+ * room) and ends at y 320. A list that fits is sized to its content and centred on the screen's middle. A longer
+ * one opens with the ticked row nearest the viewport's middle, snapped to whole rows, without animation; its end
+ * padding makes every resting position start on a row edge, so the title never cuts a row in half. */
+/* a long list comes to rest on a row edge (a fling can stop anywhere) */
+static void picker_scroll_end(lv_event_t *e){
+    lv_obj_t *list = lv_event_get_current_target(e);
+    int y = lv_obj_get_scroll_y(list);
+    int bottom = lv_obj_get_scroll_bottom(list);
+    if(y < 0 || bottom < 0) return;  /* LVGL is returning to the edge. */
+
+    int max = y + bottom;
+    int target = ((y + 29) / 58) * 58;
+    if(target > max) target = max;
+    if(target != y) lv_obj_scroll_to_y(list, target, LV_ANIM_OFF);
+}
+static void picker_place(lv_obj_t *list, lv_obj_t *title, lv_obj_t *sel){
+    const int P = 58;                                    /* a 50 px row and the list's 8 px gap */
+    int top = 70, total = 0, n = (int)lv_obj_get_child_count(list);
+    lv_obj_update_layout(g_detail_root);
+    if(title){ lv_area_t a; lv_obj_get_coords(title, &a); if(a.y2 + 10 > top) top = a.y2 + 10; }
+    for(int k = 0; k < n; k++){
+        lv_obj_t *c = lv_obj_get_child(list, k);
+        total += lv_obj_get_height(c) + lv_obj_get_style_margin_top(c, 0) + (k ? 8 : 0);
+    }
+    int V = 320 - top;
+    if(total <= V){
+        int y = 192 - total / 2;
+        lv_obj_set_style_pad_bottom(list, 0, 0);
+        lv_obj_set_height(list, total);
+        lv_obj_set_y(list, y < top ? top : y);
+        lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+        return;
+    }
+    lv_obj_set_y(list, top);
+    lv_obj_set_height(list, V);
+    int overflow = total - V;
+    lv_obj_set_style_pad_bottom(list, (P - overflow % P) % P, 0);
+    lv_obj_update_layout(list);
+    int max = lv_obj_get_scroll_bottom(list) + lv_obj_get_scroll_y(list);
+    int r = sel ? (int)lv_obj_get_index(sel) : 0;
+    int want = r * P + 25 - V / 2;
+    want = (want + P / 2) / P * P;
+    if(want > max) want = max;
+    if(want < 0) want = 0;
+    lv_obj_scroll_to_y(list, want, LV_ANIM_OFF);
+    lv_obj_add_event_cb(list, picker_scroll_end, LV_EVENT_SCROLL_END, NULL);
+}
+/* The rows are built by the ST_CHOICE code; this adds a converted page's own parts under them and places it. */
+static void picker_finish(const setting_t *s, lv_obj_t *list, lv_obj_t *title, lv_obj_t *sel){
+    if(s->desc && s->desc[0]){                   /* the help line sits right under the rows */
+        lv_obj_t *d = lv_label_create(list);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_label_set_text(d, tr(s->desc));
+        lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);  /* a long translation takes a second line, never "..." */
+        lv_obj_set_style_text_font(d, TF(UI_14), 0);
+        lv_obj_set_size(d, 240, LV_SIZE_CONTENT);
+        lv_obj_set_style_text_align(d, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(d, TC(TEXT_MUTED), 0);
+    }
+    if(s->apply == apply_old_tags){              /* the existing scan action; choosing a decoder never starts or stops one */
+        lv_obj_t *bt = lv_button_create(list);
+        lv_obj_remove_style_all(bt);
+        kit_button(bt);
+        lv_obj_set_size(bt, 200, 44);
+        lv_obj_set_style_margin_top(bt, 6, 0);
+        lv_obj_set_style_radius(bt, 22, 0);
+        lv_obj_set_style_bg_opa(bt, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(bt, TC(SURFACE_RAISED), 0);
+        lv_obj_set_style_bg_color(bt, TC(RAISED_PRESSED), LV_STATE_PRESSED);
+        lv_obj_set_style_opa(bt, LV_OPA_40, LV_STATE_DISABLED);
+        lv_obj_clear_flag(bt, LV_OBJ_FLAG_SCROLLABLE);
+        old_tags_rescan_watch(bt);
+        lv_obj_t *l = lv_label_create(bt);
+        lv_label_set_text(l, tr("Rescan Library"));
+        lv_obj_set_style_text_font(l, TF(UI_16), 0);
+        lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
+        lv_obj_center(l);
+        ui_on(bt, old_tags_rescan_cb, LV_EVENT_CLICKED, NULL, "settings.old_tags_rescan", UI_CORE);
+    }
+    if(s->apply == apply_bt_codec){
+        lv_timer_t *poll = lv_timer_create(picker_codec_tick, 1000, list);
+        if(poll) lv_obj_add_event_cb(list, picker_timer_del, LV_EVENT_DELETE, poll);
+    }
+    if(s->apply == apply_screen_rot) lv_obj_add_event_cb(list, picker_rot_del, LV_EVENT_DELETE, NULL);
+    picker_place(list, title, sel);
+}
+
+/* ---- the inline two-segment control (Now Playing, Album View) ----
+ * The title has its own line; under it two segments, 248 x 44 px at x 10..258 of the 268 px row (the custom saver's
+ * Position span), so the longest label ("Cover Flow") fits in Large in every theme and language. Only the segments
+ * take taps: the title and the row body do nothing, and a drag that starts on a segment selects nothing (ui_on). A
+ * tap on the other segment applies at once and repaints in place, so the list keeps its scroll. Each theme draws it
+ * its own way: Terminal inverse video, Hi-Fi a key bank with indicator lamps, every other kit an accent pill. */
+#define SEG_W 248
+#define SEG_H 44
+static int seg_text_w(const char *t, const lv_font_t *f, int ls){
+    lv_point_t sz; lv_text_get_size(&sz, t, f, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE); return sz.x;
+}
+static void seg_paint(lv_obj_t *track, int idx){
+    int v = get_val(&TABLE[idx]);
+    int term = theme_reference_is("terminal"), hifi = theme_reference_is("hi-fi");
+    lv_color_t acc = ui_current_accent();
+    for(int k = 0; k < 2; k++){
+        lv_obj_t *b = lv_obj_get_child(track, k);
+        lv_obj_t *l = b ? lv_obj_get_child(b, 0) : NULL;
+        if(!l) continue;
+        int on = (k == v);
+        lv_obj_set_style_bg_opa(b, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        if(term){
+            lv_obj_set_style_bg_color(b, acc, 0);
+            lv_obj_set_style_text_color(l, on ? TC(CANVAS) : TC(TEXT_SECONDARY), 0);
+        } else if(hifi){
+            lv_obj_t *led = lv_obj_get_child(b, 1);
+            lv_obj_set_style_bg_color(b, TC(SURFACE_RAISED), 0);
+            lv_obj_set_style_text_color(l, on ? TC(TEXT_PRIMARY) : TC(TEXT_SECONDARY), 0);
+            if(led){
+                lv_obj_set_style_bg_color(led, on ? acc : TC(BORDER_STRONG), 0);
+                lv_obj_set_style_shadow_width(led, on ? 8 : 0, 0);
+                lv_obj_set_style_shadow_color(led, acc, 0);
+                lv_obj_set_style_shadow_opa(led, LV_OPA_60, 0);
+            }
+        } else {
+            lv_obj_set_style_bg_color(b, acc, 0);
+            lv_obj_set_style_text_color(l, on ? theme_on_color(acc) : TC(TEXT_SECONDARY), 0);
+        }
+        if(on) lv_obj_add_state(b, LV_STATE_CHECKED); else lv_obj_remove_state(b, LV_STATE_CHECKED);
+    }
+}
+static void seg_cb(lv_event_t *e){
+    if(screen_current() != SCR_SETLIST) return;   /* an outgoing category page still on screen */
+    int u = (int)(intptr_t)lv_event_get_user_data(e), idx = u >> 1, k = u & 1;
+    if(idx < 0 || idx >= N_SETTINGS || k == get_val(&TABLE[idx])) return;   /* the selected segment: nothing to do */
+    lv_obj_t *track = lv_obj_get_parent(lv_event_get_current_target(e));
+    set_val(&TABLE[idx], k);
+    seg_paint(track, idx);                       /* reads the value back: a refused save repaints the old one */
+}
+static lv_obj_t *seg_row_build(lv_obj_t *row, lv_obj_t *lbl, int idx){
+    const setting_t *s = &TABLE[idx];
+    int term = theme_reference_is("terminal"), hifi = theme_reference_is("hi-fi");
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    if(theme_engine_active()) kit_pass(row);
+    else if(theme_kit()->style){
+        theme_kit()->style(row, KIT_ROW); theme_kit()->style(lbl, KIT_ROW_TEXT);
+    }
+    kit_isolate(row);
+    int lh = lv_font_get_line_height(lv_obj_get_style_text_font(lbl, 0));
+    lv_obj_set_pos(lbl, 18, 8); lv_obj_set_size(lbl, 232, lh);
+    const int ty = 8 + lh + 6;
+    lv_obj_t *track = lv_obj_create(row);
+    if(theme_engine_active()) kit_isolate(track);
+    lv_obj_remove_style_all(track);
+    lv_obj_clear_flag(track, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(track, 10, ty); lv_obj_set_size(track, SEG_W, SEG_H);
+    if(term || hifi){                            /* the frame is an outline: it takes no room from the two segments */
+        lv_obj_set_style_outline_width(track, 1, 0);
+        lv_obj_set_style_outline_color(track, term ? TC(TEXT_SECONDARY) : TC(BORDER_STRONG), 0);
+        lv_obj_set_style_outline_opa(track, LV_OPA_COVER, 0);
+        if(hifi){ lv_obj_set_style_radius(track, 6, 0); lv_obj_set_style_clip_corner(track, 1, 0); }
+    } else {
+        lv_obj_set_style_radius(track, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(track, TC(SURFACE_RAISED), 0);
+        lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
+    }
+    const lv_font_t *sf = TF(UI_16);
+    const int sw = SEG_W / 2, room = sw - 12;
+    for(int k = 0; k < 2; k++){
+        /* each segment is exactly its half of the control: the hit areas meet in the middle, no gap, no overlap */
+        lv_obj_t *b = lv_button_create(track);
+        lv_obj_remove_style_all(b);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(b, k * sw, 0);
+        lv_obj_set_size(b, sw, SEG_H);
+        lv_obj_set_style_radius(b, (term || hifi) ? 0 : LV_RADIUS_CIRCLE, 0);
+        if(!term && !hifi){                      /* the pill sits 3 px inside the track: a border in the track's colour */
+            lv_obj_set_style_border_width(b, 3, 0);
+            lv_obj_set_style_border_color(b, TC(SURFACE_RAISED), 0);
+            lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
+        }
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);   /* a quiet fill under the finger */
+        lv_obj_set_style_bg_color(b, term ? TC(SURFACE_SELECTED) : TC(RAISED_PRESSED), LV_STATE_PRESSED);
+        if(term){                                /* the cursor bar the theme draws on a pressed row */
+            lv_obj_set_style_border_side(b, LV_BORDER_SIDE_LEFT, LV_STATE_PRESSED);
+            lv_obj_set_style_border_width(b, 4, LV_STATE_PRESSED);
+            lv_obj_set_style_border_color(b, TC(ACCENT_PRIMARY), LV_STATE_PRESSED);
+            lv_obj_set_style_border_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);
+        }
+        if(hifi && k == 1){                      /* one hairline between the two keys */
+            lv_obj_set_style_border_side(b, LV_BORDER_SIDE_LEFT, 0);
+            lv_obj_set_style_border_width(b, 1, 0);
+            lv_obj_set_style_border_color(b, TC(BORDER_STRONG), 0);
+            lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
+        }
+        ui_on(b, seg_cb, LV_EVENT_CLICKED, (void *)(intptr_t)((idx << 1) | k), k ? "settings.segment.1" : "settings.segment.0", UI_CORE);
+        lv_obj_t *l = lv_label_create(b);
+        const char *txt = tr(s->opts[k]);
+        lv_label_set_text(l, txt);
+        lv_obj_set_style_text_font(l, sf, 0);
+        theme_label_one_line(l);
+        int ls = (hifi && seg_text_w(txt, sf, 1) <= room) ? 1 : 0;   /* Hi-Fi's tracking, dropped only where it would not fit */
+        lv_obj_set_style_text_letter_space(l, ls, 0);
+        int tw = seg_text_w(txt, sf, ls) + 1;
+        lv_obj_set_width(l, tw < room ? tw : room);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(l, LV_ALIGN_CENTER, 0, hifi ? 5 : 0);
+        if(hifi){                                /* the key's indicator lamp above its label: lit for the chosen one */
+            lv_obj_t *led = lv_obj_create(b);
+            lv_obj_remove_style_all(led);
+            lv_obj_clear_flag(led, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_size(led, 6, 6);
+            lv_obj_set_style_radius(led, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(led, LV_OPA_COVER, 0);
+            lv_obj_align(led, LV_ALIGN_TOP_MID, 0, 5);
+        }
+    }
+    seg_paint(track, idx);
+    lv_obj_set_height(row, ty + SEG_H + 10);
+    if(theme_kit()->row_decor) theme_kit()->row_decor(row, lbl);
+    return track;
+}
+
 /* ---- Saver Style page (slice 17a): six choices, the sixth is Custom (saver.c SAVER_STYLE_CUSTOM) ---- */
 #define SS_CUSTOM 5
 static int is_saver_row(const setting_t *s){ return s && s->cfg_key && !strcmp(s->cfg_key, "saver_style"); }
@@ -1070,23 +1491,448 @@ static void saver_style_tap(int i){
 static void detail_choice_cb(lv_event_t *e){
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     if(g_active && is_saver_row(g_active)){ saver_style_tap(i); return; }
+    if(is_converted(g_active)){ picker_pick(lv_event_get_current_target(e), i); return; }
     if(!g_active || i == get_val(g_active)) return;
     set_val(g_active, i);                               /* a theme re-launches the UI from here */
     lv_async_call(detail_choice_async, NULL);           /* the tick moves after this event (rows can't delete themselves) */
 }
 
+/* ---- Theme picker ------------------------------------------------------- */
+static void setlist_heading(lv_obj_t *list, const char *text, int first);
+static const theme_color_role_t theme_swatch_roles[] = {
+    THEME_CLR_CANVAS, THEME_CLR_SURFACE_RAISED, THEME_CLR_ACCENT_PRIMARY
+};
+static lv_obj_t *theme_detail, *theme_preview, *theme_dialog, *theme_page_image;
+static lv_obj_t *theme_page_dots[THEME_PREVIEW_PAGES];
+static theme_selection_t theme_candidate;
+static theme_engine_t *theme_candidate_engine;
+static theme_preview_t theme_page;
+static unsigned theme_page_number;
+
+static lv_obj_t *theme_plain_box(lv_obj_t *root, int w, int h)
+{
+    lv_obj_t *box = lv_obj_create(root);
+    lv_obj_remove_style_all(box);
+    kit_keep(box);
+    lv_obj_set_size(box, w, h);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    return box;
+}
+
+static void theme_swatch(lv_obj_t *parent, const uint32_t rgb[3], int x, bool available)
+{
+    for(int k = 0; k < 3; ++k){
+        lv_obj_t *dot = theme_plain_box(parent, 16, 16);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(dot, LV_ALIGN_LEFT_MID, x + k * 12, 0);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(dot, available ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        if (available)
+            lv_obj_set_style_bg_color(dot, theme_color_from_rgb(rgb[k]), 0);
+        lv_obj_set_style_border_width(dot, 1, 0);
+        lv_obj_set_style_border_color(dot, TC(BORDER_STRONG), 0);
+    }
+}
+
+static lv_obj_t *theme_text(lv_obj_t *parent, const char *text, const lv_font_t *font, lv_color_t ink)
+{
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_style_text_color(label, ink, 0);
+    return label;
+}
+
+static lv_obj_t *theme_body_text(lv_obj_t *parent, const char *text, lv_color_t ink)
+{
+    lv_obj_t *label = theme_text(parent, text, TF(UI_14), ink);
+    lv_obj_set_width(label, 240);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    return label;
+}
+
+static void theme_preview_close(void)
+{
+    if(theme_preview) lv_obj_delete(theme_preview);
+    theme_preview = NULL;
+    theme_page_image = NULL;
+    memset(theme_page_dots, 0, sizeof theme_page_dots);
+    theme_preview_clear(&theme_page);
+}
+
+bool settings_theme_subpage(void)
+{
+    return theme_detail || theme_dialog;
+}
+
+bool settings_theme_back(void)
+{
+    if(theme_dialog){
+        lv_obj_delete(theme_dialog);
+        theme_dialog = NULL;
+    } else if(theme_preview){
+        theme_preview_close();
+    } else if(theme_detail){
+        lv_obj_delete(theme_detail);
+        theme_detail = NULL;
+        theme_preview_clear(&theme_page);
+        theme_engine_discard(theme_candidate_engine);
+        theme_candidate_engine = NULL;
+    } else return false;
+    return true;
+}
+
+void settings_theme_leave(void)
+{
+    while(settings_theme_back()) {}
+}
+
+static void theme_subpage_back(lv_event_t *e)
+{
+    (void)e;
+    settings_theme_back();
+}
+
+static lv_obj_t *theme_overlay(const char *title)
+{
+    lv_obj_t *root = theme_plain_box(g_detail_root, 360, 360);
+    theme_screen_bg(root);
+    lv_obj_t *heading = ui_header_cb(root, "", theme_subpage_back);
+    if(heading){
+        theme_title_text(heading, title);   /* the name from the theme file */
+        lv_obj_set_style_max_width(heading, 234, 0);
+        theme_label_one_line(heading);
+    }
+    return root;
+}
+
+static void theme_explain(const theme_selection_t *selection, const disktheme_finding_t *error, bool missing)
+{
+    ui_dialog_cfg_t cfg = {.width = 296, .margin = 4, .scrim = 1, .actions = 1, .fit_width = 1};
+    ui_dialog_t dialog = ui_dialog_create(g_detail_root, &cfg);
+    theme_dialog = dialog.scrim;
+    char message[512];
+    if(missing)
+        snprintf(message, sizeof message, tr("%s is not in Themes on the SD card. %s"), selection->file,
+                 tr(theme_selection_is_running(selection) ? "The running theme stays in use." :
+                    "Halo is used until the file is back."));
+    else {
+        const char *path = error->path[0] ? error->path : "$";
+        if(!strncmp(error->message, path, strlen(path)))
+            snprintf(message, sizeof message, "%s: %s", disktheme_code_name(error->code), error->message);
+        else
+            snprintf(message, sizeof message, "%s: %s: %s", disktheme_code_name(error->code), path, error->message);
+    }
+    lv_obj_t *title = ui_dialog_label(&dialog, tr(missing ? "Theme not found" : "Can't use this theme"));
+    lv_obj_set_style_text_font(title, TF(UI_16), 0);
+    lv_obj_set_style_text_color(title, TC(TEXT_PRIMARY), 0);
+    lv_obj_t *body = ui_dialog_label(&dialog, message);
+    lv_obj_set_style_text_font(body, TF(UI_14), 0);
+    lv_obj_set_style_text_color(body, TC(TEXT_SECONDARY), 0);
+    if(!missing && selection->file[0]){
+        lv_obj_t *file = ui_dialog_label(&dialog, selection->file);
+        lv_obj_set_style_text_font(file, TF(UI_14), 0);
+        lv_obj_set_style_text_color(file, TC(TEXT_MUTED), 0);
+    }
+    ui_dialog_button(&dialog, tr("OK"), THEME_CLR_ACCENT_EMPHASIS, theme_subpage_back, "theme.error.ok");
+    ui_dialog_finalize(&dialog);
+}
+
+static bool theme_preview_page(unsigned page)
+{
+    if(theme_page_image) lv_image_set_src(theme_page_image, NULL);
+    if(!theme_preview_render(&theme_page, theme_candidate_engine, page)){
+        ui_toast("Couldn't render theme preview");
+        return false;
+    }
+    theme_page_number = page;
+    if(theme_page_image){
+        lv_image_set_src(theme_page_image, &theme_page.bitmap);
+        lv_image_set_scale(theme_page_image, 179);
+        for(unsigned i = 0; i < THEME_PREVIEW_PAGES; ++i)
+            lv_obj_set_style_bg_color(theme_page_dots[i], i == page ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED), 0);
+    }
+    return true;
+}
+
+static bool theme_preview_edge_press;
+
+static void theme_preview_pressed(lv_event_t *e)
+{
+    (void)e;
+    lv_indev_t *input = lv_indev_active();
+    lv_point_t point;
+    theme_preview_edge_press = false;
+    if (input && lv_indev_get_type(input) == LV_INDEV_TYPE_POINTER) {
+        lv_indev_get_point(input, &point);
+        theme_preview_edge_press = point.x < BACK_START_MAX_X;
+    }
+}
+
+static void theme_preview_gesture(lv_event_t *e)
+{
+    (void)e;
+    lv_indev_t *input = lv_indev_active();
+    if(!input) return;
+    lv_dir_t dir = lv_indev_get_gesture_dir(input);
+    if (dir == LV_DIR_RIGHT && theme_preview_edge_press) return;
+    int next = (int)theme_page_number + (dir == LV_DIR_LEFT ? 1 : dir == LV_DIR_RIGHT ? -1 : 0);
+    if(next < 0 || next >= THEME_PREVIEW_PAGES || next == (int)theme_page_number) return;
+    if(!theme_selection_available(&theme_candidate)){
+        theme_preview_close();
+        ui_toast("Theme not found");
+    } else if(!theme_preview_page(next)) theme_preview_close();
+}
+
+static void theme_detail_build(void);
+
+static void theme_preview_open(lv_event_t *e)
+{
+    (void)e;
+    bool missing;
+    if(!theme_candidate_engine || !theme_selection_same_bytes(&theme_candidate, &missing)){
+        disktheme_finding_t error;
+        theme_selection_t checked = theme_candidate;
+        theme_engine_discard(theme_candidate_engine);
+        theme_candidate_engine = theme_selection_load(&checked, &error, &missing);
+        if(!theme_candidate_engine){ theme_explain(&checked, &error, missing); return; }
+        theme_candidate = checked;
+        lv_obj_delete(theme_detail);
+        theme_detail_build();
+    }
+    if(!theme_preview_page(0)) return;
+    theme_preview = theme_overlay(theme_candidate_engine->name);
+    lv_obj_t *frame = theme_plain_box(theme_preview, 252, 252);
+    lv_obj_set_pos(frame, 54, 68);
+    lv_obj_add_flag(frame, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(frame, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(frame, theme_preview_pressed, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(frame, theme_preview_gesture, LV_EVENT_GESTURE, NULL);
+    lv_obj_set_style_radius(frame, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(frame, true, 0);
+    lv_obj_set_style_border_width(frame, 1, 0);
+    lv_obj_set_style_border_color(frame, TC(BORDER_STRONG), 0);
+    lv_obj_set_style_border_post(frame, true, 0);
+    theme_page_image = lv_image_create(frame);
+    kit_keep(theme_page_image);
+    lv_obj_clear_flag(theme_page_image, LV_OBJ_FLAG_CLICKABLE);
+    lv_image_set_src(theme_page_image, &theme_page.bitmap);
+    lv_image_set_scale(theme_page_image, 179);
+    lv_image_set_pivot(theme_page_image, 0, 0);
+    lv_obj_t *dots = theme_plain_box(theme_preview, 60, 12);
+    lv_obj_set_pos(dots, 150, 328);
+    lv_obj_clear_flag(dots, LV_OBJ_FLAG_CLICKABLE);
+    for(unsigned i = 0; i < THEME_PREVIEW_PAGES; ++i){
+        lv_obj_t *dot = theme_page_dots[i] = theme_plain_box(dots, 8, 8);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(dot, 10 + 16 * i, 2);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(dot, i ? TC(TEXT_MUTED) : TC(TEXT_PRIMARY), 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+    }
+    kit_pass(theme_preview);
+}
+
+static void theme_apply_cb(lv_event_t *e)
+{
+    (void)e;
+    if(!theme_candidate_engine){ ui_toast("Preview the theme again"); return; }
+    if(!theme_preview_page(0)) return;
+    theme_preview_clear(&theme_page);
+    theme_selection_apply(&theme_candidate, "settings:theme_preset");
+}
+
+static void theme_detail_build(void)
+{
+    const theme_engine_t *engine = theme_candidate_engine;
+    theme_detail = theme_overlay(engine->name);
+    lv_obj_t *body = make_list(theme_detail);
+    lv_obj_t *credit = theme_plain_box(body, 240, 22);
+    lv_obj_clear_flag(credit, LV_OBJ_FLAG_CLICKABLE);
+    uint32_t colors[3];
+    for(unsigned k = 0; k < 3; ++k) colors[k] = engine->palette[theme_variant()][theme_swatch_roles[k]];
+    int x = 100;
+    if(engine->author[0]){
+        char by[80];
+        snprintf(by, sizeof by, tr("by %s"), engine->author);
+        lv_obj_t *author = theme_text(credit, by, TF(UI_14), TC(TEXT_SECONDARY));
+        lv_point_t size;
+        lv_text_get_size(&size, by, TF(UI_14), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        int width = LV_MIN(size.x + 2, 190);
+        x = (240 - width - 50) / 2;
+        lv_obj_set_width(author, width);
+        lv_obj_align(author, LV_ALIGN_LEFT_MID, x + 50, 0);
+        theme_label_one_line(author);
+    }
+    theme_swatch(credit, colors, x, true);
+    if(engine->description[0]) theme_body_text(body, engine->description, TC(TEXT_PRIMARY));
+    unsigned count = engine->contrast[0] + engine->contrast[1];
+    if(count){
+        char notes[128];
+        snprintf(notes, sizeof notes, tr(count == 1 ? "%u contrast note (%s)" : "%u contrast notes (%s)"), count,
+                 tr(engine->contrast[0] && engine->contrast[1] ? "Dark/Light" :
+                    engine->contrast[0] ? "Dark" : "Light"));
+        theme_body_text(body, notes, TC(TEXT_MUTED));
+    }
+    lv_obj_t *buttons = theme_plain_box(body, 260, 52);
+    lv_obj_set_style_pad_top(buttons, 8, 0);
+    lv_obj_set_flex_flow(buttons, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(buttons, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(buttons, 8, 0);
+    ui_dialog_t actions = {.actions = buttons};
+    lv_obj_t *preview = ui_dialog_button(&actions, tr("Preview"), THEME_CLR_TEXT_PRIMARY, theme_preview_open, "theme.preview");
+    theme_selection_t saved = theme_selection_get();
+    bool in_use = theme_selection_matches(&saved, &theme_candidate) &&
+                  theme_selection_is_running(&theme_candidate);
+    lv_obj_t *apply = ui_dialog_button(&actions, tr(in_use ? "In use" : "Apply"),
+                                      in_use ? THEME_CLR_TEXT_SECONDARY : THEME_CLR_ACCENT_EMPHASIS,
+                                      in_use ? NULL : theme_apply_cb, "theme.apply");
+    lv_obj_set_size(preview, 116, 44);
+    lv_obj_set_size(apply, 116, 44);
+    lv_obj_set_style_radius(preview, 22, 0);
+    lv_obj_set_style_radius(apply, 22, 0);
+    lv_obj_set_style_bg_color(preview, TC(RAISED_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(apply, TC(RAISED_PRESSED), LV_STATE_PRESSED);
+    if(in_use){
+        lv_obj_add_state(apply, LV_STATE_DISABLED);
+        lv_obj_set_style_opa(apply, LV_OPA_40, LV_STATE_DISABLED);
+    }
+    kit_pass(theme_detail);
+    lv_obj_t *preview_label = lv_obj_get_child(preview, 0);
+    const lv_font_t *preview_font = lv_obj_get_style_text_font(preview_label, 0);
+    theme_label_fit(preview_label, lv_label_get_text(preview_label), preview_font, 108);
+}
+
+static void theme_entry_click(lv_event_t *e)
+{
+    const theme_picker_entry_t *row = lv_event_get_user_data(e);
+    if(theme_detail || theme_dialog) return;
+    if(row->error.code || row->missing){ theme_explain(&row->selection, &row->error, row->missing); return; }
+    theme_candidate = row->selection;
+    disktheme_finding_t error;
+    bool missing;
+    theme_candidate_engine = theme_selection_load(&theme_candidate, &error, &missing);
+    if(!theme_candidate_engine){ theme_explain(&theme_candidate, &error, missing); return; }
+    theme_detail_build();
+}
+
+static lv_obj_t *theme_entry_row(lv_obj_t *list, theme_picker_entry_t *entry, bool selected)
+{
+    lv_obj_t *row = setting_card(list);
+    kit_tag(row, KIT_ROW);
+    if (selected) picker_row_fill(row, true);
+    kit_row_layout(row, KIT_ROW_SWATCH);
+    bool available = !entry->missing && !entry->error.code;
+    theme_swatch(row, entry->swatch, 18, available);
+    const bool on_card = entry->selection.source == THEME_CARD;
+    lv_obj_t *label = theme_text(row, entry->name, TF(UI_16), available ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED));
+    kit_tag(label, KIT_ROW_TEXT);
+    lv_obj_set_width(label, 154);
+    theme_label_fit(label, entry->name, TF(UI_16), 148);
+    theme_label_one_line(label);
+    if(on_card){
+        char status[80];
+        const char *secondary = entry->author;
+        if(entry->missing) secondary = tr("Not found");
+        else if(entry->error.code){
+            snprintf(status, sizeof status, tr("Can't use - %s"), disktheme_code_name(entry->error.code));
+            secondary = status;
+        }
+        lv_obj_set_pos(label, 68, 7);
+        lv_obj_t *sub = theme_text(row, secondary, TF(UI_14), available ? TC(TEXT_SECONDARY) : TC(TEXT_MUTED));
+        kit_tag(sub, KIT_ROW_SUB);
+        lv_obj_set_pos(sub, 68, theme_stack_y(lv_obj_get_style_text_font(label, 0), 7, TF(UI_14), 27));
+        theme_label_one_line(sub);
+        lv_obj_set_width(sub, 154);
+        if(!available) lv_obj_set_style_opa(label, LV_OPA_60, 0);
+    } else lv_obj_align(label, LV_ALIGN_LEFT_MID, 68, 0);
+    if(selected){
+        lv_obj_t *tick = theme_text(row, LV_SYMBOL_OK, TF(UI_16), ui_current_accent());
+        kit_tag(tick, KIT_ICON);
+        lv_obj_align(tick, LV_ALIGN_RIGHT_MID, -16, 0);
+    }
+    ui_on(row, theme_entry_click, LV_EVENT_CLICKED, entry, "settings.detail_choice", UI_CORE);
+    theme_list_row(row);
+    return row;
+}
+
+static void theme_list_drop(lv_event_t *e)
+{
+    disktheme_budget_free(lv_event_get_user_data(e));
+}
+
+static void theme_list_build(lv_obj_t *root)
+{
+    enum { BUILTINS = THEME_PRESET_COUNT };
+    size_t bytes = (BUILTINS + THEME_CARD_MAX + 1) * sizeof(theme_picker_entry_t);
+    theme_picker_entry_t *entries = disktheme_budget_alloc(theme_engine_budget(), bytes);
+    if(!entries){ ui_toast("Out of memory"); return; }
+    memset(entries, 0, bytes);
+    lv_obj_t *list = make_list(root);
+    lv_obj_add_event_cb(list, theme_list_drop, LV_EVENT_DELETE, entries);
+    bool more;
+    unsigned card_count = theme_selection_scan(entries + BUILTINS, &more);
+    theme_selection_t saved = theme_selection_get();
+    lv_obj_t *selected = NULL;
+    for(int i = 0; i < BUILTINS; ++i){
+        theme_picker_entry_t *entry = &entries[i];
+        entry->selection = theme_selection_builtin(i);
+        bool missing;
+        theme_engine_t *engine = theme_selection_load(&entry->selection, &entry->error, &missing);
+        snprintf(entry->name, sizeof entry->name, "%s", engine ? engine->name : theme_preset_names[i]);
+        for(unsigned k = 0; k < 3; ++k)
+            entry->swatch[k] = engine ? engine->palette[theme_variant()][theme_swatch_roles[k]] : 0;
+        theme_engine_discard(engine);
+        bool current = theme_selection_matches(&saved, &entry->selection);
+        lv_obj_t *row = theme_entry_row(list, entry, current);
+        if(current) selected = row;
+    }
+    lv_obj_t *card_heading = NULL;
+    if(card_count){
+        setlist_heading(list, "On the SD card", 0);
+        card_heading = lv_obj_get_child(list, -1);
+    }
+    bool missing_selected = false;
+    unsigned found = 0;
+    for(unsigned i = 0; i < card_count; ++i){
+        theme_picker_entry_t *entry = &entries[BUILTINS + i];
+        bool current = theme_selection_matches(&saved, &entry->selection);
+        lv_obj_t *row = theme_entry_row(list, entry, current);
+        if(current){
+            selected = row;
+            missing_selected = entry->missing;
+        }
+        found += !entry->missing;
+    }
+    if(!found) theme_body_text(list, tr("More themes: put .disktheme files in Themes on the SD card."), TC(TEXT_MUTED));
+    if(more) theme_body_text(list, tr("Only 64 themes from the SD card are listed."), TC(TEXT_MUTED));
+    if(missing_selected){
+        lv_obj_update_layout(list);
+        lv_obj_scroll_to_y(list, lv_obj_get_y(card_heading), LV_ANIM_OFF);
+    } else if(selected) lv_obj_scroll_to_view(selected, LV_ANIM_OFF);
+}
+
 void setting_detail_refresh(void){
     if(!g_detail_root || !g_active) return;
+    settings_theme_leave();
     lv_obj_clean(g_detail_root);
     lv_obj_set_style_bg_color(g_detail_root, TC(CANVAS), 0);
     lv_obj_set_style_bg_opa(g_detail_root, LV_OPA_COVER, 0);
-    ui_header_cb(g_detail_root, g_active->label, detail_back_cb);   /* shared header */
+    lv_obj_t *title = ui_header_cb(g_detail_root, g_active->label, detail_back_cb);   /* shared header */
+    g_pick_back = NULL; g_pick_ck = NULL;
 
     const setting_t *s = g_active;
-    int v = get_val(s);
+    if(s->cfg_key && !strcmp(s->cfg_key, "theme_preset")){
+        theme_list_build(g_detail_root);
+        kit_pass(g_detail_root);
+        return;
+    }
+    int v = is_list_picker(s) ? picker_value(s) : get_val(s);
 
     if(s->type == ST_SLIDER){
         lv_obj_t *sl = lv_slider_create(g_detail_root);
+        kit_tag(sl, KIT_SLIDER);
         lv_obj_set_size(sl, 220, 12);
         lv_obj_set_ext_click_area(sl, 16);             /* 12 px rail + 16 above/below = 44 px touch height */
         lv_obj_align(sl, LV_ALIGN_CENTER, 0, -6);
@@ -1102,61 +1948,58 @@ void setting_detail_refresh(void){
         lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_color(vl, ui_current_accent(), 0);
         lv_obj_set_style_text_font(vl, TF(UI_20), 0);
+        g_slider_moved = 0;
         ui_on(sl, detail_slider_cb, LV_EVENT_VALUE_CHANGED, vl, "settings.detail_slider.value", UI_CORE);
         lv_obj_add_event_cb(sl, detail_slider_release_cb, LV_EVENT_RELEASED, NULL);
         lv_obj_add_event_cb(sl, detail_slider_release_cb, LV_EVENT_PRESS_LOST, NULL);
-    } else if(s->type == ST_CHOICE){
-        /* every option as a row; the current one ticked. Themes also show three colour dots (background, surface,
-         * accent) in the current Dark/Light variant, so each can be judged before picking. */
+        if(s->apply == apply_maxvol || s->apply == apply_balance)
+            lv_obj_add_event_cb(sl, detail_output_drag_cb, LV_EVENT_ALL, (void *)s);
+    } else if(is_list_picker(s)){
+        /* Every option is a row. The current choice is ticked. */
         lv_obj_t *list = make_list(g_detail_root);
         if(s->opts == i18n_lang_names) lv_obj_set_height(list, 215);
-        int is_theme = !strcmp(s->cfg_key, "theme_preset");
         int is_saver = is_saver_row(s);
         lv_obj_t *sel = NULL;
         for(int i = 0; i < s->nopts; i++){
             lv_obj_t *row = setting_card(list);
             int cur = (i == v);
-            if(cur) lv_obj_set_style_bg_color(row, TC(SURFACE_SELECTED), 0);
+            if(!picker_stays(s)) kit_tag(row, KIT_ROW);
+            if(cur) picker_row_fill(row, true);
             ui_on(row, detail_choice_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i, "settings.detail_choice", UI_CORE);
-            if(is_theme) kit_row_layout(row, KIT_ROW_SWATCH);
             int x = 18;
-            if(is_theme){
-                static const theme_color_role_t DOTS[3] = { THEME_CLR_CANVAS, THEME_CLR_SURFACE_RAISED, THEME_CLR_ACCENT_PRIMARY };
-                for(int k = 0; k < 3; k++){
-                    lv_obj_t *dot = lv_obj_create(row);
-                    lv_obj_remove_style_all(dot);
-                    lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
-                    lv_obj_set_size(dot, 16, 16);
-                    lv_obj_align(dot, LV_ALIGN_LEFT_MID, x + k * 12, 0);
-                    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-                    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-                    lv_obj_set_style_bg_color(dot, theme_preset_color(i, DOTS[k]), 0);
-                    lv_obj_set_style_border_width(dot, 1, 0);
-                    lv_obj_set_style_border_color(dot, TC(BORDER_STRONG), 0);
-                }
-                x += 3 * 12 + 14;
-            }
-            lv_obj_t *lbl = lv_label_create(row);
-            lv_label_set_text(lbl, tr(s->opts[i]));
-            lv_obj_align(lbl, LV_ALIGN_LEFT_MID, x, 0);
-            lv_obj_set_style_text_font(lbl, s->opts == i18n_lang_names ? TF(USER_16) : TF(UI_16), 0);   /* native names: any script */
-            lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
             int custom = is_saver && i == SS_CUSTOM;   /* Custom: check + chevron (it opens the Custom page) */
+            lv_obj_t *lbl = lv_label_create(row);
+            kit_tag(lbl, KIT_ROW_TEXT);
+            lv_label_set_text(lbl, tr(s->opts[i]));
+            const lv_font_t *of = s->opts == i18n_lang_names ? TF(USER_16) : TF(UI_16);   /* native names: any script */
+            lv_obj_set_style_text_font(lbl, of, 0);
+            /* Reserve space for the tick and the Custom chevron in every row state. */
+            int room = (is_saver ? (custom ? 200 : 224) : 222) - x;
+            if(!is_saver && s->opts != i18n_lang_names) picker_label_fit(lbl, tr(s->opts[i]), room);
+            lv_obj_set_width(lbl, room);
+            theme_label_one_line(lbl);
+            lv_obj_align(lbl, LV_ALIGN_LEFT_MID, x, 0);
+            lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
             if(cur){
                 lv_obj_t *ck = lv_label_create(row);
+                kit_tag(ck, KIT_ICON);
                 lv_label_set_text(ck, LV_SYMBOL_OK);
                 lv_obj_align(ck, LV_ALIGN_RIGHT_MID, custom ? -40 : -16, 0);
                 lv_obj_set_style_text_color(ck, ui_current_accent(), 0);
                 sel = row;
+                g_pick_ck = ck;
+                lv_obj_add_event_cb(ck, pick_ck_deleted, LV_EVENT_DELETE, NULL);
             }
             if(custom){
                 lv_obj_t *ch = lv_label_create(row);
+                kit_tag(ch, KIT_ROW_CHEVRON);
                 lv_label_set_text(ch, LV_SYMBOL_RIGHT);
                 lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -16, 0);
                 lv_obj_set_style_text_color(ch, TC(TEXT_SECONDARY), 0);
             }
             theme_list_row(row);
         }
+        if(is_converted(s)){ picker_finish(s, list, title, sel); return; }   /* its help line and actions are its own */
         if(sel) lv_obj_scroll_to_view(sel, LV_ANIM_OFF);   /* every picker opens with its current choice in view */
     } else if(s->type == ST_CYCLER){
         /* < value > stepper */
@@ -1172,12 +2015,14 @@ void setting_detail_refresh(void){
         lv_obj_set_style_text_color(vl, ui_current_accent(), 0);
         lv_obj_set_style_text_font(vl, TF(UI_24), 0);
         lv_obj_t *lb = lv_button_create(g_detail_root);
+        kit_tag(lb, KIT_ICON_BUTTON);
         lv_obj_remove_style_all(lb); lv_obj_set_size(lb, 48, 48);
         lv_obj_align(lb, LV_ALIGN_CENTER, -110, s->apply == apply_old_tags ? -20 : 0);
         lv_obj_t *li = lv_label_create(lb); lv_label_set_text(li, LV_SYMBOL_LEFT);
         lv_obj_set_style_text_color(li, TC(TEXT_PRIMARY), 0); lv_obj_center(li);
         ui_on(lb, detail_cycle_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)-1, "settings.detail_cycle", UI_CORE);
         lv_obj_t *rb = lv_button_create(g_detail_root);
+        kit_tag(rb, KIT_ICON_BUTTON);
         lv_obj_remove_style_all(rb); lv_obj_set_size(rb, 48, 48);
         lv_obj_align(rb, LV_ALIGN_CENTER, 110, s->apply == apply_old_tags ? -20 : 0);
         lv_obj_t *ri = lv_label_create(rb); lv_label_set_text(ri, LV_SYMBOL_RIGHT);
@@ -1192,29 +2037,12 @@ void setting_detail_refresh(void){
         lv_obj_set_style_text_font(vl, TF(UI_20), 0);
     }
 
-    /* Offer the existing scan action here; choosing a decoder never starts or cancels a scan. */
-    if(s->apply == apply_old_tags){
-        lv_obj_t *bt = lv_button_create(g_detail_root);
-        lv_obj_remove_style_all(bt);
-        lv_obj_set_size(bt, 240, 44);
-        lv_obj_set_style_radius(bt, 12, 0);
-        lv_obj_set_style_bg_opa(bt, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(bt, TC(SURFACE), 0);
-        lv_obj_set_style_bg_color(bt, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
-        lv_obj_set_style_opa(bt, LV_OPA_40, LV_STATE_DISABLED);
-        lv_obj_clear_flag(bt, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(bt, LV_ALIGN_CENTER, 0, 28);
-        old_tags_rescan_watch(bt);
-        lv_obj_t *l = lv_label_create(bt);
-        lv_label_set_text(l, tr("Rescan Library"));
-        lv_obj_set_style_text_font(l, TF(UI_16), 0);
-        lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
-        lv_obj_center(l);
-        ui_on(bt, old_tags_rescan_cb, LV_EVENT_CLICKED, NULL, "settings.old_tags_rescan", UI_CORE);
-    }
-
     /* one short line at the bottom, only for the few settings whose name alone is unclear */
     const char *desc = s->desc;
+    if(s->apply == apply_dac_filter){   /* the selected value's own line; an unknown value keeps the general line */
+        int hv = get_val(s);
+        if(hv >= 0 && hv < s->nopts) desc = HELP_DFILTER[hv];
+    }
     if(desc && desc[0]){
         lv_obj_t *d = lv_label_create(g_detail_root);
         lv_label_set_text(d, tr(desc));
@@ -1236,8 +2064,8 @@ void settings_open_detail(int idx){
     if(idx<0 || idx>=N_SETTINGS) return;
     if(TABLE[idx].type == ST_TOGGLE){ settings_reveal_row(idx); return; }
     g_active = &TABLE[idx];
-    screen_show(SCR_SETTING_DETAIL);
-    setting_detail_refresh();
+    if(screen_current() == SCR_SETTING_DETAIL) setting_detail_refresh();
+    else screen_show(SCR_SETTING_DETAIL);
 }
 
 /* open a setting's detail page by its cfg key (robust to TABLE reordering). No-op if not found. */
@@ -1274,8 +2102,8 @@ static void row_cb(lv_event_t *e){
     if(s->type == ST_READONLY) return;   /* info rows (Temperature/About) aren't tappable */
     if(setting_unavailable(s)){ ui_toast("Not supported on this firmware yet"); return; }
     g_active = s;
-    screen_show(SCR_SETTING_DETAIL);
-    setting_detail_refresh();
+    if(screen_current() == SCR_SETTING_DETAIL) setting_detail_refresh();
+    else screen_show(SCR_SETTING_DETAIL);
 }
 
 /* the scrolling column that holds setting rows, positioned in the round screen's safe area */
@@ -1290,14 +2118,15 @@ static lv_obj_t *make_list(lv_obj_t *root){
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);   /* rows on the centre line */
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    touch_scroll_attach(list);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
     return list;
 }
 
 /* one row card: a plain dark rounded pill (no accent bar - kept clean). */
 static lv_obj_t *setting_card(lv_obj_t *list){
     lv_obj_t *row = lv_button_create(list);
+    kit_tag_fill(row, KIT_ROW, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(row);
     lv_obj_set_size(row, 268, 50);   /* every list's rows are 268 wide (Library's): one margin everywhere */
     lv_obj_set_style_radius(row, 12, 0);
@@ -1369,29 +2198,48 @@ static void cp_seg_paint(void){   /* in place: a rebuild would reset the scroll 
     int pos = custom_ov_draft_get().pos;
     for(int k = 0; k < CUSTOM_OV_POS_COUNT; k++){
         if(!g_cp_seg[k]) continue;
+        kit_tag_fill(g_cp_seg[k], KIT_BUTTON, k == pos ? KIT_FILL_OTHER : KIT_FILL_NEUTRAL);
         lv_obj_set_style_bg_color(g_cp_seg[k], k == pos ? ui_current_accent() : TC(SURFACE_RAISED), 0);
         lv_obj_set_style_text_color(lv_obj_get_child(g_cp_seg[k], 0), k == pos ? theme_on_color(ui_current_accent()) : TC(TEXT_PRIMARY), 0);
     }
 }
 static void cp_pos_cb(lv_event_t *e){ custom_ov_draft_set_pos((int)(intptr_t)lv_event_get_user_data(e)); cp_seg_paint(); }
-static lv_obj_t *cp_label(lv_obj_t *row, const char *text, int y, int w, const lv_font_t *f, lv_color_t c){
+/* Centre the two line boxes and grow the card if a theme uses taller faces. */
+static void row_two_lines(lv_obj_t *top, lv_obj_t *sub, int w){
+    int h1 = lv_font_get_line_height(lv_obj_get_style_text_font(top, 0));
+    int h2 = lv_font_get_line_height(lv_obj_get_style_text_font(sub, 0));
+    int height = LV_MAX(50, h1 + h2 + 4);
+    if(height > 50) lv_obj_set_height(lv_obj_get_parent(top), height);
+    int y = (height - h1 - h2) / 2;
+    lv_obj_set_pos(top, 18, y);
+    lv_obj_set_width(top, w);
+    theme_label_one_line(top);
+    lv_obj_set_pos(sub, 18, y + h1);
+    lv_obj_set_width(sub, w);
+    theme_label_one_line(sub);
+}
+static lv_obj_t *cp_label(lv_obj_t *row, kit_role_t part, const char *text, int y, int w, const lv_font_t *f, lv_color_t c){
     lv_obj_t *l = lv_label_create(row);
+    kit_tag(l, part);
     lv_label_set_text(l, text);
-    lv_obj_set_pos(l, 18, y); lv_obj_set_size(l, w, y == 6 ? 20 : 18);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(l, 18, y); lv_obj_set_width(l, w);
     lv_obj_set_style_text_font(l, f, 0);
+    theme_label_one_line(l);
     lv_obj_set_style_text_color(l, c, 0);
     return l;
 }
 /* title + subtitle row; cb NULL = disabled (muted text, not clickable); chevron for rows that open a screen */
 static lv_obj_t *cp_row(lv_obj_t *list, const char *title, const char *sub, lv_event_cb_t cb, const char *id, int chevron){
     lv_obj_t *row = setting_card(list);
+    if(!cb) kit_tag_fill(row, KIT_CARD, KIT_FILL_NEUTRAL);
     if(cb) ui_on(row, cb, LV_EVENT_CLICKED, NULL, id, UI_CORE); else lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
     int w = chevron ? 214 : 190;   /* clear of the chevron, or of the format chip */
-    cp_label(row, tr(title), 6, w, TF(UI_16), cb ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED));
-    cp_label(row, tr(sub), 27, w, TF(UI_14), cb ? TC(TEXT_SECONDARY) : TC(TEXT_MUTED));
+    lv_obj_t *t = cp_label(row, cb ? KIT_ROW_TEXT : KIT_TEXT, tr(title), 6, w, TF(UI_16), cb ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED));
+    lv_obj_t *s = cp_label(row, KIT_ROW_SUB, tr(sub), 27, w, TF(UI_14), cb ? TC(TEXT_SECONDARY) : TC(TEXT_MUTED));
+    row_two_lines(t, s, w);
     if(chevron){
         lv_obj_t *ch = lv_label_create(row);
+        kit_tag(ch, KIT_ROW_CHEVRON);
         lv_label_set_text(ch, LV_SYMBOL_RIGHT);
         lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
         lv_obj_set_style_text_color(ch, TC(TEXT_SECONDARY), 0);
@@ -1434,9 +2282,10 @@ void settings_custom_refresh(void){
     cp_row(list, "Overlays", ov[0] ? ov : tr("None"), cp_overlays_cb, "settings.custom.overlays", 1);
     cp_row(list, "Font", custom_ov_font_name(custom_ov_draft_get().font), cp_font_cb, "settings.custom.font", 1);
     lv_obj_t *pc = setting_card(list);   /* Position: label over three 80 x 44 segments, inline (decision 78) */
+    kit_tag_fill(pc, KIT_CARD, KIT_FILL_NEUTRAL);
     lv_obj_remove_flag(pc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_height(pc, 86);
-    cp_label(pc, tr("Position"), 6, 232, TF(UI_16), TC(TEXT_PRIMARY));
+    cp_label(pc, KIT_TEXT, tr("Position"), 6, 232, TF(UI_16), TC(TEXT_PRIMARY));
     for(int k = 0; k < CUSTOM_OV_POS_COUNT; k++){
         lv_obj_t *b = lv_button_create(pc);
         lv_obj_remove_style_all(b);
@@ -1457,6 +2306,7 @@ void settings_custom_refresh(void){
     lv_obj_t *sv = lv_button_create(list);
     lv_obj_remove_style_all(sv);
     kit_button(sv);
+    kit_tag_fill(sv, KIT_BUTTON, KIT_FILL_PRIMARY);
     lv_obj_set_size(sv, 268, 50);
     lv_obj_set_style_radius(sv, 25, 0);
     lv_obj_set_style_bg_color(sv, ui_current_accent(), 0);
@@ -1494,11 +2344,11 @@ static lv_obj_t *cc_page(lv_obj_t *root, const char *title){
     ui_header_cb(root, title, cp_back_cb);
     return make_list(root);
 }
-static lv_obj_t *cc_label(lv_obj_t *row, const char *text){   /* the row's name, centred vertically on the left */
+static lv_obj_t *cc_label(lv_obj_t *row, const char *text, int room){   /* the row's name, centred vertically on the left */
     lv_obj_t *l = lv_label_create(row);
-    lv_label_set_text(l, tr(text));
+    kit_tag(l, KIT_ROW_TEXT);
+    theme_label_fit(l, tr(text), TF(UI_16), room);
     lv_obj_align(l, LV_ALIGN_LEFT_MID, 18, 0);
-    lv_obj_set_style_text_font(l, TF(UI_16), 0);
     lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
     return l;
 }
@@ -1509,8 +2359,9 @@ void settings_overlays_refresh(void){
     for(int i = 0; i < CO_N; i++){
         lv_obj_t *row = setting_card(list);
         ui_on(row, co_toggle_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i, "settings.custom.overlay", UI_CORE);
-        cc_label(row, CO_NAME[i]);
+        cc_label(row, CO_NAME[i], 176);
         lv_obj_t *sw = lv_switch_create(row);
+        kit_tag(sw, KIT_TOGGLE);
         lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_size(sw, 52, 28);
         lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -14, 0);
@@ -1522,10 +2373,15 @@ void settings_overlays_refresh(void){
 static void cf_paint(void){   /* in place: a row cannot delete itself inside its own event */
     int f = custom_ov_draft_get().font;
     for(int k = 0; k < CUSTOM_OV_FONT_COUNT; k++){
-        if(!g_cf_row[k]) continue;
-        lv_obj_set_style_bg_color(g_cf_row[k], k == f ? TC(SURFACE_SELECTED) : TC(SURFACE), 0);
-        lv_obj_set_style_bg_opa(g_cf_row[k], k == f || !theme_trait(THEME_TRAIT_FLAT_LISTS) ? LV_OPA_COVER : LV_OPA_TRANSP, 0);   /* selected rows and all non-flat rows use COVER; unselected flat-list rows stay transparent */
-        if(k == f) lv_obj_remove_flag(g_cf_ck[k], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(g_cf_ck[k], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_t *row = g_cf_row[k];
+        if(!row) continue;
+        bool selected = k == f;
+        bool blob = picker_row_fill(row, selected);
+        bool native_fill = !blob && (selected || !theme_trait(THEME_TRAIT_FLAT_LISTS));
+        lv_obj_set_style_bg_opa(row, native_fill ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        kit_tag_fill(row, KIT_CHOICE_ROW, selected ? KIT_FILL_PRIMARY : KIT_FILL_NONE);
+        if(selected) lv_obj_remove_flag(g_cf_ck[k], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_cf_ck[k], LV_OBJ_FLAG_HIDDEN);
     }
 }
 static void cf_pick_cb(lv_event_t *e){ custom_ov_draft_set_font((int)(intptr_t)lv_event_get_user_data(e)); cf_paint(); }
@@ -1535,9 +2391,10 @@ void settings_font_refresh(void){
     lv_obj_t *list = cc_page(g_cf_root, "Font");
     for(int k = 0; k < CUSTOM_OV_FONT_COUNT; k++){
         lv_obj_t *row = setting_card(list);
+        kit_tag_fill(row, KIT_ROW, KIT_FILL_OTHER);
         lv_obj_set_height(row, 56);   /* room for the sample */
         ui_on(row, cf_pick_cb, LV_EVENT_CLICKED, (void*)(intptr_t)k, "settings.custom.font_pick", UI_CORE);
-        cc_label(row, custom_ov_font_name(k));
+        cc_label(row, custom_ov_font_name(k), 104);
         lv_obj_t *box = lv_obj_create(row);   /* the sample time in the choice's REAL clock face, scaled to a 26 px digit height */
         lv_obj_remove_style_all(box);
         lv_obj_clear_flag(box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -1599,6 +2456,7 @@ void settings_create(lv_obj_t *root){
         ui_on(row, cat_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)g, "settings.cat", UI_CORE);
 
         lv_obj_t *lbl = lv_label_create(row);
+        kit_tag(lbl, KIT_CATEGORY_TEXT);
         lv_label_set_text(lbl, tr(GROUPS[g]));
         lv_obj_set_pos(lbl, 18, 15);
         lv_obj_set_width(lbl, 210);
@@ -1607,6 +2465,7 @@ void settings_create(lv_obj_t *root){
         lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
 
         lv_obj_t *ch = lv_label_create(row);   /* drill-down chevron */
+        kit_tag(ch, KIT_ROW_CHEVRON);
         lv_obj_clear_flag(ch, LV_OBJ_FLAG_CLICKABLE);
         lv_label_set_text(ch, LV_SYMBOL_RIGHT);
         lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
@@ -1627,6 +2486,7 @@ void settings_row_values_refresh(void){
         lv_obj_t *o = g_list_rows[i];
         const radio_row_t *rr = radio_row((const void *)TABLE[i].apply);
         if(rr) radio_switch_paint(rr, o);
+        else if(is_inline_pair(&TABLE[i])) seg_paint(o, i);
         else if(TABLE[i].type == ST_TOGGLE){
             if(get_val(&TABLE[i])) lv_obj_add_state(o, LV_STATE_CHECKED);
             else lv_obj_remove_state(o, LV_STATE_CHECKED);
@@ -1655,9 +2515,9 @@ static void radio_row_cb(lv_event_t *e){
 static void radio_switch_cb(lv_event_t *e){
     int idx = (int)(uintptr_t)lv_event_get_user_data(e);
     const radio_row_t *rr = idx >= 0 && idx < N_SETTINGS ? radio_row((const void *)TABLE[idx].apply) : NULL;
-    if(!rr || rr->pending()) return;
+    if(!rr) return;
     setlist_scroll_remember();
-    rr->power(!rr->shown());
+    rr->toggle();
     settings_row_values_refresh();
 }
 /* Visible radio rows follow outside changes (Quick Settings, stock, reconciliation, a start settling) once a second.
@@ -1735,30 +2595,38 @@ void setlist_refresh(void){
         radio_rows += rr != NULL;
 
         lv_obj_t *row = setting_card(list);
-        ui_on(row, rr ? radio_row_cb : row_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)i, "settings.row", UI_CORE);
+        const int seg = is_inline_pair(s);       /* only its two segments take taps */
+        if(!seg) ui_on(row, rr ? radio_row_cb : row_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)i, "settings.row", UI_CORE);
 
         lv_obj_t *lbl = lv_label_create(row);
+        kit_tag(lbl, KIT_ROW_TEXT);
         lv_label_set_text(lbl, tr(s->label));
-        lv_obj_set_pos(lbl, 18, 6);
-        lv_obj_set_size(lbl, 232, 20);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+        lv_obj_set_x(lbl, 18);   /* the first theme pass measures the row inset */
         lv_obj_set_style_text_font(lbl, TF(UI_16), 0);
         lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
 
         char b[24]; const char *value = val_text(s, b, sizeof b);
         lv_obj_t *vl = lv_label_create(row);
+        kit_tag(vl, KIT_ROW_SUB);
         lv_label_set_text(vl, value);
-        lv_obj_set_pos(vl, 18, 27);
-        lv_obj_set_size(vl, 232, 18);
-        lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
+        lv_obj_set_x(vl, 18);
         lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_set_style_text_font(vl, s->opts == i18n_lang_names ? TF(USER_14) : TF(UI_14), 0);
         lv_obj_set_style_text_color(vl, (s->type==ST_READONLY || setting_unavailable(s)) ? TC(TEXT_MUTED) : TC(TEXT_SECONDARY), 0);
+        if(seg){                                 /* the value line becomes the two-segment control */
+            lv_obj_delete(vl);
+            g_list_rows[i] = seg_row_build(row, lbl, i);
+            lv_obj_add_event_cb(g_list_rows[i], setting_value_deleted, LV_EVENT_DELETE, (void *)(uintptr_t)i);
+            theme_list_row(row);
+            continue;
+        }
+        if(s->type != ST_ACTION && s->type != ST_TOGGLE && !rr) row_two_lines(lbl, vl, 232);
         if(s->type == ST_ACTION && !rr){
             /* Measure both captions with their final theme faces; a long name wraps beside the action. */
             lv_point_t sz;
             int32_t vw;
-            if(theme_kit()->style){
+            if(theme_engine_active()) kit_pass(row);
+            else if(theme_kit()->style){
                 theme_kit()->style(row, KIT_ROW);
                 theme_kit()->style(lbl, KIT_ROW_TEXT);
                 theme_kit()->style(vl, KIT_ROW_SUB);
@@ -1778,7 +2646,7 @@ void setlist_refresh(void){
             lv_obj_set_y(lbl, 10 + (h - lv_obj_get_height(lbl)) / 2);
             lv_obj_set_pos(vl, 250 - vw, 10 + (h - lv_obj_get_height(vl)) / 2);
             lv_obj_set_height(row, h + 20);
-            if(theme_kit()->row_decor) theme_kit()->row_decor(row, lbl);
+            if(!theme_engine_active() && theme_kit()->row_decor) theme_kit()->row_decor(row, lbl);
         }
         if(s->apply == system_check_update_open){
             g_ota_dot = lv_obj_create(row);
@@ -1797,12 +2665,12 @@ void setlist_refresh(void){
              * A row has no help line unless its name alone is unclear (setting_t.desc): then one short line sits
              * below the label. The row is as tall as its content and the switch is centred on it.
              * A radio row's switch is its own target (radio_switch_cb); the rest of the row opens or starts it. */
-            if(theme_kit()->style){
+            if(theme_engine_active()) kit_pass(row);
+            else if(theme_kit()->style){
                 theme_kit()->style(row, KIT_ROW);
                 theme_kit()->style(lbl, KIT_ROW_TEXT);
                 theme_kit()->style(vl, KIT_ROW_SUB);
             }
-            kit_isolate(row);  /* preserve the measured height and the real switch through later passes */
             const int has_help = s->desc && s->desc[0];
             lv_obj_set_size(lbl, rr ? 170 : 174, LV_SIZE_CONTENT);   /* a radio caption ends before the switch target, also at a theme's x24 */
             lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
@@ -1819,7 +2687,12 @@ void setlist_refresh(void){
                 lv_obj_set_width(reason, 232);
                 lv_label_set_long_mode(reason, LV_LABEL_LONG_WRAP);
                 lv_obj_set_x(reason, lv_obj_get_style_x(vl, 0));
+                if(theme_engine_active()){
+                    kit_tag(reason, KIT_ROW_SUB);
+                    kit_pass(reason);
+                }
             }
+            kit_isolate(row);
             lv_obj_t *sw = lv_switch_create(row);
             lv_obj_remove_flag(sw, (rr ? LV_OBJ_FLAG_CHECKABLE : LV_OBJ_FLAG_CLICKABLE) | LV_OBJ_FLAG_SCROLLABLE);
             if(rr){
@@ -1832,7 +2705,7 @@ void setlist_refresh(void){
             else if(get_val(s)) lv_obj_add_state(sw, LV_STATE_CHECKED);
             if(!rr && setting_unavailable(s)) lv_obj_add_state(sw, LV_STATE_DISABLED);
             lv_obj_update_layout(row);
-            if(theme_kit()->row_decor) theme_kit()->row_decor(row, lbl);
+            if(!theme_engine_active() && theme_kit()->row_decor) theme_kit()->row_decor(row, lbl);
             lv_obj_update_layout(row);
             /* Caption and switch share one line (10 px above, the taller of the two); a reason and a kept help line stack
              * below it; the row ends 10 px under its last line. No help line: the row is exactly that tall, no gap. */

@@ -166,6 +166,8 @@ class ValidationTests(unittest.TestCase):
                               '-noappend', '-no-xattrs', '-processors', '1'],
                              msys_paths=(1, 2), capture_output=True)
             self.assertEqual(result.returncode, 0)
+            with ib._export_archive(str(sq), unsq, td) as archive:
+                self.assertEqual(ArchiveFS(archive).read_bytes(b'data'), bytes(range(256)) * 4096)
             original = sq.read_bytes()
             used = struct.unpack_from('<Q', original, 40)[0]
             for pos, length in ((0, 4), (len(original) // 2, 256), (used - 64, 64), (used // 2, len(original))):

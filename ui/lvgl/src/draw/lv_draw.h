@@ -188,6 +188,17 @@ void lv_draw_wait_for_finish(void);
 void lv_draw_dispatch_request(void);
 
 /**
+ * diskOS: start watching one dispatch sweep for progress (see draw_buf_flush in lv_refr.c).
+ */
+void lv_draw_sweep_begin(void);
+
+/**
+ * diskOS: true when, since lv_draw_sweep_begin(), a layer buffer allocation failed and no task ran,
+ * became ready or queued, or was removed.
+ */
+bool lv_draw_sweep_stalled(void);
+
+/**
  * Get the total number of draw units.
   */
 uint32_t lv_draw_get_unit_count(void);

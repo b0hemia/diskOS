@@ -68,7 +68,8 @@ int power_battery_charging_decide(int state, long current_now);
  * so it is tried again later. `last_input_ms` is a lv_tick timestamp of the latest touch or key. */
 int  power_idle_tick(uint32_t now_ms, uint32_t limit_secs, int playing, uint32_t last_input_ms, int (*request)(void));
 void power_idle_reset(void);
-enum { POWER_HOLD_RECEIVER = 1u << 0, POWER_HOLD_CAST = 1u << 1, POWER_HOLD_AIRPLAY = 1u << 2, POWER_HOLD_EXTERNAL = 1u << 3 };
+enum { POWER_HOLD_RECEIVER = 1u << 0, POWER_HOLD_CAST = 1u << 1, POWER_HOLD_AIRPLAY = 1u << 2, POWER_HOLD_EXTERNAL = 1u << 3,
+       POWER_HOLD_CHARGEOFF = 1u << 4 };   /* CHARGEOFF: stock charge-off mode (below); stock holds its own idle timer on USB */
 /* UI thread only. Each source releases only its own hold. */
 void power_set_hold(unsigned source, int on);
 /* Takeover: the player's own idle power-off (unsynced kill) must be off before diskOS's idle timer may run. One step of the
@@ -90,9 +91,8 @@ typedef enum { PW_SLEEP_WAIT, PW_SLEEP_PAUSE, PW_SLEEP_DISARM, PW_SLEEP_SHUTDOWN
 pw_sleep_act_t power_sleep_decide(uint32_t armed_ms, uint32_t elapsed_ms, int guarded, int playing, int action);
 
 /* ---- SD-safe shutdown ---- */
-/* PW_PROTECTED: the hand-off did not complete. The 0806 = 0 cancel is sent (retried until it is queued), but a queued frame
- * is not a confirmed cancel and 0806 has no read-back, so a stock power-off may still be pending: the card stays CLOSED and
- * every shutdown request is refused until the player has restarted (power_shutdown_new_generation) or the Disc reboots. */
+/* PW_PROTECTED keeps admission closed. An unconfirmed 0806 cancel is retried while its generation is current.
+ * A checked close also holds across UI and player restarts if it cannot prove the original mount is writable. */
 typedef enum { PW_OFF, PW_DRAIN, PW_SYNC, PW_HANDOFF, PW_PROTECTED } pw_phase_t;
 typedef struct power_ops {
     void     (*quiesce_begin)(void *ctx);        /* close SD admission (new writers/leases refused), stop scans and decoders */
@@ -113,6 +113,22 @@ typedef struct power_ops {
 #define POWER_CANCEL_RETRY_MS 2000u
 #define POWER_ANNOUNCE_DRAIN_MS 1500u   /* player-announced power-off: the player kills us ~3 s after the frame, so drain gets this long, then sync runs anyway */
 #define POWER_HANDOFF_MS 20000u   /* after the player is told to power off, this long before we call it failed */
+typedef enum { PW_CLOSE_READY, PW_CLOSE_BUSY, PW_CLOSE_USB, PW_CLOSE_HELD, PW_CLOSE_LOCAL } pw_close_start_t;
+typedef struct {
+    power_ops_t base;                         /* admission, clock, notices and timer cancel */
+    pw_close_start_t (*reserve)(void *ctx);    /* ownership and the boot-scoped hold */
+    int (*valid)(void *ctx);                   /* 1 current, 0 invalid, -1 pending announcement */
+    int (*start)(void *ctx, int restore);      /* close/restore worker; 0 started */
+    int (*poll)(void *ctx);                    /* 0 running, SD_CLOSE_* once reaped */
+    void (*cancel)(void *ctx);                /* request cancellation, keep ownership until reaped */
+    int (*verify)(void *ctx, int result);     /* fresh mount and ownership check */
+    int (*terminal)(void *ctx, int restart);  /* 0 handed off, -1 failed */
+    int (*reopen)(void *ctx);                 /* original mount verified rw; drops persistent hold */
+    void (*leaving)(void *ctx, int restart);
+    void (*release)(void *ctx);              /* optional, after final proof or worker collection */
+} power_close_ops_t;
+#define POWER_CLOSE_DRAIN_MS 10000u
+int power_close_begin(const power_close_ops_t *ops, int restart, int battery);
 int  power_shutdown_begin(const power_ops_t *ops);   /* 0 started, -1 already running or ops incomplete */
 pw_phase_t power_shutdown_tick(void);                /* call often; PW_OFF when idle or finished-with-failure */
 pw_phase_t power_shutdown_phase(void);
@@ -124,7 +140,49 @@ pw_phase_t power_shutdown_phase(void);
  * If a shutdown is already running (sleep timer, idle, Shut down) it is joined, not restarted: it only loses its
  * reopen/cancel-on-failure behaviour. Returns 1 when it started the sequence, 0 otherwise, -1 when ops are incomplete. */
 int  power_shutdown_announced(const power_ops_t *ops, unsigned gen);
-void power_shutdown_new_generation(void);            /* the player restarted (new ipc generation): clears PW_PROTECTED, reopens the card */
+void power_shutdown_new_generation(void);            /* recover legacy holds; a checked close keeps its own hold */
+
+/* ---- power-key hold: charge-off mode (aa03 value 0002) and the power-key shutdown screen ----
+ * Stock (see the ipc.c aa03 comment): a power-key hold on USB power, the first since the
+ * player started, puts the player in charge-off mode (aa03 0002): playback closed, the Disc keeps running until the cable
+ * is pulled or the key is held again, which then run the normal power-off (aa03 0000). Stock mq_ui shows a full-screen
+ * charging state with no buttons. diskOS shows the shared dialog "Charging" / "Charged" + battery % + how to turn off,
+ * over a scrim that takes every touch, until the player restarts or the power-off takes over.
+ *
+ * Two compile-time switches, both set to today's behaviour:
+ *   POWER_CHARGEOFF_CLOSES_CARD  0: the card stays open in charge-off mode; the 0000 path closes it within the player's
+ *                                   ~3 s warning, as on a battery hold.
+ *                                1: at 0002 the card is closed (admission shut, drain, `sync`) and stays closed until the
+ *                                   player restarts. On 0000 the announced shutdown still closes admission and runs its
+ *                                   own bounded drain and flush; the earlier charge-off flush may have finished, failed,
+ *                                   or still be running.
+ *   POWER_KEY_UI_ON_V240         0: the charge-off dialog and the lit power-key shutdown run on V2.57 only (V2.40 shows
+ *                                   what it showed before). 1: also on V2.40, whose player has the same branch
+ *                                   (mq_player V2.40 0x4de940-0x4de974, 0x4deb94-0x4debe4); V2.40's UI side is not traced. */
+#ifndef POWER_CHARGEOFF_CLOSES_CARD
+#define POWER_CHARGEOFF_CLOSES_CARD 0
+#endif
+#ifndef POWER_KEY_UI_ON_V240
+#define POWER_KEY_UI_ON_V240 0
+#endif
+/* Pure: what one charge-off poll does. n = ipc_chargeoff_announced() count in player generation gen. */
+typedef struct { int have, active; unsigned gen, seen; } pw_chargeoff_t;
+enum { PW_CHG_NONE = 0, PW_CHG_ENTER = 1, PW_CHG_LEAVE = 2 };
+int  power_chargeoff_step(pw_chargeoff_t *s, unsigned n, unsigned gen, int supported);
+/* The card in charge-off mode (only with POWER_CHARGEOFF_CLOSES_CARD): close admission, wait until every admitted writer
+ * has drained (no deadline: charge-off can last hours, and the 0000 power-off runs its own bounded drain), `sync`, then
+ * stay closed; nothing reopens it but power_shutdown_new_generation. A failed step also stays closed. A shutdown that is
+ * already running has closed admission itself: the hold is still taken, so its failure (pw_fail) cannot reopen the card.
+ * Refused (-1) when already held or ops are incomplete. The ops' sync functions must not share state with the shutdown
+ * sequence's. */
+typedef enum { PW_CHG_CARD_OPEN, PW_CHG_CARD_DRAIN, PW_CHG_CARD_SYNC, PW_CHG_CARD_CLOSED } pw_chg_card_t;
+int  power_chargeoff_card_begin(const power_ops_t *ops);
+pw_chg_card_t power_chargeoff_card_tick(void);
+pw_chg_card_t power_chargeoff_card_state(void);
+/* Set by the player-announced power-off poll when it started the sequence with diskOS's panel dark on a firmware where
+ * the power-key screen runs: the main loop lights the panel for the closing animation (stock always shows its
+ * "Shutting down..." screen lit). Read-and-clear. A shutdown diskOS requested (sleep timer, idle, battery) never sets it. */
+int  power_take_shutdown_wake(void);
 
 #ifndef POWER_CORE_ONLY
 /* product wiring (main.c / settings.c): real SD quiesce, `sync` child, ipc_send_cmd, toast */
@@ -134,18 +192,38 @@ int  power_apply_charge(int on);
  * reading, *report the report state, for logging. */
 int  power_charging(long *current_now, int *report);
 int  power_shutdown_request(void);
+int  power_restart_request(void);
+void power_close_show_pending(void);
+int power_close_polling(void);
+int power_sd_children_pending(void);
+int ui_sd_close_usb_busy(void);
+int ui_sd_close_mount_idle(void);
+pw_close_start_t ui_sd_close_reserve_mount(void);
+int ui_sd_close_player(long *pid, unsigned long long *start);
+
 /* UI thread, using the existing 3 s status poll; these run during playback and screen-off too. */
 int power_battery_capacity(void);   /* percent, -1 when missing/malformed/out of range */
 void power_battery_observe(int capacity, int charging);
 void power_battery_tick(void);
 int power_battery_shutdown_with(const power_ops_t *o, int screen_lit);
-/* power_shutdown_request with the ops and the panel state given (the host tests drive it with fakes): power_shutdown_begin, then
- * the closing animation only when it returned 0. */
+/* Legacy drain/flush plus the animation, used by the host display harness. */
 int  power_shutdown_request_with(const power_ops_t *o, int screen_lit);
 /* Main loop, every pass: when the player has announced a power-off (ipc_poweroff_announced), run power_shutdown_announced once
- * per player generation with the real SD quiesce, `sync` child and beam end. Never a prompt (aa03 value 0002). */
+ * per player generation with the real SD quiesce, `sync` child and beam end. Never on aa03 value 0002 (charge-off mode, ipc.h). */
 void power_poll_player_poweroff(void);
 int  power_shutdown_announced_with(const power_ops_t *o, int screen_lit, unsigned gen);   /* + the closing animation when it started */
+int  power_key_ui_supported(void);   /* V2.57, or V2.40 with POWER_KEY_UI_ON_V240: the charge-off dialog and the lit shutdown */
+/* Main loop, every pass, right after power_poll_player_poweroff and before input, the sleep timer and power_tick: enter
+ * charge-off mode on a new aa03 0002 (dialog, idle hold, queued beam starts and Return to Disc dropped, beams end, the card
+ * per the switch), leave it when the player restarts. A generation the power-off poll has not processed yet waits for the
+ * next pass. Returns PW_CHG_ENTER on the pass that entered (the main loop then lights the panel), PW_CHG_LEAVE, or
+ * PW_CHG_NONE. */
+int  power_chargeoff_poll(void);
+/* Status poll (3 s): the dialog's battery percentage (-1 = unreadable, the last value stays). */
+void power_chargeoff_observe(int capacity);
+int  power_chargeoff_active(void);   /* the dialog is up: a modal for the screen manager and OTA, no keyboard keep-awake */
+/* Build (or update) the charge-off dialog for `capacity` percent; also used by the host render harness. */
+void power_chargeoff_show(int capacity);
 uint32_t power_next_deadline(void);
 void power_tick(uint32_t last_input_ms, int playing);   /* main loop: shutdown state machine, idle timer, temperature notice */
 void power_note_input(void);    /* a physical key was pressed (volume) */

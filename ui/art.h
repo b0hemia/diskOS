@@ -2,11 +2,18 @@
 /* Copyright (C) 2026 diskOS contributors */
 #ifndef ART_H
 #define ART_H
+#include <stdint.h>
 #include "art_identity.h"
 /* Worker-only resolution. known is a previously decoded picture, never a guessed album key.
  * Returns 0 rendered, 8 verified equal (no output copied/decoded), -1 failed, -2 cancelled. */
 int art_resolve(const char *track, const char *cover, const char *thumb, const char *bg,
                 int cancellable, unsigned gen, const art_picture_id *known, art_resolution *result);
+struct stat;
+/* Match a fresh worker-observed file revision to an unsupported embedded cover.
+ * The folder basename has static lifetime, or is NULL if no folder cover was used.
+ * An unavailable revision or a busy lookup returns 0. */
+int art_cover_hint(const char *track, const struct stat *revision,
+                   uint64_t revision_generation, const char **folder_cover);
 /* Decode the track's embedded cover and write three BMPs in one ffmpeg pass:
  * cover_bmp (148px), thumb_bmp (42px Home thumb), backdrop_bmp (360px blurred).
  * Returns 0 on success, non-zero if there's no usable cover. */
@@ -34,7 +41,6 @@ int art_bmp_valid(const char *path, int n);
 /* 1 valid, 0 malformed, -1 validation I/O failure. */
 int art_bmp_check(const char *path, int n);
 /* Mix the track's sidecar cover files (name/size/mtime) into a hash, for cache invalidation. */
-#include <stdint.h>
 void art_sidecar_signature(const char *track, uint64_t *h);
 /* Stronger worker-only source revision, independent of the stable SD thumbnail key. */
 int art_source_signature(const char *track, uint64_t *h);

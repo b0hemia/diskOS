@@ -17,23 +17,26 @@ Use requirements.txt for pyusb 1.3.1 (BSD-3-Clause), PyCryptodome 3.23.0
 Provision these build dependencies offline and retain their exact wheel/source
 hashes. The freeze recipe does not install packages.
 
-Prepare native tools separately with vendor/setup-macos.sh. It already installs
-LZO when missing and pins libusb 1.0.30, squashfs 4.7.5, LZO 2.10, lz4 1.10.0,
-xz 5.8.4 and zstd 1.5.7_1. That source-setup script uses Homebrew; the freeze
-script does not call it. Keep the existing macos-arm64 source archives, patch
-and formula snapshots and the usbboot source/recipe with the release.
+Prepare native tools separately with `vendor/setup-macos.sh`. It uses Xcode
+Command Line Tools and the SDK from `xcrun` to build for macOS 11.0. It verifies
+the SHA-256 pins of the archives and Darwin patch in `corresponding-source/macos-arm64/`
+before building the native tools and libraries. Keep those inputs and the
+`usbboot` source and setup recipe with the release.
 
 Create an externally retained JSON input lock with two maps, `repo` and
 `python`: keys are relative paths, values are lowercase SHA256. `repo` covers
 all files in diskos_installer, payload, flash, build (except build/dist),
 licenses, corresponding-source, src, spl-src, ui, vendor/macos-<arch>, plus
-LICENSE, NOTICE.md, README.md, SPL_SOURCE.md, requirements.txt, docs/INSTALL.md
-and docs/MACOS_RECOVERY.txt. `python` covers every regular file below
+the native setup recipe `vendor/setup-macos.sh`, LICENSE, NOTICE.md, README.md,
+SPL_SOURCE.md, requirements.txt, docs/INSTALL.md and docs/MACOS_RECOVERY.txt.
+`python` covers every regular file below
 sys.base_prefix, including installed packages/frameworks, except *.pyc and
 __pycache__. Dereferenced internal symlinks are hashed by their relative name.
 Review the inputs and retain the lock SHA256 independently. Supply that digest
 as the third build argument; the build checks every recorded hash and requires
 complete coverage. Do not generate and trust a lock in the same build step.
+Regenerate the input lock after the vendor outputs change, then review it and
+retain the new lock SHA256 independently before freezing.
 No macOS binary hashes are asserted before the actual inputs are available.
 
 ## Notices and corresponding source required before freezing
@@ -73,7 +76,13 @@ packages. macos_links.py resolves every non-system load within the app,
 rewrites it to @loader_path, and rejects external LC_RPATH, unresolved loads,
 escaping symlinks and missing architecture slices. Only /usr/lib and
 /System/Library are external exceptions. Ad-hoc signatures are mandatory and
-verified; failure aborts. Doctor proves LZO packing/extraction and libusb loading.
+verified. After signing and before `doctor`, `build/build-macos.sh` runs
+`build/check_macos_minos.py` on the app. It checks every Mach-O slice and rejects
+a missing macOS minimum-version load command, a minimum above 11.0, or a symbol
+table import of `_pipe2` or `_dup3`. `build/stage-release.sh` runs the same check
+on the staged macOS vendor tree and on existing `diskos-installer-macos-*.tar.gz`
+archives supplied with `--artifact`. Follow the [prebuilt app staging steps](NATIVE_TOOLS.md#pinned-macos-arm64-build-inputs)
+to preserve the app tarball. Doctor checks LZO packing/extraction and libusb loading.
 The final MANIFEST records every binary hash, package file hash, symlink target
 and pinned package version. macos_release.py preserves app modes/symlinks in a
 stable-header archive; byte-identical independent signed freezes are not claimed.

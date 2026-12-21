@@ -4,9 +4,10 @@
 # The stock player prepares the card with "umount /tmp/sdcard" followed by "rm -rf /tmp/sdcard" and never
 # checks whether the umount succeeded. When the card is busy (still mounted) the delete runs on the
 # mounted card and empties it. This wrapper refuses any rm whose operand is the card mountpoint or
-# anything under it; the exact mountpoint gets the stock's legitimate "remove a stale empty dir" via a
-# NON-recursive rmdir (EBUSY while mounted, fine when empty and unmounted). Everything else is passed to
-# the real rm unchanged. The decision is made before any logging; logging is best-effort and can never
+# anything under it, except one exact call described below (stock's update staging folder); the exact
+# mountpoint gets the stock's legitimate "remove a stale empty dir" via a NON-recursive rmdir (EBUSY
+# while mounted, fine when empty and unmounted). Everything else is passed to the real rm unchanged.
+# The decision is made before any logging; logging is best-effort and can never
 # fall through to the real rm. Canonical paths also cover relative paths, repeated slashes,
 # dot components and symlink aliases. This is a guard for rm, not a block-device write filter.
 # Logging is evidence, not a prerequisite: it writes to NAND, and the caller here is the stock player
@@ -16,6 +17,29 @@ log_bg() {
     { [ -f /usr/data/diskos_rmguard.log ] && [ "$(/bin/busybox wc -c < /usr/data/diskos_rmguard.log 2>/dev/null)" -gt 65536 ]; } \
         || echo "$(/bin/busybox date '+%F %T' 2>/dev/null) $1" >> /usr/data/diskos_rmguard.log 2>/dev/null
 }
+
+# One exact exception: stock's own update starts with "rm -rf /tmp/sdcard/SNOWSKY_DISC_update_images" to
+# clear the staging folder it downloads or unzips into (plain stock firmware deletes it the same way). If a
+# failed attempt left that folder behind and the delete is refused, every later update fails. Allowed only as
+# that exact call: the -rf flag and that one operand; a real directory (not a link) whose canonical path is
+# itself; the card mounted at /tmp/sdcard; and nothing mounted at or under the folder, so a delete cannot
+# cross into another filesystem. Any other form, or anything else on the card, falls through to the refusal.
+staging_ok() {
+    card=0
+    while read -r _dev mnt _rest || [ -n "$mnt" ]; do
+        case "$mnt" in
+            /tmp/sdcard) card=1 ;;
+            /tmp/sdcard/SNOWSKY_DISC_update_images|/tmp/sdcard/SNOWSKY_DISC_update_images/*) return 1 ;;
+        esac
+    done < /proc/mounts
+    [ "$card" = 1 ]
+}
+if [ "$#" = 2 ] && [ "$1" = -rf ] && [ "$2" = /tmp/sdcard/SNOWSKY_DISC_update_images ] && [ -d "$2" ] && [ ! -L "$2" ] \
+   && [ "$(/bin/busybox readlink -f -- "$2" 2>/dev/null)" = "$2" ] \
+   && cd -P /tmp/sdcard && staging_ok && [ . -ef /tmp/sdcard ]; then
+    log_bg "allowed: rm $*" &
+    exec /bin/busybox rm -rf -- "${2##*/}"
+fi
 
 options=1
 for a in "$@"; do

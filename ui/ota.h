@@ -77,6 +77,10 @@ int  ota_trial_decided(const ota_paths_t *p);
 int  ota_pcm_running(const ota_paths_t *p);                           /* 1 = some playback substream is RUNNING */
 int  ota_health_write(const ota_paths_t *p);                          /* 1 = wrote <updates>/healthy for the running trial build */
 int  ota_revert_write(const ota_paths_t *p);                          /* 1 = wrote <updates>/revert (user chose "Go back") for the running trial */
-int  ota_rollback_take(const ota_paths_t *p);                         /* 1 = boot reported a rolled-back update (marker removed) */
+/* The boot's rollback marker (contract section 5), read once: it is removed first and a reason is returned only when the
+ * removal succeeded, so a marker that cannot be removed is never reported again and again. failed = the failed version
+ * (A-Za-z0-9._-, at most 32 characters) or "" when absent or malformed. */
+enum { OTA_RB_NONE = 0, OTA_RB_CRASHLOOP, OTA_RB_VERIFY, OTA_RB_UNHEALTHY, OTA_RB_USER, OTA_RB_UNKNOWN };
+int  ota_rollback_take(const ota_paths_t *p, char *failed, size_t n);  /* OTA_RB_*: NONE = no marker */
 const char *ota_err_text(int code);                                   /* exact user text (contract section 6); NULL for OK */
 #endif

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 /* Verified RE data points (see RE_CATALOGUE / the V228 delta):
  *   V2.09  gain set = tag 0645   (no 0649 handler)
@@ -21,7 +22,25 @@ static const struct { int ver; const char *tag; } GAIN_MAP[] = {
     { 240, "0649" },
     /* V2.57: 0649 (RE-confirmed handler identity), Low/High verified by ear on the owner's Disc 2026-09-29. */
     { 257, "0649" },
+    /* V2.73: 0649 handler SAME as V2.57 (IPC.md:95); Low/High still wants a by-ear check on a V2.73 Disc. */
+    { 273, "0649" },
 };
+
+/* V2.73 (MAIN_OS_VER=273) is decided per capability from docs/reports/fw273/IPC.md and the V2.73 mq_player
+ * (P273@x): a capability is on only where its stock handler is unchanged, or changed with no effect diskOS sees.
+ * Each predicate below names its V2.73 decision. Held back outside this file (gates stay V2.57-only or older):
+ *   Bluetooth codec (bt.c ui_bt_codec_set, main.c route_bt, settings.c bt_codec row): 06b3 body changed, BT stack
+ *     rebuilt (IPC.md:94).
+ *   stock folder listing and folder Play All (folderbrowser.c fb_stock_begin / fb_play_entry / cue header, main.c
+ *     ui_play_folder_all): 0624 now asynchronous, a408 format UNVERIFIED (IPC.md:86); a202 dir_pos (IPC.md:82).
+ *   power-key UI (power.c power_key_ui_supported): aa03 0002 charge-off notice gone (IPC.md:101-104).
+ *   key relay (main.c sender_keys) and BT auto-next (main.c ipc_bt_autonext_poll): player key and BT paths
+ *     changed (IPC.md:94, :102-103).
+ *   source and output switching (main.c source_send / ui_source_switch / ui_output_blocked / USB reissue): 06d5 defers
+ *     the mode apply, standalone 0657 runs a state helper first, 0666 changes DSD/ISO open-mode; audible effect
+ *     unverified (IPC.md:83-84, :116).
+ *   USB audio out and its host-role restore (modes.c out_usb_capable, modes_usb_notice): new USB output path
+ *     (IPC.md:171). */
 
 static int parse_os_ver(void){
     FILE *f = fopen("/etc/product_version/version.in", "r");
@@ -51,37 +70,52 @@ static int parse_os_ver(void){
     return ver > 0 ? ver : 0;
 }
 
+static pthread_once_t version_once = PTHREAD_ONCE_INIT;
+static int cached_version;
+
+static void read_version_once(void){
+    cached_version = parse_os_ver();
+}
+
 int fw_os_ver(void){
-    static int cached = -1;                                 /* -1 = not read yet */
-    if(cached < 0) cached = parse_os_ver();
-    return cached;
+    pthread_once(&version_once, read_version_once);
+    return cached_version;
 }
 
 /* The player generations whose local-init handshake / direct SD mount diskOS drives. Kept as two
  * distinct predicates (not a single >= check) so a future firmware can gain one without the other. */
+/* V2.73 held for both: the player's local-start and SD-mount paths were not compared, and 0666 changed (IPC.md:84);
+ * off until a V2.73 boot log shows the V2.57 handshake works. */
 int fw_needs_localplayer_init(void){ int v = fw_os_ver(); return v == 240 || v == 257; }
 int fw_needs_direct_sd_mount(void){  int v = fw_os_ver(); return v == 240 || v == 257; }
 
-/* V2.57 uses stock single-control edits; older players retain write-and-select. */
+/* V2.57 uses stock single-control edits; older players retain write-and-select.
+ * V2.73 held: 0675/0678/0689 changed, PEQ filter types now validated (IPC.md:91); filterType:0 survival UNVERIFIED. */
 int fw_custom_peq_writable(void){ int v = fw_os_ver(); return v == 209 || v == 228 || v == 240 || v == 257; }
 int fw_peq_band_edit(void){ return fw_os_ver() == 257; }
 
 /* V2.57's player arbitrates the radios at boot: with both Wi-Fi and Bluetooth saved on it keeps Bluetooth, turns
  * Wi-Fi off and saves WIFI_STATUS=0 (P257@0x4ecf94..0x4ed030; absent from V2.40). diskOS waits for startup
  * arbitration before restoring its own saved Wi-Fi intent (wifi.c radio reconciliation). */
-int fw_has_radio_boot_arbitration(void){ return fw_os_ver() == 257; }
-int fw_fav_play_by_love_id(void){ return fw_os_ver() == 257; }
+/* V2.73 on: the same both-on test and WIFI_STATUS=0 save, one byte lower (P273@0x52d620-0x52d6dc; shift IPC.md:187). */
+int fw_has_radio_boot_arbitration(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
+/* V2.73 on: 0100 keeps the type-6 MY_LOVE path (IPC.md:85); its new DLNA-mode branch hits every 0100 alike. */
+int fw_fav_play_by_love_id(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
+/* V2.73 held: the power-key handler tail was rewritten and aa23 now reaches /ui twice (IPC.md:102-103, :109). */
 int fw_power_key_driveable(void){ return fw_os_ver() == 257; }
 /* 0648 = set ARTIST_CLASS_TYPE (Artist / Album Artist grouping) on every supported player: resolved tag -> dispatch
  * entry -> handler with tools/fw_tag_handler.py (V2.57 0x4f1ed0, V2.40 0x4e8c68, V2.28 0x4da3bc: all
  * player_handle_set_artist_class_type; V2.09 the same table slot, thunk 0x4127b0, RE_CATALOGUE). Unknown: never. */
-int fw_artist_class_settable(void){ int v = fw_os_ver(); return v == 209 || v == 228 || v == 240 || v == 257; }
+/* V2.73 on: 0648 only adds a list-version flag call before saving (IPC.md:93). */
+int fw_artist_class_settable(void){ int v = fw_os_ver(); return v == 209 || v == 228 || v == 240 || v == 257 || v == 273; }
 /* 0687 = player_handle_set_folder_jump_song on V2.28 0x4da28c, V2.40 0x4e8a84, V2.57 0x4f1c58 (tools/fw_tag_handler.py).
  * V2.09's 0687 reaches an unnamed handler that COMMAND_MAP lists as a media getter: never send it there. */
-int fw_folder_jump_settable(void){ int v = fw_os_ver(); return v == 228 || v == 240 || v == 257; }
+/* V2.73 on: 0687 SAME (IPC.md:96). */
+int fw_folder_jump_settable(void){ int v = fw_os_ver(); return v == 228 || v == 240 || v == 257 || v == 273; }
 /* 064d = player_handle_set_track_display on V2.40 0x4e8b24 and V2.57 0x4f1cf8; no 064d tag on V2.09/V2.28. The player
  * only stores it (stock's own UI draws the numbers), so diskOS's Track Numbers works everywhere and sends it here. */
-int fw_track_display_settable(void){ int v = fw_os_ver(); return v == 240 || v == 257; }
+/* V2.73 on: 064d SAME (IPC.md:96). */
+int fw_track_display_settable(void){ int v = fw_os_ver(); return v == 240 || v == 257 || v == 273; }
 
 const char *fw_gain_tag(void){
     int v = fw_os_ver();
@@ -92,5 +126,7 @@ const char *fw_gain_tag(void){
 
 /* V2.40/V2.57 report source changes to /ui. V2.09/V2.28 use the socket only
  * (P240 0x4e8078; P209 0x496f0c; P228 0x4d9b10). Backend presence is insufficient. */
+/* V2.73 held: 0201 has a new AirPlay (DACP) branch (IPC.md:87); receiver play/pause/next not checked. */
 int fw_airplay_receiver(void){ int v = fw_os_ver(); return v == 240 || v == 257; }
+/* V2.73 held: 0657 now defers during 06d5 and reorders its state helper (IPC.md:83); device-proven on V2.57 only. */
 int fw_beam_interlock(void){ return fw_os_ver() == 257; }

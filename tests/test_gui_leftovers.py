@@ -117,7 +117,7 @@ class GuiLeftovers(unittest.TestCase):
                 mock.patch.object(gui.service, "do_restore",
                                   side_effect=lambda params, rep, conf: seen.append(dict(params)) or {}):
             app._set_mode("restore")
-            self.assertIsNone(app.restore_fw_var)
+            self.assertEqual(app.restore_fw_var.get(), "")   # own empty field beside the saved image
             app._on_action()
             self._until_worker(app)
         self.assertEqual(seen, [{"firmware": None}])

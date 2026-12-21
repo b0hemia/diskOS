@@ -78,6 +78,38 @@ class RestorePlan(NamedTuple):
     reason: str = None
 
 
+class SourcePlan(NamedTuple):
+    """Where each part of an operation comes from. main: "zip", "stock", "ota_set" (FiiO's signed OTA set, V2.73
+    only) or "backup" (the saved image / a firmware chosen later). recovery: the ZIP version the unreadable-page
+    reference is read from (V2.73 shares V2.57's recovery; with V2.73's own ZIP as the firmware, that ZIP), or None."""
+    base: str
+    main: str
+    recovery: str = None
+
+
+def source_plan(base=None, firmware=None, stock=None, recovery_zip=None,
+                ota_versions=firmware_catalogue.OTA_SET_VERSIONS):
+    """One place for the --base/--firmware/--stock/--recovery-zip rules. base None = the existing behaviour."""
+    if base is not None and base not in ota_versions and base not in firmware_catalogue.CATALOGUE:
+        raise UnknownVersion('No supported firmware version %r' % (base,), action='choose --base 257 or 273')
+    if base in ota_versions:
+        if stock:
+            raise FirmwareResolveError(
+                'V2.73 comes only from FiiO\'s signed update files or FiiO\'s V2.73 ZIP, not from a rootfs file',
+                action='remove --stock (pass FiiO\'s V2.73 ZIP with --firmware, or use --recovery-zip with a '
+                       'V2.57 or V2.73 ZIP if you have one)')
+        if firmware:        # FiiO's V2.73 ZIP is its own recovery reference; the service checks the file itself
+            if recovery_zip:
+                raise FirmwareResolveError('--recovery-zip is not needed with the V2.73 ZIP',
+                                           action='remove --recovery-zip: the V2.73 ZIP is the recovery reference')
+            return SourcePlan(base, 'zip', base)
+        return SourcePlan(base, 'ota_set', firmware_catalogue.RECOVERY_REFERENCE)
+    if recovery_zip:
+        raise FirmwareResolveError('--recovery-zip is only for --base 273',
+                                   action='for other versions pass the firmware ZIP with --firmware')
+    return SourcePlan(base, 'zip' if firmware else 'stock' if stock else 'backup')
+
+
 def _name(catalogue, version):
     return catalogue.CATALOGUE[version].name
 
@@ -88,8 +120,8 @@ def resolve_firmware(version, run_lock=None, on_event=None, catalogue=firmware_c
 
     cached() rehashes and removes a corrupt owned entry (slice 1), so a damaged
     cache file is re-acquired. Needs the held installer run lock for acquisition."""
-    if version not in catalogue.CATALOGUE:
-        raise UnknownVersion('No supported firmware version %r' % (version,),
+    if version not in catalogue.CATALOGUE or version in getattr(catalogue, 'OTA_SET_VERSIONS', ()):
+        raise UnknownVersion('No supported firmware version %r' % (version,),    # V2.73 downloads as an OTA set
                              action='choose one of the listed versions')
     path = catalogue.cached(version, run_lock)
     if path is not None:
@@ -112,7 +144,8 @@ def identify_zip(path, expected=None, catalogue=firmware_catalogue):
 
     Only a candidate whose pinned size matches is hashed. Raises UnknownFirmware
     (not an official pinned ZIP) or WrongVersion (a valid ZIP of another version
-    than `expected`); the file is never copied, moved or deleted."""
+    than `expected`, which may also be several versions); the file is never copied, moved or deleted."""
+    wanted = (expected,) if isinstance(expected, str) else expected
     if sys.platform == 'darwin' and os.path.isdir(path):
         raise UnknownFirmware('Safari unpacked the firmware ZIP. A folder cannot be verified against the recorded ZIP checksum.',
                               action='In Safari, right-click the FiiO download link and choose Download Linked File, '
@@ -131,10 +164,10 @@ def identify_zip(path, expected=None, catalogue=firmware_catalogue):
             continue
         except OSError as exc:
             raise UnknownFirmware('Cannot read that file: %s' % exc.strerror) from exc
-        if expected is not None and version != expected:
-            raise WrongVersion('That file is %s, but %s was chosen' % (
-                _name(catalogue, version), _name(catalogue, expected)),
-                action='pick the matching version, or choose the %s ZIP' % _name(catalogue, expected))
+        if wanted is not None and version not in wanted:
+            names = ' or '.join(_name(catalogue, v) for v in wanted)
+            raise WrongVersion('That file is %s, but %s was chosen' % (_name(catalogue, version), names),
+                action='pick the matching version, or choose the %s ZIP' % names)
         return ZipIdentity(version, path)
     raise UnknownFirmware('That file is not one of the official FiiO firmware ZIPs this installer supports',
                           action='download it again from FiiO, or use Get firmware')
@@ -144,7 +177,9 @@ def space_needed(version, zip_path=None):
     """Bytes the extract + build + backup staging of `version` may need. With no `zip_path`
     the ZIP's expansion is budgeted at its pinned size (a conservative stand-in)."""
     rootfs = imagebuild.PINNED_ROOTFS[version][1]
-    if zip_path is not None:
+    if version in firmware_catalogue.OTA_SET_VERSIONS:
+        expansion = UNPACKED_BUDGET           # no ZIP: the OTA set's images are assembled in the workspace
+    elif zip_path is not None:
         with zipfile.ZipFile(zip_path) as zf:
             expansion = sum(i.file_size for i in zf.infolist())
     else:
@@ -232,6 +267,11 @@ def plan_restore(version=None, rep=None):
     existence. Valid and matching `version` (or `version` None) -> action "backup"; otherwise
     action "firmware" for `version`. Read-only: backups and the pointer are never touched."""
     mver, path, why = _backup_problem(rep)
+    if mver == '273' and version in (None, '273'):      # V2.73 is reused only when recorded as V2.73; else rebuilt (as service)
+        gen = state.current_generation()
+        m = state.read_manifest(gen) if gen else None
+        if not (m and m.get('main_os_ver') == '273'):
+            mver, why = None, 'the saved V2.73 backup has no base record'
     if mver is not None and (version is None or version == mver):
         return RestorePlan('backup', mver, backup_path=path)
     if mver is not None:
@@ -239,6 +279,6 @@ def plan_restore(version=None, rep=None):
     if version is None:
         raise FirmwareResolveError('Cannot restore: %s' % why,
                                    action='choose the Disc\'s firmware version so I can fetch it')
-    if version not in firmware_catalogue.CATALOGUE:
+    if version not in firmware_catalogue.CATALOGUE and version not in firmware_catalogue.OTA_SET_VERSIONS:
         raise UnknownVersion('No supported firmware version %r' % (version,))
     return RestorePlan('firmware', version, reason=why)

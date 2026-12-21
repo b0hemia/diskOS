@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "config.h"
@@ -62,6 +63,11 @@ static void slider_release_cb(lv_event_t *e){
     cfg_set_int("accent_color", g_pending_rgb);
 }
 
+static void slider_reset_cb(lv_event_t *e){
+    (void)e;
+    g_pending_changed = 0;
+}
+
 static void dynamic_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     cfg_set_int("accent_mode", 0);
@@ -98,11 +104,12 @@ static lv_obj_t *mk_slider(lv_obj_t *root, int y, int max){
     /* a drag that ends in press-lost (finger slid off) must persist too, else the live
      * static accent never gets written and reverts to dynamic on next boot. */
     lv_obj_add_event_cb(sl, slider_release_cb, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(sl, slider_reset_cb, LV_EVENT_INDEV_RESET, NULL);
     return sl;
 }
 static void mk_label(lv_obj_t *root, int y, const char *txt){
     lv_obj_t *l = lv_label_create(root);
-    lv_label_set_text(l, txt); lv_obj_set_pos(l, 56, y);
+    lv_label_set_text(l, tr(txt)); lv_obj_set_pos(l, 56, y);
     lv_obj_set_style_text_color(l, TC(TEXT_MUTED), 0);
     lv_obj_set_style_text_font(l, TF(UI_14), 0);
 }
@@ -129,6 +136,7 @@ void colorpick_create(lv_obj_t *root){
 
     /* "Album Art" (dynamic) button */
     g_dyn_btn = lv_button_create(root);
+    kit_tag_fill(g_dyn_btn, KIT_BUTTON, KIT_FILL_NEUTRAL);
     lv_obj_remove_style_all(g_dyn_btn);
     lv_obj_set_pos(g_dyn_btn, 100, 282); lv_obj_set_size(g_dyn_btn, 160, 40);
     lv_obj_set_style_radius(g_dyn_btn, 20, 0);
@@ -136,6 +144,6 @@ void colorpick_create(lv_obj_t *root){
     lv_obj_set_style_bg_opa(g_dyn_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(g_dyn_btn, TC(OUTLINE_BRIGHT), 0);
     ui_on(g_dyn_btn, dynamic_cb, LV_EVENT_CLICKED, NULL, "colorpick.dynamic", UI_CORE);
-    lv_obj_t *dl=lv_label_create(g_dyn_btn); lv_label_set_text(dl, "Album Art");
+    lv_obj_t *dl=lv_label_create(g_dyn_btn); lv_label_set_text(dl, tr("Album Art"));
     lv_obj_set_style_text_color(dl, TC(TEXT_PRIMARY), 0); lv_obj_center(dl);
 }

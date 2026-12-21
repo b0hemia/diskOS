@@ -341,10 +341,24 @@ ota_marker() {   # <reason> <failed version> : the UI shows this once (contract 
 }
 
 ota_rollback() {  # <reason> <failed version> <failed sha or empty>
-    log "ota: ROLLBACK ($1) of ${2:-?} -> ${3:+remembering $3; }previous good or flashed build"
-    if [ -n "$3" ]; then
-        { [ -f "$UPD/rejected" ] && tail -n 7 "$UPD/rejected"; echo "$3"; } > "$UPD/rejected.tmp" 2>/dev/null \
-            && mv -f "$UPD/rejected.tmp" "$UPD/rejected" 2>/dev/null
+    # Only a real failure is remembered in `rejected` (boot and the UI refuse that build until a reflash): a crash loop.
+    # A verify rollback has no trusted sha (its caller passes none). A trial that was not confirmed in time (unhealthy:
+    # no proof saved, e.g. no playback or a full /usr/data) or that the user sent back (user) may be staged again later.
+    # A duplicate staged before this rollback must not start a fresh trial this boot.
+    rolled_sha=$3
+    log "ota: ROLLBACK ($1) of ${2:-?}"
+    if [ "$1" = crashloop ]; then
+        if [ -z "$rolled_sha" ]; then
+            # No verified identity to compare. Boot the fallback and leave pending for next boot.
+            defer_pending=1
+        elif [ ! -d "$UPD/rejected" ] &&
+             { if [ -f "$UPD/rejected" ]; then tail -n 7 "$UPD/rejected"; else :; fi &&
+               printf '%s\n' "$rolled_sha"; } > "$UPD/rejected.tmp" 2>/dev/null &&
+             mv -f "$UPD/rejected.tmp" "$UPD/rejected" 2>/dev/null; then
+            log "ota: recorded crash-loop sha $rolled_sha in rejected"
+        else
+            log "ota: could not record crash-loop sha $rolled_sha in rejected"
+        fi
     fi
     rm -rf "$UPD/active" 2>/dev/null; rm -f "$UPD/trial" "$UPD/trial.crashed" "$UPD/trial.launched" "$UPD/healthy" 2>/dev/null
     ota_marker "$1" "$2"
@@ -353,6 +367,7 @@ ota_rollback() {  # <reason> <failed version> <failed sha or empty>
 ota_select() {
     ota_enabled || return 0
     CH_DIR=; CH_KIND=; O_DIR=
+    rolled_sha=; defer_pending=0
     # good.prev = the previous good build, kept until the promoted one has been re-verified on a LATER boot
     if [ ! -d "$UPD/good" ] && [ -d "$UPD/good.prev" ]; then mv "$UPD/good.prev" "$UPD/good" 2>/dev/null; fi
     rm -rf "$UPD/incoming" 2>/dev/null
@@ -432,11 +447,12 @@ ota_select() {
     rm -f "$UPD/revert" 2>/dev/null
 
     # 2. a newly staged bundle: verify it again, then start its trial
-    if [ -z "$CH_DIR" ] && [ ! -d "$UPD/active" ] && [ -d "$UPD/pending" ]; then
+    if [ "$defer_pending" = 0 ] && [ -z "$CH_DIR" ] && [ ! -d "$UPD/active" ] && [ -d "$UPD/pending" ]; then
         _fl=$OTA_MINUI; [ "$((_acc + 1))" -gt "$_fl" ] && _fl=$((_acc + 1))
         _pending_rc=1
         if [ -f "$UPD/pending/ready" ]; then ota_bundle_ok "$UPD/pending" "$_fl"; _pending_rc=$?; fi
-        if [ "$_pending_rc" = 0 ] && ! { [ -f "$UPD/rejected" ] && grep -qx "$O_SHA" "$UPD/rejected"; }; then
+        if [ "$_pending_rc" = 0 ] && [ "$O_SHA" != "$rolled_sha" ] &&
+           ! { [ -f "$UPD/rejected" ] && grep -qx "$O_SHA" "$UPD/rejected"; }; then
             printf 'boots=1\nsha256=%s\n' "$O_SHA" > "$UPD/trial.tmp" 2>/dev/null \
                 && mv -f "$UPD/trial.tmp" "$UPD/trial" 2>/dev/null
             rm -f "$UPD/healthy" "$UPD/trial.crashed" "$UPD/trial.launched" 2>/dev/null
@@ -522,6 +538,7 @@ reset_history() {
         TO rm -f "$_reset" || return 1
     done
     log "flash: history cleared -> install embedded baseline (OTA suppressed this boot)"
+    return 0  # A failed diagnostic append must not cancel a completed reset.
 }
 if [ "$RESET_PENDING" = 1 ]; then
     reset_history || { log "flash: reset failed -> stock; retry next boot"; exit 0; }
@@ -560,18 +577,40 @@ fi
 # the ONLY source in v1.1.3. It is staged to a local temp and must pass verify_ui; it is re-verified and
 # published below. If it is absent or fails verification, nothing is installed and stock boots.
 copied=0; src=
-stage_tmp() { { [ -n "$OTA_SRC" ] && ln "$EMBED" /usr/data/.mq_ui.tmp 2>/dev/null; } || TO cp "$EMBED" /usr/data/.mq_ui.tmp 2>/dev/null; }
+copy_tmp() {
+    _avail=$(TO df -Pk /usr/data 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print $4}')
+    if _cp_error=$(LC_ALL=C TO cp "$EMBED" "$_tmp_ui" 2>&1); then return 0; else _rc=$?; fi
+    _msg="stage: cp $EMBED failed (rc=$_rc, size=$MSIZE bytes, available before copy=${_avail:-unknown} KiB): ${_cp_error:-no diagnostic}"
+    # Keep evidence for this boot even when userdata cannot accept a log line.
+    _report=$(mktemp /tmp/diskos-stage.XXXXXX 2>/dev/null) && printf '%s\n' "$_msg" > "$_report"
+    log "$_msg"
+    return 1
+}
+stage_tmp() {
+    _tmp_ui=/usr/data/.mq_ui.tmp
+    _rejected=/usr/data/mq_ui.rejected
+    [ ! -e "$_tmp_ui" ] && [ ! -L "$_tmp_ui" ] || return 1
+    if [ -n "$OTA_SRC" ] && ln "$EMBED" "$_tmp_ui" 2>/dev/null; then return 0; fi
+    copy_tmp && return 0
+    case "$_cp_error" in *': No space left on device') ;; *) return 1 ;; esac
+    [ "$RESET_PENDING" = 0 ] && [ ! -L "$_rejected" ] && [ -f "$_rejected" ] || return 1
+    TO rm -f "$_tmp_ui" && verify_ui "$EMBED" && TO rm -f "$_rejected" || return 1
+    log "stage: reclaimed quarantined UI after ENOSPC; retrying copy once"
+    copy_tmp
+}
 EMBED=${OTA_SRC:-/opt/diskos/mq_ui}     # OTA_SRC: the chosen signed bundle's mq_ui (already verified above)
 if [ -f "$EMBED" ]; then
     # Embedded copy lives in the read-only rootfs we just flashed. TO-bound the cp for consistency
     # (a NAND read fault shouldn't stall boot), and verify_ui the temp IN-BRANCH. A signed bundle's binary is
     # hard-linked when it can be (no second copy on the small /usr/data); verify_ui hashes the very inode.
-    if stage_tmp && verify_ui /usr/data/.mq_ui.tmp; then
+    if ! stage_tmp; then
+        log "UI staging failed ($EMBED)"
+    elif verify_ui /usr/data/.mq_ui.tmp; then
         copied=1; src=embedded; log "staged verified UI from embedded rootfs copy ($EMBED)"
         [ "$replacing_ui_log" != 1 ] || log "replacing unverified /usr/data/mq_ui with the verified build"
     else
         rm -f /usr/data/.mq_ui.tmp 2>/dev/null
-        log "embedded UI absent or failed verify"
+        log "staged UI failed verification ($EMBED)"
     fi
 fi
 

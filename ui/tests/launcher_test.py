@@ -27,8 +27,13 @@ harness = r'''
 #include <errno.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <stdatomic.h>   /* the pasted launch-status code uses atomic_uint/atomic_fetch_add/atomic_load */
 static volatile sig_atomic_t g_bounded_pgid = 0;   /* real one lives with run_bounded in main.c */
 static volatile sig_atomic_t g_bounded_pid = 0;    /* ditto: the direct child, killed with or without a group */
+/* The SD-close player check pasted with the launch code reads these; the real ones live elsewhere in main.c. */
+static _Atomic int g_sd_hold = 0;
+static _Atomic int g_launch_verdict = -1;
+static int route_player_identity(long *pid, unsigned long long *start){ (void)pid; (void)start; return -1; }
 /* Observe the REAL handoff instead of replacing the program. */
 static int fake_execv(const char *path, char *const argv[]);
 #define execv(p,a) fake_execv((p),(a))
@@ -91,22 +96,43 @@ int main(int argc, char **argv){
         if(dead == 0) _exit(0);
         waitpid(dead, NULL, 0);
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=1 local=1 pid=%ld\n",(long)getpid()); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==1);
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=10 local=10 pid=%ld\n",(long)getpid()); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==-1);            /* a substring match would have accepted this */
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=1 local=1 pid=%ld\n",(long)dead); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==-1);            /* the player that earned it is gone */
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"nonsense\n"); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==-1);
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=1 local=1 pid=%ldjunk\n",(long)getpid()); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==-1);            /* trailing junk must not be silently ignored */
         unlink(LAUNCH_STATUS_PATH);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==-1);            /* absent is never "safe" */
+        /* The status record is CACHED per thread until launch_record_invalidate(). */
+        f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=1 local=1 pid=%ld\n",(long)getpid()); fclose(f);
+        assert(launch_status_get()==-1);            /* (a) no invalidate: the rewrite is NOT seen, the cached verdict stays */
+        launch_record_invalidate();
+        assert(launch_status_get()==1);             /* (b) after the invalidate the new content IS judged */
+        launch_record_invalidate();
+        assert(launch_status_get()==1);             /* (c) invalidate with an unchanged file gives the same verdict */
+        unlink(LAUNCH_STATUS_PATH);
+        assert(launch_status_get()==1);             /* (a) an unlink is not seen either without an invalidate */
+        launch_record_invalidate();
+        assert(launch_status_get()==-1);            /* (b) ...and is judged after it */
+        launch_record_invalidate();
+        assert(launch_status_get()==-1);            /* (c) unchanged (still absent) gives the same verdict */
         /* Once a verdict has been accepted, a DIFFERENT player must not inherit it - otherwise a
          * watchdog respawn that never ran our launcher would keep the card open. */
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=1 local=1 pid=%ld\n",(long)getpid()); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==1);             /* pins this generation */
         f=fopen(LAUNCH_STATUS_PATH,"w"); assert(f); fprintf(f,"guard=1 local=1 pid=%ld\n",(long)getppid()); fclose(f);
+        launch_record_invalidate();                 /* the UI does this when the file observer reports a change */
         assert(launch_status_get()==-1);            /* a different live process cannot adopt it */
         unlink(LAUNCH_STATUS_PATH);
         puts("PASS stale, malformed, junk-suffixed and foreign-pid verdicts are all rejected");

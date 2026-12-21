@@ -130,3 +130,6 @@ build/release/
 *.log
 *.tmp
 .DS_Store
+
+# --- Linux onefile release outputs ---
+/dist/

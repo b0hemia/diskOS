@@ -3,6 +3,8 @@
 #include "fwcaps.h"
 #include "theme.h"
 #include "theme_kit.h"
+#include "theme_engine.h"
+#include "theme_selection.h"
 #include "screens.h"
 #include "ipc.h"
 #include "config.h"
@@ -80,11 +82,20 @@ static int tile_local_blocked(int id){
 }
 
 static lv_obj_t *g_qs_root;
+static int g_bt_tile_on;
 static lv_obj_t *g_bright;
 static lv_obj_t *g_prev_glyph, *g_next_glyph;
 static lv_obj_t *g_pp_glyph;                 /* transport play/pause glyph (NULL when transport is off) */
 static lv_obj_t *g_tile_dot[QT_COUNT];       /* the circle per shown tile, recoloured on refresh */
 static lv_obj_t *g_tile_lbl[QT_COUNT];       /* its caption (the ring style colours it too) */
+/* Grid columns are 84 px wide, leaving a 4 px gap between captions. */
+#define QS_CAP_W 80
+static struct {
+    lv_obj_t *parent;
+    const lv_font_t *font;
+    int room, spacing;
+    char text[100];
+} g_caption[QT_COUNT];
 static lv_obj_t *dim_tile, *dim_cap;         /* the Favourite tile (circle, caption) currently dimmed while casting (cleared when the tiles are rebuilt) */
 
 /* the drawer shows at most this many tiles - one fewer with the transport row, so the second row never
@@ -105,7 +116,7 @@ static int beam_active(void){ return ui_cast_phase() == 2 && *ui_cast_device(); 
 static int qtile_is_on(int id){
     switch(id){
         case QT_WIFI:    return wifi_control_on();
-        case QT_BT:      return bt_radio_on();   /* actual radio state, not just the persisted intent */
+        case QT_BT:      return bt_power_pending() || bt_radio_on();
         case QT_EQ:      return cfg_get_int("eq_preset", 0) > 0;
         case QT_SHUFFLE: return cfg_get_int("work_mode", 0) == 1;
         case QT_GAPLESS: return cfg_get_int("gapless", 0) == 1;
@@ -119,10 +130,33 @@ static int qtile_is_on(int id){
 }
 
 static void tile_paint(int id, int on);
+/* A pending start dims the tile like the Settings switch; it stays enabled so a long press still opens the page. */
+static void bt_tile_dim(void){
+    lv_opa_t want = bt_power_pending() ? LV_OPA_50 : LV_OPA_COVER;
+    lv_obj_t *o[2] = { g_tile_dot[QT_BT], g_tile_lbl[QT_BT] };
+    for(int i = 0; i < 2; i++)
+        if(o[i] && lv_obj_get_style_opa(o[i], 0) != want) lv_obj_set_style_opa(o[i], want, 0);
+}
 /* paint a tile, then centre its icon by INK (after the theme's final font: icon glyphs sit high or low in their line, so
  * centring the line box left them 2 px low in some themes); word tiles (terminal) keep their baseline */
+static lv_color_t tile_off(void){
+    const theme_engine_t *engine = theme_engine_active();
+    return engine ? theme_engine_ink(engine->qs_off, ui_current_accent()) : TC(CONTROL_OFF);
+}
+static bool tile_ring(void){
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine) return engine->ring_tile;
+#ifdef DISKOS_HOST
+    return theme_trait(THEME_TRAIT_QS_RING);
+#else
+    return false;
+#endif
+}
+static void caption_fit(int id, int on);
 static void tile_recolor(int id, int on){
+    if(id == QT_BT){ g_bt_tile_on = on; bt_tile_dim(); }
     tile_paint(id, on);
+    if(id != QT_BEAM) caption_fit(id, on);
     if(g_tile_dot[id]) ui_glyph_center_ink(lv_obj_get_child(g_tile_dot[id], 0));
 }
 static void tile_paint(int id, int on){
@@ -134,20 +168,13 @@ static void tile_paint(int id, int on){
         kit_keep(c);                                  /* the theme painted it: the styling pass leaves it */
         theme_kit()->qs_tile(c, g, g_tile_lbl[id], on, toggle); return;
     }
+#ifdef DISKOS_HOST
     if(theme_trait(THEME_TRAIT_QS_RING)){
-        /* lit = accent ring + a faint accent halo (a wide translucent outline: no blur, cheap on this CPU) with an
-         * accent glyph and caption; off = a plain dark disc */
-        lv_obj_set_style_bg_color(c, on ? TC(SURFACE) : TC(SURFACE_RAISED), 0);
-        lv_obj_set_style_border_width(c, on ? 2 : 0, 0);
-        lv_obj_set_style_border_color(c, TC(ACCENT_PRIMARY), 0);
-        lv_obj_set_style_outline_width(c, on ? 5 : 0, 0);
-        lv_obj_set_style_outline_color(c, TC(ACCENT_PRIMARY), 0);
-        lv_obj_set_style_outline_opa(c, LV_OPA_20, 0);
-        if(g) lv_obj_set_style_text_color(g, on ? TC(ACCENT_PRIMARY) : TC(TEXT_PRIMARY), 0);
-        if(g_tile_lbl[id]) lv_obj_set_style_text_color(g_tile_lbl[id], on ? TC(ACCENT_PRIMARY) : TC(TEXT_SECONDARY), 0);
+        kit_ring_tile(c, g, g_tile_lbl[id], on, TC(ACCENT_PRIMARY));
         return;
     }
-    lv_obj_set_style_bg_color(c, on ? ui_current_accent() : TC(CONTROL_OFF), 0);
+#endif
+    lv_obj_set_style_bg_color(c, on ? ui_current_accent() : tile_off(), 0);
     if(g) lv_obj_set_style_text_color(g, on ? TC(ON_ACCENT) : TC(TEXT_PRIMARY), 0);   /* on the accent fill when lit */
 }
 
@@ -171,7 +198,14 @@ static void tile_short_cb(lv_event_t *e){
     if(tile_local_blocked(id)) return;
     switch(id){
         case QT_WIFI:      { int on = wifi_toggle(); tile_recolor(QT_WIFI, on); ui_toast(on ? "Turning on Wi-Fi..." : "Wi-Fi off"); } break;
-        case QT_BT:        { int on = bt_toggle(); if(on < 0) break; tile_recolor(QT_BT, on); ui_toast(on ? "Turning on Bluetooth..." : "Bluetooth off"); } break;
+        case QT_BT: {
+            if(bt_power_pending()) break;
+            int on = bt_power_set(!g_bt_tile_on);
+            if(on < 0) break;
+            ui_status_refresh();
+            tile_recolor(QT_BT, qtile_is_on(QT_BT));
+            ui_toast(on ? "Turning on Bluetooth..." : "Bluetooth off");
+        } break;
         case QT_EQ:        eq_toggle(); break;
         case QT_SEARCH:    screen_show(SCR_SEARCH); break;
         case QT_RESCAN:    ui_rescan_library(); break;
@@ -215,9 +249,7 @@ static void tile_short_cb(lv_event_t *e){
             if(ui_theme_reload_setting("quick","outdoor",was) != 0) cfg_set_int("outdoor", was);   /* refused (scan): nothing changes */
         } break;
         case QT_THEME: {                                            /* next colour preset */
-            int was = theme_preset();
-            cfg_set_int("theme_preset", (was + 1) % THEME_PRESET_COUNT);
-            if(ui_theme_reload_setting("quick","theme_preset",was) != 0) cfg_set_int("theme_preset", was);
+            theme_selection_cycle();
         } break;
     }
 }
@@ -246,7 +278,7 @@ static void build_tile(lv_obj_t *root, int id, int x, int y){
     lv_obj_set_size(c, 58, 58);
     lv_obj_align(c, LV_ALIGN_TOP_MID, x, y);
     lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(c, qtile_is_on(id) ? ui_current_accent() : TC(CONTROL_OFF), 0);
+    lv_obj_set_style_bg_color(c, qtile_is_on(id) ? ui_current_accent() : tile_off(), 0);
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
     lv_obj_set_style_opa(c, LV_OPA_80, LV_STATE_PRESSED);   /* gentle press dim on either state colour */
     lv_obj_set_ext_click_area(c, 4);
@@ -275,14 +307,14 @@ static void build_tile(lv_obj_t *root, int id, int x, int y){
 
     g_tile_dot[id] = c;
     g_tile_lbl[id] = lb;
-    if(theme_trait(THEME_TRAIT_QS_RING)){               /* upper-case bold captions, ring styling */
-        char up[24];
+    if(tile_ring()){               /* upper-case bold captions, ring styling */
+        char up[100];
         lv_label_set_text(lb, theme_upper(up, sizeof up, tr(t->cap)));
         lv_obj_set_style_text_font(lb, TF(UI_12), 0);
         lv_obj_align(lb, LV_ALIGN_TOP_MID, x, y + 64);
-        tile_recolor(id, qtile_is_on(id));
     }
-    if(theme_kit()->qs_tile) tile_recolor(id, qtile_is_on(id));
+    /* The theme can move these captions out of the grid before the first fit. */
+    if(tile_ring() || theme_kit()->qs_tile) tile_paint(id, qtile_is_on(id));
 }
 
 /* ---- Beam tile caption + live state (Cast 21) -------------------------------------------------------
@@ -290,35 +322,77 @@ static void build_tile(lv_obj_t *root, int id, int x, int y){
  * while the drawer is shown on a lit screen (the nphub_poll_sync pattern: started by a build or a refresh, deleted by its own next tick once
  * the drawer is left or the screen is dark; the wake refresh starts it again), and it touches the tile only when the session changed. */
 int ui_screen_backlight_on(void);
+static lv_timer_t *g_bt_tile_timer;
+
+static void bt_tile_tick(lv_timer_t *t){
+    if(screen_current() != SCR_QUICK || !g_tile_dot[QT_BT] || !ui_screen_backlight_on()){
+        lv_timer_delete(t); g_bt_tile_timer = NULL;
+        return;
+    }
+    int on = qtile_is_on(QT_BT);
+    if(on != g_bt_tile_on) tile_recolor(QT_BT, on);
+    else bt_tile_dim();
+}
 static lv_timer_t *g_beam_tm;
 static char g_beam_raw[100];   /* the caption text last set, before any theme case change or shortening */
-static int  g_beam_on = -1, g_beam_maxw;
-static const lv_font_t *g_beam_font;
-/* Repaints the tile when the session, the caption font or the room for the caption changed. A long name is shortened here with "..." to fit its
- * column (not by the label's own dot mode: that rewrites the label text, and the theme tile styles lower- or upper-case what the label holds). */
+static int g_beam_on = -1;
+static lv_color_t g_beam_accent;
+
+/* Measure once after the theme lays out the drawer. A different parent invalidates the measurement. */
+static int caption_room(int id){
+    lv_obj_t *parent = lv_obj_get_parent(g_tile_lbl[id]);
+    if(parent != g_caption[id].parent){
+        int room = QS_CAP_W;
+        if(parent != g_qs_root){
+            lv_obj_update_layout(parent);
+            room = lv_obj_get_width(parent) - 64;   /* checklist icon column and trailing inset */
+        }
+        g_caption[id].parent = parent;
+        g_caption[id].room = room;
+        g_caption[id].font = NULL;
+    }
+    return g_caption[id].room;
+}
+static int caption_current(int id){
+    lv_obj_t *label = g_tile_lbl[id];
+    caption_room(id);
+    return g_caption[id].font == lv_obj_get_style_text_font(label, 0) &&
+        g_caption[id].spacing == lv_obj_get_style_text_letter_space(label, 0) &&
+        !strcmp(g_caption[id].text, lv_label_get_text(label));
+}
+static void caption_set(int id, int on, const char *text){
+    lv_obj_t *label = g_tile_lbl[id];
+    int grid = lv_obj_get_parent(label) == g_qs_root;
+    char up[100];
+    lv_label_set_text(label, tile_ring() ? theme_upper(up, sizeof up, text) : text);
+    if(grid) lv_obj_set_style_text_font(label, tile_ring() ? TF(UI_12) : TF(UI_14), 0);
+    tile_paint(id, on);   /* the theme can change case, font and tracking */
+    int room = caption_room(id) - lv_obj_get_style_pad_left(label, 0) - lv_obj_get_style_pad_right(label, 0);
+    const char *cased = lv_label_get_text(label);
+    const lv_font_t *font = lv_obj_get_style_text_font(label, 0);
+    if(grid && id == QT_BEAM && on) theme_label_fit_relax_tracking(label, cased, font, room);
+    else if(grid) theme_label_fit(label, cased, font, room);
+    else theme_label_cut(label, cased, room);
+    g_caption[id].font = lv_obj_get_style_text_font(label, 0);
+    g_caption[id].spacing = lv_obj_get_style_text_letter_space(label, 0);
+    snprintf(g_caption[id].text, sizeof g_caption[id].text, "%s", lv_label_get_text(label));
+}
+static void caption_fit(int id, int on){
+    if(g_tile_lbl[id] && !caption_current(id)) caption_set(id, on, tr(QTILES[id].cap));
+}
+
 static int beam_sync(void){
-    lv_obj_t *lb = g_tile_lbl[QT_BEAM];
-    if(!lb) return 0;
+    if(!g_tile_lbl[QT_BEAM]) return 0;
     int on = beam_active() ? 1 : 0;
     const char *want = on ? ui_cast_device() : tr("Beam");
-    lv_obj_t *par = lv_obj_get_parent(lb);
-    if(par != g_qs_root) lv_obj_update_layout(par);   /* a checklist row (Terminal) is sized by its theme: its own width, less the box that leads it */
-    int maxw = par == g_qs_root ? 96 : lv_obj_get_width(par) - 64;   /* 84 px column pitch, a name gets 96 */
-    if(on == g_beam_on && maxw == g_beam_maxw && lv_obj_get_style_text_font(lb, 0) == g_beam_font && !strcmp(want, g_beam_raw)) return 0;
-    g_beam_on = on; g_beam_maxw = maxw; snprintf(g_beam_raw, sizeof g_beam_raw, "%s", want);
-    char up[100];
-    lv_label_set_text(lb, theme_trait(THEME_TRAIT_QS_RING) ? theme_upper(up, sizeof up, g_beam_raw) : g_beam_raw);
-    tile_recolor(QT_BEAM, on);                            /* the theme's own caption pass first (case, font) ... */
-    const lv_font_t *fn = lv_obj_get_style_text_font(lb, 0); g_beam_font = fn;
-    char buf[100]; snprintf(buf, sizeof buf, "%s", lv_label_get_text(lb));
-    int ls = lv_obj_get_style_text_letter_space(lb, 0); lv_point_t sz;
-    lv_text_get_size(&sz, buf, fn, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    for(int n = (int)strlen(buf); sz.x > maxw && n > 0;){   /* ... then the name is cut to what the final font fits */
-        do n--; while(n > 0 && ((unsigned char)buf[n] & 0xC0) == 0x80);
-        char t[104]; snprintf(t, sizeof t, "%.*s...", n, buf);
-        lv_text_get_size(&sz, t, fn, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        if(sz.x <= maxw) lv_label_set_text(lb, t);
-    }
+    lv_color_t accent = ui_current_accent();
+    if(on == g_beam_on && lv_color_eq(accent, g_beam_accent) &&
+       !strcmp(want, g_beam_raw) && caption_current(QT_BEAM)) return 0;
+    g_beam_on = on;
+    g_beam_accent = accent;
+    snprintf(g_beam_raw, sizeof g_beam_raw, "%s", want);
+    caption_set(QT_BEAM, on, g_beam_raw);
+    if(g_tile_dot[QT_BEAM]) ui_glyph_center_ink(lv_obj_get_child(g_tile_dot[QT_BEAM], 0));
     return 1;
 }
 static void beam_tm_cb(lv_timer_t *t){
@@ -392,7 +466,12 @@ static void build_brightness(lv_obj_t *root, int y){
     lv_obj_set_style_text_font(sun, TF(ICON_28), 0);
     lv_obj_set_style_text_color(sun, TC(ON_CONTROL), 0);
     lv_obj_align(sun, LV_ALIGN_LEFT_MID, 12, 0);
-    if(theme_trait(THEME_TRAIT_QS_RING)){
+    const theme_engine_t *engine = theme_engine_active();
+    bool thin = engine && engine->thin_brightness;
+#ifdef DISKOS_HOST
+    if(!engine) thin = theme_trait(THEME_TRAIT_QS_RING);
+#endif
+    if(thin){
         /* a thin bar with the sun beside it (the whole old height stays touchable) */
         lv_obj_set_size(g_bright, 196, 6);
         lv_obj_align(g_bright, LV_ALIGN_TOP_MID, 14, y + 14);
@@ -417,6 +496,7 @@ void quicksettings_build(void){
     for(int i=0;i<QT_COUNT;i++){ g_tile_dot[i] = NULL; g_tile_lbl[i] = NULL; }
     dim_tile = dim_cap = NULL;
     g_beam_raw[0] = 0; g_beam_on = -1;
+    memset(g_caption, 0, sizeof g_caption);
 
     lv_obj_set_style_bg_color(g_qs_root, TC(CANVAS), 0);
     lv_obj_set_style_bg_opa(g_qs_root, LV_OPA_COVER, 0);
@@ -485,7 +565,10 @@ void quicksettings_refresh(int playing){
             lv_obj_add_state(g_tile_dot[i], LV_STATE_DISABLED);
         else
             lv_obj_remove_state(g_tile_dot[i], LV_STATE_DISABLED);
-        tile_recolor(i, qtile_is_on(i));
+        if(i != QT_BEAM) tile_recolor(i, qtile_is_on(i));   /* beam_sync painted and fitted its own caption */
+    }
+    if(g_tile_dot[QT_BT] && screen_current() == SCR_QUICK && ui_screen_backlight_on()){
+        if(!g_bt_tile_timer) g_bt_tile_timer = lv_timer_create(bt_tile_tick, 1000, NULL);
     }
     beam_poll_sync();
     /* Favourite is refused while casting: the tile is shown dimmed (a tap says why) instead of looking available. Only a change touches it. */
@@ -535,7 +618,7 @@ static void qscfg_sw_cb(lv_event_t *e){
         int cap = qs_cap();
         if(qscfg_chosen() >= cap){                          /* this tile is still off in cfg, so the count excludes it */
             lv_obj_remove_state(sw, LV_STATE_CHECKED);
-            char m[32]; snprintf(m, sizeof m, "Up to %d tiles shown", cap); ui_toast(m);
+            char m[96]; snprintf(m, sizeof m, tr("Up to %d tiles shown"), cap); ui_toast(m);
             return;
         }
     }
@@ -562,9 +645,9 @@ static void qscfg_row(lv_obj_t *list, const char *label, int id, int on){
     ui_on(row, qscfg_row_cb, LV_EVENT_CLICKED, NULL, "quicksettings.qscfg_row", UI_CORE);
 
     lv_obj_t *lbl = lv_label_create(row);
-    lv_label_set_text(lbl, tr(label));
+    kit_tag(lbl, KIT_ROW_TEXT);
+    theme_label_fit(lbl, tr(label), TF(UI_16), 186);
     lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 18, 0);
-    lv_obj_set_style_text_font(lbl, TF(UI_16), 0);
     lv_obj_set_style_text_color(lbl, TC(TEXT_PRIMARY), 0);
 
     lv_obj_t *sw = lv_switch_create(row);

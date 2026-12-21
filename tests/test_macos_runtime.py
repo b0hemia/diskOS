@@ -131,8 +131,10 @@ class RuntimeTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {'usb': usb, 'usb.backend': be, 'usb.backend.libusb1': libusb}), \
                 mock.patch.object(platform_probe, 'host', return_value=('macos', 'arm64')), \
                 mock.patch.object(bundle, 'vendor_dir', return_value=str(self.vendor)), \
-                mock.patch.object(macos_runtime, 'prepare_tools'):
+                mock.patch.object(macos_runtime, 'prepare_tools'), \
+                mock.patch('ctypes.CDLL') as load:
             self.assertIs(platform_probe._bundled_libusb_backend(), backend)
+        load.assert_not_called()
         finder = libusb.get_backend.call_args.kwargs['find_library']
         self.assertEqual(finder('usb-1.0'), str(self.vendor / 'lib/libusb-1.0.0.dylib'))
         self.assertEqual(platform_probe.LIBUSB_LOADED, finder('ignored'))

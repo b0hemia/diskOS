@@ -5,6 +5,7 @@
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
+#include "theme_engine.h"
 #include "config.h"
 #include "i18n.h"
 #include "custom_saver_overlay.h"
@@ -87,15 +88,15 @@ static int g_have_track = 0; /* is a track currently loaded? The art savers (Cov
 
 static int g_style = -1;   /* currently-applied style */
 static int g_song_dirty = 1;  /* an input of the tick's layout changed (a text, the style): run it on the next tick */
-static int blue_saver(void){ return !strcmp(theme_kit()->id, "blueprint"); }
-static void blue_song_layout(void){
-    if(!blue_saver() || !g_clock || !theme_kit()->saver) return;
+static int blue_saver(void){ return !theme_engine_active() && theme_reference_is("blueprint"); }
+static void scale_song_layout(void){
+    if(!g_clock || !theme_kit()->saver) return;
     saver_parts_t sp = { lv_obj_get_parent(g_clock), g_clock, g_date, g_weather, g_track, g_artist, g_face, g_style };
     theme_kit()->saver(&sp);
 }
 
 /* Shared sharp cover: one unrotated 360px current-source buffer, borrowed by
- * bauhaus NP and read by the vinyl rotation code. UI thread owns its lifetime. */
+ * split-art NP and read by the vinyl rotation code. UI thread owns its lifetime. */
 #define VIN_W 360
 static uint8_t *g_vbuf = NULL;       /* 360x360 BGRA (== LVGL ARGB8888 byte order) */
 static int g_vbound;                /* vinyl has bound the current shared source */
@@ -363,11 +364,21 @@ void sharp_cover_set_identity(const char *path, const art_picture_id *picture, i
      * rapid return can reuse them. Unknown sources wait for NP identity. */
 }
 
-/* Who keeps the sharp cover: Bauhaus Now Playing, the vinyl saver, and the full-screen art while it is open.
- * Unknown sources hide retained pixels; a verified different identity detaches before freeing. */
-static int sharp_retained(void)
+int ui_np_sharp_retains_cover(void);
+int ui_np_fsart_holds_sharp(void);
+
+/* Keep shared pixels while a consumer can use them. */
+static int sharp_retained(void){
+    return ui_np_sharp_retains_cover() ||
+           cfg_get_int("saver_style", 0) == 4 ||
+           ui_np_fsart_holds_sharp();
+}
+
+void sharp_cover_release_unused(void)
 {
-    return !strcmp(theme_kit()->id, "bauhaus") || cfg_get_int("saver_style", 0) == 4 || ui_np_fsart_active();
+    if((!g_vbuf && !g_vout && !g_vpending) || sharp_retained()) return;
+    sharp_supersede();
+    sharp_pixels_clear();
 }
 
 /* Install without requiring a vinyl widget. The descriptor belongs to the provider. */
@@ -434,13 +445,16 @@ static void vinyl_load_sharp_cover(void)
 #define CX 180
 #define CY 180
 static int default_saver(void){ return !strcmp(theme_kit()->id, "default"); }
-static int something_saver(void){ return !strcmp(theme_kit()->id, "something"); }
-static int hifi_saver(void){ return !strcmp(theme_kit()->id, "hi-fi"); }
-static int term_saver(void){ return !strcmp(theme_kit()->id, "terminal"); }
-static int bauh_saver(void){ return !strcmp(theme_kit()->id, "bauhaus"); }
-static int stone_saver(void){ return !strcmp(theme_kit()->id, "stone"); }
-static int zine_saver(void){ return !strcmp(theme_kit()->id, "zine"); }
-static int analog_y(void){ return default_saver() || something_saver() || hifi_saver() || term_saver() || bauh_saver() || blue_saver() || stone_saver() || zine_saver() ? 138 : CY; }
+static int something_saver(void){ return theme_reference_is("something"); }
+static int hifi_saver(void){ return theme_reference_is("hi-fi"); }
+static int term_saver(void){ return theme_reference_is("terminal"); }
+static int stone_saver(void){ return theme_reference_is("stone"); }
+static int zine_saver(void){ return theme_reference_is("zine"); }
+static int analog_y(void){
+    const theme_engine_t *engine = theme_engine_active();
+    if(engine) return engine->analog_y;
+    return default_saver() || something_saver() || hifi_saver() || term_saver() || theme_kit()->panel_song || blue_saver() || stone_saver() || zine_saver() ? 138 : CY;
+}
 
 static lv_obj_t *mk(lv_obj_t *p, const lv_font_t *font, lv_color_t c, int y)
 {
@@ -449,7 +463,7 @@ static lv_obj_t *mk(lv_obj_t *p, const lv_font_t *font, lv_color_t c, int y)
     lv_obj_set_style_text_font(l, font, 0);
     lv_obj_set_style_text_color(l, c, 0);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    theme_label_one_line(l);   /* "..." on one line: with no fixed height a long title wrapped onto the artist below */
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
     lv_label_set_text(l, "");
     return l;
@@ -483,17 +497,22 @@ static void set_hand(lv_obj_t *ln, lv_point_precise_t *pts, double deg, int len)
 static int min_hand_len(void)
 {
     if(hifi_saver()) return 68;
-    return default_saver() || something_saver() || term_saver() || bauh_saver() || blue_saver() || stone_saver()
+    return default_saver() || something_saver() || term_saver() || theme_kit()->panel_song || blue_saver() || stone_saver()
         || zine_saver() ? 80 : 104;
 }
 static void analog_sync(void)
 {
     if (g_style != 1) return;
     time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
-    int def = default_saver();
-    set_hand(g_hour, g_hpts, (lt.tm_hour % 12) * 30.0 + lt.tm_min * 0.5, hifi_saver() ? 60 : 70);
-    set_hand(g_min,  g_mpts, lt.tm_min * 6.0, min_hand_len());
-    set_hand(g_sec,  g_spts, lt.tm_sec * 6.0, hifi_saver() ? 68 : def || something_saver() || term_saver() || bauh_saver() || blue_saver() || stone_saver() || zine_saver() ? 83 : 118);
+    const theme_engine_t *engine = theme_engine_active();
+    int hour = engine ? engine->analog_hands[0] : hifi_saver() ? 60 : 70;
+    int minute = engine ? engine->analog_hands[1] : min_hand_len();
+    int second = engine ? engine->analog_hands[2] : hifi_saver() ? 68 :
+        default_saver() || something_saver() || term_saver() || theme_kit()->panel_song ||
+        blue_saver() || stone_saver() || zine_saver() ? 83 : 118;
+    set_hand(g_hour, g_hpts, (lt.tm_hour % 12) * 30.0 + lt.tm_min * 0.5, hour);
+    set_hand(g_min,  g_mpts, lt.tm_min * 6.0, minute);
+    set_hand(g_sec,  g_spts, lt.tm_sec * 6.0, second);
 }
 
 static void saver_anim_cb(lv_timer_t *t)
@@ -545,19 +564,23 @@ void saver_vinyl_spin(int want)
 /* show/hide + position elements for a style */
 static void song_visibility(void){
     if(cu_on()) return;   /* Custom keeps its own container: the built-in song labels stay hidden */
-    int hifi = hifi_saver();
-    int show = default_saver() || something_saver() || hifi || term_saver() || bauh_saver() || blue_saver() || stone_saver() || zine_saver()
+    const theme_engine_t *engine = theme_engine_active();
+    int hifi = !engine && hifi_saver();
+    int show = engine || default_saver() || something_saver() || hifi || term_saver() || theme_kit()->panel_song || blue_saver() || stone_saver() || zine_saver()
                ? g_playing && g_have_track : cfg_get_int("saver_style", 0) == 0;
     /* Vinyl is the cover alone (owner 2026-10-07: no song label on the spinning saver); with no cover to spin the
      * label stays, so the saver never goes blank */
     if (g_style == 4 && g_vinyl && !lv_obj_has_flag(g_vinyl, LV_OBJ_FLAG_HIDDEN)) show = 0;
     if(g_track){ if(show) lv_obj_remove_flag(g_track, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(g_track, LV_OBJ_FLAG_HIDDEN); }
     if(g_artist){ if(show) lv_obj_remove_flag(g_artist, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(g_artist, LV_OBJ_FLAG_HIDDEN); }
-    if(zine_saver()){
+    if(engine && engine->tape_song) theme_engine_song_visibility(g_track, show);
+#ifdef DISKOS_HOST
+    else if(!engine && zine_saver()){
         extern void kit_zine_song_visibility(int show);
         kit_zine_song_visibility(show);
     }
-    if((hifi || bauh_saver()) && g_track && lv_obj_get_parent(g_track) != lv_obj_get_parent(g_clock)){
+#endif
+    if(((engine && engine->well_song) || hifi || theme_kit()->panel_song) && g_track && lv_obj_get_parent(g_track) != lv_obj_get_parent(g_clock)){
         lv_obj_t *well = lv_obj_get_parent(g_track);
         if(show) lv_obj_remove_flag(well, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(well, LV_OBJ_FLAG_HIDDEN);
     }
@@ -569,31 +592,34 @@ void saver_set_playing(int playing){
     g_playing = !!playing;
     song_visibility();
     if(cu_on()) return;
-    if(blue_saver() && screen_current() == SCR_SAVER) blue_song_layout();
-    if(zine_saver() && screen_current() == SCR_SAVER && g_clock){
+    const theme_engine_t *engine = theme_engine_active();
+    if((engine ? engine->scale_song : blue_saver()) && screen_current() == SCR_SAVER) scale_song_layout();
+    if((engine ? engine->tape_song : zine_saver()) && screen_current() == SCR_SAVER && g_clock){
         saver_parts_t sp = { lv_obj_get_parent(g_clock), g_clock, g_date, g_weather, g_track, g_artist, g_face, g_style };
         theme_kit()->saver(&sp);
     }
 }
 
-static void default_song_layout(int style)
+static void song_pair_layout(int style, const theme_engine_t *engine)
 {
-    int analog = style == 1;
-    int song_y = analog ? 278 : 254;
-    if((style == 0 || style == 3) && g_weather){
-        lv_obj_update_layout(g_weather);
-        int below = lv_obj_get_y(g_weather) + lv_obj_get_height(g_weather) + 12;
+    if(engine && (unsigned)style >= 5) style = 2;   /* an unknown saved style uses the unanchored pair */
+    int analog = style == 1, clock_stack = style == 0 || style == 3;
+    int song_y = engine ? engine->song_base[style] : analog ? 278 : 254;
+    int anchor = engine ? engine->song_anchor[style] :
+        analog ? THEME_ANCHOR_DATE : clock_stack ? THEME_ANCHOR_WEATHER : THEME_ANCHOR_NONE;
+    int gap = engine ? engine->song_anchor_gap[style] : analog ? 8 : 12;
+    lv_obj_t *above = anchor == THEME_ANCHOR_DATE ? g_date : anchor == THEME_ANCHOR_WEATHER ? g_weather : NULL;
+    if(above && ((!engine && anchor == THEME_ANCHOR_WEATHER) ||
+                 !lv_obj_has_flag(above, LV_OBJ_FLAG_HIDDEN))){
+        lv_obj_update_layout(above);
+        int below = lv_obj_get_y(above) + lv_obj_get_height(above) + gap;
         if(below > song_y) song_y = below;
     }
-    if(analog && g_date && !lv_obj_has_flag(g_date, LV_OBJ_FLAG_HIDDEN)){
-        lv_obj_update_layout(g_date);
-        int below = lv_obj_get_y(g_date) + lv_obj_get_height(g_date) + 8;
-        if(below > song_y) song_y = below;
-    }
+    int artist_gap = engine ? engine->song_artist_gap : 24;
     if(g_track) lv_obj_align(g_track, LV_ALIGN_TOP_MID, 0, song_y);
-    if(g_artist) lv_obj_align(g_artist, LV_ALIGN_TOP_MID, 0, song_y + 24);
-    int width = analog ? 200 : 230;
-    if(analog && g_artist){
+    if(g_artist) lv_obj_align(g_artist, LV_ALIGN_TOP_MID, 0, song_y + artist_gap);
+    int width = engine ? engine->song_width[style] : analog ? 200 : 230;
+    if((analog || (engine && engine->song_fit_always)) && g_artist){
         lv_obj_update_layout(g_artist);
         int bottom = lv_obj_get_y(g_artist) + lv_obj_get_height(g_artist);
         int dy = bottom - 180;
@@ -752,7 +778,8 @@ static void relayout(int style)
     int minim  = (style == 2);
     int vinyl  = (style == 4);
     /* a unique theme's clock + date block sits on the round screen's optical centre (Default keeps its layout) */
-    int theme_dy = (theme_def() && style == 3) ? 24 : 0;   /* Cover keeps its stack: with a track it is centred */
+    const theme_engine_t *engine = theme_engine_active();
+    int theme_dy = style == 3 ? (engine ? engine->saver_dy : theme_def() ? 24 : 0) : 0;   /* Cover keeps its stack: with a track it is centred */
 
     /* backdrop only in Cover AND only when a track is loaded (never reveal a stale cover on an
      * idle player when the style changes or the saver is entered manually) */
@@ -762,11 +789,7 @@ static void relayout(int style)
     /* vinyl: just the spinning square cover (shown only in vinyl style + when a cover
      * has been decoded; saver_show_sync/saver_set_track drive the decode + visibility) */
     (void)vinyl;
-    if (!sharp_retained()) {
-        /* Release pixels without forgetting the resolved source identity. */
-        sharp_supersede();
-        sharp_pixels_clear();
-    }
+    if (!sharp_retained()) sharp_cover_release_unused();
     else if (style != 4 && g_vout) {
         if (g_vinyl) lv_image_set_src(g_vinyl, NULL);
         g_vbound = 0; lv_image_cache_drop(&g_vodsc);
@@ -807,7 +830,7 @@ static void relayout(int style)
         saver_parts_t sp = { lv_obj_get_parent(g_clock), g_clock, g_date, g_weather, g_track, g_artist, g_face, style };
         theme_kit()->saver(&sp);
     }
-    if(default_saver()) default_song_layout(style);
+    if((engine && !engine->pebble_song && !engine->well_song && !engine->scale_song && !engine->tape_song && !engine->panel_song) || default_saver()) song_pair_layout(style, engine);
     song_visibility();
     g_song_dirty = 1;   /* the tick's layout runs again, as it always followed a relayout */
 }
@@ -815,6 +838,7 @@ static void relayout(int style)
 void saver_create(lv_obj_t *root)
 {
     g_root = root;
+    const theme_engine_t *engine = theme_engine_active();
     lv_obj_set_style_bg_color(root, TC(CANVAS), 0);
     lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
 
@@ -835,7 +859,7 @@ void saver_create(lv_obj_t *root)
         lv_obj_set_style_bg_color(d, (big ? TC(TEXT_PRIMARY) : TC(TEXT_MUTED)), 0);
         lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
         double r = i * 30 * 3.14159265 / 180.0;
-        int radius = stone_saver() || zine_saver() ? 99 : default_saver() || something_saver() || hifi_saver() || term_saver() || bauh_saver() || blue_saver() ? 105 : 150;
+        int radius = engine ? engine->analog_tick : stone_saver() || zine_saver() ? 99 : default_saver() || something_saver() || hifi_saver() || term_saver() || theme_kit()->panel_song || blue_saver() ? 105 : 150;
         int x = (int)(CX + radius * sin(r)), y = (int)(analog_y() - radius * cos(r));
         lv_obj_set_pos(d, x - (big?4:2), y - (big?4:2));
         g_tick[i] = d;
@@ -866,12 +890,16 @@ void saver_create(lv_obj_t *root)
     s_swfont = *TF(UI_16);
     s_swfont.fallback = &font_weather16;
 
-    g_clock   = mk(root, TF(SAVER_CLOCK), TC(TEXT_PRIMARY), 110);
-    g_date    = mk(root, TF(UI_16), TC(TEXT_SECONDARY), 170);
+    lv_color_t accent = ui_current_accent();
+    g_clock = mk(root, TF(SAVER_CLOCK), engine ? theme_engine_ink(engine->saver_clock_role, accent) : TC(TEXT_PRIMARY), 110);
+    g_date = mk(root, TF(UI_16), engine ? theme_engine_ink(engine->saver_date_role, accent) : TC(TEXT_SECONDARY), 170);
+    if(engine) lv_obj_set_style_text_letter_space(g_date, engine->saver_date_tracking, 0);
     g_weather = mk(root, &s_swfont,              TC(TEXT_SECONDARY), 200);
     int def = default_saver();
-    g_track   = mk(root, def ? TF(UI_18) : TF(UI_16), TC(TEXT_PRIMARY), 254);
-    g_artist  = mk(root, def ? TF(UI_16) : TF(UI_14), TC(TEXT_MUTED), 278);
+    g_track = mk(root, engine ? theme_engine_font(engine->song_track) : def ? TF(UI_18) : TF(UI_16),
+                 engine ? theme_engine_ink(engine->song_track_role, accent) : TC(TEXT_PRIMARY), 254);
+    g_artist = mk(root, engine ? theme_engine_font(engine->song_artist) : def ? TF(UI_16) : TF(UI_14),
+                  engine ? theme_engine_ink(engine->song_artist_role, accent) : TC(TEXT_MUTED), 278);
     indic_label_enable(g_track);
     indic_label_enable(g_artist);
     lv_label_set_text(g_clock, "--:--");
@@ -961,7 +989,7 @@ void saver_dark(void)
 /* The time as set (a dotted label edits its own copy, so the fit always starts from this). */
 static char g_clock_text[32] = "--:--";
 /* Fit the whole time in the saver: a big theme face can make "12:59 PM" wider than the 320 px box, and the label would
- * end in "..." (bauhaus showed "5:53..."). Then the label takes the text's natural width (one line; its alignment keeps
+ * end in "..." on a large numeral face. Then the label takes the text's natural width (one line; its alignment keeps
  * it centred) and is drawn scaled down about its centre. Runs on every time change AND whenever the label's style
  * changes - the theme's styling pass sets the final (bigger) face after the first time is set. */
 static void saver_clock_fit(void)
@@ -970,7 +998,9 @@ static void saver_clock_fit(void)
     char digits[32]; snprintf(digits, sizeof digits, "%s", g_clock_text);
     const char *mer = "";
     char *sp = strrchr(digits, ' ');
-    if (theme_kit()->saver_mer_apart && sp && (!strcmp(sp + 1, "AM") || !strcmp(sp + 1, "PM"))) { *sp = 0; mer = g_clock_text + (sp - digits) + 1; }
+    const theme_engine_t *engine = theme_engine_active();
+    int meridiem = engine ? engine->saver_meridiem : theme_kit()->saver_mer_apart;
+    if (meridiem && sp && (!strcmp(sp + 1, "AM") || !strcmp(sp + 1, "PM"))) { *sp = 0; mer = g_clock_text + (sp - digits) + 1; }
     lv_label_set_text(g_clock, digits);
     lv_point_t sz;
     lv_text_get_size(&sz, digits, lv_obj_get_style_text_font(g_clock, 0),
@@ -986,7 +1016,7 @@ static void saver_clock_fit(void)
     if (mer[0] && !g_mer) {
         g_mer = lv_label_create(lv_obj_get_parent(g_clock));
         kit_keep(g_mer);
-        lv_obj_set_style_text_font(g_mer, theme_kit()->saver_mer_apart == 2 ? TF(DATE) : TF(UI_14), 0);
+        lv_obj_set_style_text_font(g_mer, meridiem == 2 ? TF(DATE) : TF(UI_14), 0);
     }
     if (g_mer) {
         int show = mer[0] && !lv_obj_has_flag(g_clock, LV_OBJ_FLAG_HIDDEN);
@@ -1060,13 +1090,17 @@ void saver_set_clock(const char *t, const char *date)
             saver_clock_fit();
         }
         if (g_date && date_new) theme_case_text(g_date, dd);   /* the theme's case, as on Home (was always "Thu 14 Nov") */
-        if(blue_saver()) blue_song_layout();
-        if (time_new && theme_kit()->saver_clock) theme_kit()->saver_clock(tt);
-        if ((bauh_saver() || hifi_saver() || something_saver() || term_saver() || stone_saver() || zine_saver()) && theme_kit()->saver) {
+        if(blue_saver()) scale_song_layout();
+        const theme_engine_t *engine = theme_engine_active();
+        if (time_new) {
+            if (engine && (engine->saver_clock.stepped || engine->saver_clock.matrix)) theme_engine_clock_update(g_clock, tt);
+            else if (theme_kit()->saver_clock) theme_kit()->saver_clock(tt);
+        }
+        if ((engine || theme_kit()->panel_song || hifi_saver() || something_saver() || term_saver() || stone_saver() || zine_saver()) && theme_kit()->saver) {
             saver_parts_t sp = { lv_obj_get_parent(g_clock), g_clock, g_date, g_weather, g_track, g_artist, g_face, s };
             theme_kit()->saver(&sp);   /* the date now has its final text height */
         }
-        if(default_saver()) default_song_layout(s);
+        if((engine && !engine->pebble_song && !engine->well_song && !engine->scale_song && !engine->tape_song && !engine->panel_song) || default_saver()) song_pair_layout(s, engine);
         indic_stack_fit(g_track, g_artist, NULL);
         g_song_dirty = 0;
         song_geom(after);
@@ -1098,8 +1132,9 @@ void saver_set_track(const char *title, const char *artist, const void *backdrop
     changed |= ui_label_set_changed(g_artist, artist ? artist : "");
     if(changed) { g_song_dirty = 1; indic_stack_fit(g_track, g_artist, NULL); }
     song_visibility();
-    if(!cu_on() && blue_saver() && screen_current() == SCR_SAVER) blue_song_layout();
-    if(!cu_on() && zine_saver() && screen_current() == SCR_SAVER && g_clock){
+    const theme_engine_t *engine = theme_engine_active();
+    if(!cu_on() && (engine ? engine->scale_song : blue_saver()) && screen_current() == SCR_SAVER) scale_song_layout();
+    if(!cu_on() && (engine ? engine->tape_song : zine_saver()) && screen_current() == SCR_SAVER && g_clock){
         saver_parts_t sp = { lv_obj_get_parent(g_clock), g_clock, g_date, g_weather, g_track, g_artist, g_face, g_style };
         theme_kit()->saver(&sp);
     }

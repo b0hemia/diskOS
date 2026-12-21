@@ -208,7 +208,7 @@ class WindowsFlashTests(unittest.TestCase):
         self.assertEqual(bundled.read_bytes(), data)
         self.assertEqual(hashlib.sha256(data).hexdigest(), flasher.WRITER_SHA256)
         for path in (source, bundled):
-            self.assertEqual(flasher._writer_descriptor(str(path)), (768, 1))
+            self.assertEqual(flasher._writer_descriptor(str(path)), (768, flasher.basegate.WRITER_SCHEMAS))
         changed = self.root / flasher.WRITER_NAME
         changed.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
         self.assertIsNone(flasher._writer_descriptor(str(changed)))

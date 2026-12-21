@@ -12,10 +12,12 @@ callback, so the two front-ends can never diverge in behaviour or safety checks.
 Each flow returns a result dict; raises BuildError/FlashError on failure.
 """
 
+import hashlib
 import os
+import struct
 import time
 
-from . import basegate, bundle, flasher, imagebuild, state
+from . import basegate, bundle, errors, firmware_catalogue, flasher, imagebuild, state
 
 INSTALL_CONSEQUENCE = (
     "This replaces the Disc's system software to install diskOS. "
@@ -23,6 +25,9 @@ INSTALL_CONSEQUENCE = (
     "Your settings and music are kept. "
     "Stored data is not wiped, and the SD card is not changed. "
     "Keep the USB cable connected until it finishes.")
+INSTALL_STARTUP_NOTE = (
+    "If the Disc starts in the FiiO interface, a saved Default UI = Stock may be the reason. "
+    "Hold Volume Up while powering on, then set Settings > Device > Startup > Default UI to diskOS.")
 RESTORE_CONSEQUENCE = (
     "This replaces the Disc's system software with FiiO's stock firmware and deactivates diskOS. "
     "Stored data is not wiped, and the SD card is not changed. "
@@ -92,13 +97,26 @@ def _settle(action, pending, rep, note):
                     f"the backup files are kept in {os.path.dirname(state.generation_paths(pending)[0])}")
 
 
-def _flash_with_backup(image, mver, pending, log_name, rep):
-    """flash(), then settle the pending backup generation by what the writer's base gate said."""
+def _flash_with_backup(image, mver, pending, log_name, rep, exclusion=None, append_log=False, hold_survey=False,
+                       log_path=None):
+    """flash(), then settle the pending backup generation by what the writer's base gate said. hold_survey: a 0xDEAD0013
+    refusal (unreadable recovery pages, issue #40) is re-raised with the pending generation still held, for the
+    question and the second run; every other refusal discards it with the real reason."""
     try:
-        d = flasher.flash(image, mver, log_path=os.path.join(state.state_dir(), log_name), rep=rep)
-    except flasher.BaseRefused:
-        if pending:                                    # the Disc is NOT on this base: this backup is wrong for it
-            _settle("discard", pending, rep, "discarded (the Disc is on a different base)")
+        if log_path is None:
+            log_path = os.path.join(state.state_dir(), log_name)
+        d = flasher.flash(image, mver, log_path=log_path, rep=rep,
+                          exclusion=exclusion, append_log=append_log)
+    except flasher.BaseRefused as e:
+        if hold_survey and e.verdict.get("result") == SURVEY_REFUSAL:
+            raise
+        if pending:                                    # nothing was written: this backup is not confirmed for the Disc
+            v = e.verdict or {}
+            why = ("the Disc is on a different base" if v.get("result") == 0xDEAD0008
+                   else "nothing was written: " + v.get("meaning", "the base gate refused"))
+            if exclusion is not None and v.get("result") == SURVEY_REFUSAL:
+                why = basegate.refusal_message(v, mver, confirmed=exclusion["pages"])
+            _settle("discard", pending, rep, f"discarded ({why})")
         raise
     except flasher.FlashError as e:
         v = getattr(e, "verdict", None)
@@ -116,6 +134,213 @@ def _flash_with_backup(image, mver, pending, log_name, rep):
     if pending:
         _settle("promote", pending, rep, "committed")
     return d
+
+
+# ---- issue #40: unreadable pages in the recovery rootfs (a region diskOS only reads) -----------------------------------
+SURVEY_REFUSAL = 0xDEAD0013
+RECOVERY_PAGES_ACTION = "recovery-pages"            # confirm() summary: the consent question
+RECOVERY_RECONNECT_ACTION = "recovery-pages-reconnect"   # confirm() summary: the Disc back in boot mode for run 2
+RECOVERY_UPDATE_WARNING = (
+    "Avoid FiiO firmware updates on this Disc until diskOS supports repairing the recovery area. A FiiO update "
+    "rewrites the recovery area and then starts from it, so with this page it could leave the Disc unable to start.")
+RECONNECT_TEXT = ("Unplug this Disc, turn it fully off, then hold Volume Down and connect it by USB again. "
+                  "This takes about 20 minutes.")
+
+
+def recovery_update_warning(pages):
+    subject = "this page" if len(pages) == 1 else "these pages"
+    return RECOVERY_UPDATE_WARNING.replace("this page", subject)
+
+
+class _Declined(Exception):
+    """The user said no to the recovery-pages question or to the second run: nothing was written."""
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pages_text(pages):
+    return ("recovery page %d" % pages[0]) if len(pages) == 1 else \
+        ("recovery pages " + ", ".join(str(p) for p in pages))
+
+
+def recovery_pages_text(pages, mver, operation):
+    """The CLI consent question."""
+    ver = basegate.CATALOGUE[mver]["name"].split(" ")[0]
+    return ("Nothing was written.\n"
+            f"The main kernel, the recovery kernel and all readable parts of the recovery system matched FiiO {ver}.\n"
+            f"The installer could not read {_pages_text(pages)}.\n"
+            f"{operation[:1].upper() + operation[1:]} "
+            "does not touch the recovery area, so it does not put your Disc at more risk.\n"
+            f"{recovery_update_warning(pages)}\n"
+            f"Continue with {operation} on this Disc and allow only the listed unreadable pages?\n"
+            "All checks run again before anything is written.")
+
+
+def _prepare_recovery_retry(first, image, mver, log_path, rep, confirm, firmware_zip, operation,
+                            flash_summary, previous):
+    """Verify the readback and obtain consent while the backup is pending."""
+
+    def refuse(message, why, *, required_firmware=None):
+        error = flasher.BaseRefused(message, first.verdict, raw=first.raw)
+        error.no_offer_reason = why
+        error.required_firmware = required_firmware
+        raise error
+
+    def checked_image_digest():
+        try:
+            return _sha256_file(image)
+        except OSError as exc:
+            refuse("Nothing was written. The installer could not reread the image. "
+                   "Start again with the original image.",
+                   f"could not reread the image: {exc}")
+
+    image_sha = checked_image_digest()
+    reference = previous["recovery_rootfs"] if previous is not None else None
+    if previous is None and firmware_zip:
+        try:
+            reference = os.path.join(state.build_dir(), "recovery_rootfs.reference")
+            if mver == OTA_SET_BASE:
+                from . import firmware_resolve
+                ident = firmware_resolve.identify_zip(
+                    firmware_zip, expected=firmware_catalogue.RECOVERY_REFERENCES)
+                with firmware_catalogue.verified_zip(
+                        firmware_zip, ident.version, state.build_dir()) as snapshot:
+                    imagebuild.extract_recovery_rootfs(snapshot, mver, reference)
+            else:
+                imagebuild.extract_recovery_rootfs(firmware_zip, mver, reference)
+        except Exception as e:                      # any failure to build the reference: no offer (fail closed)
+            refuse(basegate.refusal_message(first.verdict, mver), f"no verified reference recovery rootfs: {e}")
+    raw = first.raw
+    if previous is not None:
+        if image_sha != previous["image_sha256"]:
+            refuse("Nothing was written: the image changed. Start again.", "the image changed between the runs")
+        schema_at = basegate.G_SCHEMA * 4
+        if not raw or len(raw) < 1024 or struct.unpack_from("<I", raw, schema_at)[0] != basegate.BLOB_SCHEMA_CONFIRMED:
+            refuse(first.message, "the changed page list did not come from a complete schema-2 readback")
+        # The writer reports the same survey fields for both plans. It hashes the pages it actually
+        # found unreadable before comparing the page lists. Check schema 2 above, then pass a copy
+        # with the schema field adapted for the existing schema-1 survey validator.
+        raw = bytearray(raw)
+        struct.pack_into("<I", raw, schema_at, basegate.BLOB_SCHEMA)
+    pages, why = basegate.survey_offer(raw, mver, image_sha, reference)
+    if previous is not None and (pages is None or pages == previous["pages"]):
+        refuse(first.message, why or "the reported page list did not change")
+    if pages is None:
+        if why.startswith("no reference"):
+            version = basegate.CATALOGUE[mver]["name"].split(" ")[0]
+            message = ("Nothing was written: the recovery system has unreadable pages. "
+                       "To check the rest of it against FiiO's firmware, ")
+            if mver == OTA_SET_BASE:
+                # V2.73's recovery is the V2.57 one (same sha), so either official ZIP is the reference
+                message += "use FiiO's official V2.57 or V2.73 firmware ZIP (their recovery systems are the same)"
+                if getattr(confirm, "recheck_recovery_pages", False) is True:
+                    refuse(message + " and try again.", why, required_firmware="257")
+                refuse(message + " as the recovery reference and run the command again "
+                       "(--recovery-zip <V2.57 or V2.73 zip>).", why)
+            if getattr(confirm, "recheck_recovery_pages", False) is True:
+                refuse(message + f"select FiiO's official {version} firmware ZIP and try again.",
+                       why, required_firmware=mver)
+            refuse(message + f"run the command again with FiiO's official {version} firmware zip (--firmware <zip>).",
+                   why)
+        refuse(basegate.refusal_message(first.verdict, mver), why)
+    # Only front ends that explicitly support both recovery confirmations may proceed.
+    if not getattr(confirm, "recovery_pages", False):
+        refuse(f"Nothing was written: the installer could not read {_pages_text(pages)} of the recovery system. "
+               "To continue, use the installer app or the command-line installer, which explain the risk and ask "
+               "you first.", "the confirmation callback does not support unreadable recovery pages")
+    if not confirm({"action": RECOVERY_PAGES_ACTION, "pages": list(pages), "operation": operation,
+                    "version": basegate.CATALOGUE[mver]["name"].split(" ")[0],
+                    "text": recovery_pages_text(pages, mver, operation)}):
+        raise _Declined("you declined to continue with unreadable recovery pages")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    line = (f"user confirmed at {stamp}: continue with recovery rootfs logical page(s) {list(pages)} excluded "
+            + ("(attempt 2 follows)" if previous is None else "(another attempt follows)"))
+    rep.log(line)
+    flasher._append_text(log_path, [line])
+    st = state.load()
+    st.update({"recovery_pages_confirmed": list(pages), "confirmed_at": stamp, "recovery_pages_excluded": None,
+               "base_id": basegate.CATALOGUE[mver]["id"]})
+    _save_state_soft(st, rep)
+    if not confirm({"action": RECOVERY_RECONNECT_ACTION, "text": RECONNECT_TEXT}):
+        raise _Declined("the second run was cancelled")
+    if getattr(confirm, "recheck_recovery_pages", False) is True:
+        flasher.preflight(image, rep)
+        if not confirm(flash_summary):
+            raise _Declined("the flash was cancelled")
+    if checked_image_digest() != image_sha:
+        refuse("Nothing was written: the image changed after the first run. Start again.",
+               "the image changed between the runs")
+    return {"pages": list(pages), "recovery_rootfs": reference, "image_sha256": image_sha}, st
+
+
+def _confirm_recovery_pages(first, image, mver, pending, log_name, rep, confirm, firmware_zip, operation,
+                            flash_summary):
+    previous = None
+    log_path = None
+    recheck = getattr(confirm, "recheck_recovery_pages", False) is True
+    while True:
+        try:
+            if log_path is None:
+                log_path = os.path.join(state.state_dir(), log_name)
+            exclusion, st = _prepare_recovery_retry(
+                first, image, mver, log_path, rep, confirm, firmware_zip, operation, flash_summary, previous)
+        except BaseException as exc:
+            why = getattr(exc, "no_offer_reason", None)
+            if why is not None:
+                reason = f"nothing was written: {why}"
+            elif isinstance(exc, _Declined) and exc.args:
+                reason = f"nothing was written: {exc}"
+            else:
+                detail = str(exc) or type(exc).__name__
+                reason = f"second flash did not start: {detail}"
+            try:
+                if why is not None:
+                    rep.log(f"recovery pages: no confirmation offered ({why})")
+            finally:
+                if pending:
+                    _settle("discard", pending, rep, f"discarded ({reason})")
+            raise
+        try:
+            d = _flash_with_backup(image, mver, pending, log_name, rep, exclusion=exclusion,
+                                   append_log=True, log_path=log_path, hold_survey=recheck)
+        except flasher.FlashError as exc:
+            verdict = getattr(exc, "verdict", None)
+            if recheck and isinstance(exc, flasher.BaseRefused) and verdict.get("result") == SURVEY_REFUSAL:
+                first, previous = exc, exclusion
+                continue
+            if verdict and verdict.get("result") == 1 and "survey" in verdict:
+                st["recovery_pages_excluded"] = [lg for lg, _ in verdict["survey"]["pages"]]
+                _save_state_soft(st, rep)
+            raise
+        break
+    excluded = [lg for lg, _ in d["gate"]["survey"]["pages"]]
+    st = state.load()
+    st.update({"recovery_pages_excluded": excluded})
+    _save_state_soft(st, rep)
+    return d, excluded
+
+
+def _flash_or_confirm(image, mver, pending, log_name, rep, confirm, firmware_zip, operation, flash_summary):
+    """The first run; on unreadable recovery pages, the question and the second run. Returns (debug, excluded pages)."""
+    try:
+        return _flash_with_backup(image, mver, pending, log_name, rep, hold_survey=True), []
+    except flasher.BaseRefused as first:
+        if first.verdict.get("result") != SURVEY_REFUSAL:
+            raise
+        return _confirm_recovery_pages(first, image, mver, pending, log_name, rep, confirm, firmware_zip, operation,
+                                       flash_summary)
+
+
+def _still_unreadable(excluded):
+    return "%s %s still unreadable and %s left out of the check, as you confirmed." % (
+        _pages_text(excluded).capitalize(), "is" if len(excluded) == 1 else "are",
+        "was" if len(excluded) == 1 else "were")
 
 
 def _save_stock(stock_sq, rep):
@@ -169,7 +394,72 @@ def _save_state_soft(st, rep):
     try:
         state.save(st)
     except Exception as e:  # disk full, permissions, etc.
-        rep.warning(f"flash succeeded, but saving local history failed: {e}")
+        rep.warning(f"could not save local installer history: {e}")
+
+
+OTA_SET_BASE = "273"      # the one base whose stock rootfs comes from FiiO's OTA set (or the V2.73 ZIP carrying it)
+
+
+def _untrusted_273():
+    return imagebuild.BuildError(
+        "V2.73 images are only built from FiiO's signed OTA set (or FiiO's official V2.73 ZIP) for a Disc running "
+        "V2.73; another firmware ZIP or a stock image file is not accepted for it.", code="E270",
+        action="choose V2.73 as the Disc's firmware and let the installer fetch it or pass FiiO's V2.73 ZIP, "
+               "or use the matching older firmware")
+
+
+def _fetch_ota_set_rootfs(stock_sq, work, rep):
+    """V2.73: FiiO published no ZIP. The stock rootfs comes only from the signed OTA set (our pins first, then the
+    manifest signature), fetched into the user's cache; a user-supplied ZIP or rootfs is never trusted for it."""
+    from . import otaset
+    set_dir = otaset.fetch(os.path.join(state.state_dir(), "otaset", "ota_v" + otaset.PINS.version))
+    otaset.stock_rootfs(set_dir, stock_sq, work, rep)
+
+
+def _zip273(params):
+    """True when params["firmware"] is FiiO's official V2.73 ZIP (whole-file size + SHA-256 pin)."""
+    fw = params.get("firmware")
+    if not fw or params.get("stock"):
+        return False
+    try:
+        if os.path.getsize(fw) != firmware_catalogue.CATALOGUE[OTA_SET_BASE].size:
+            return False
+        firmware_catalogue.verify(fw, OTA_SET_BASE)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _with_zip273_base(params):
+    """For the V2.73 ZIP, make the base explicit (an explicit other base is a mismatch); True when it is that ZIP."""
+    if not _zip273(params):
+        return params, False
+    _check_selected_base(params, OTA_SET_BASE)
+    return dict(params, base=OTA_SET_BASE), True
+
+
+def _zip_273_rootfs(zip_path, stock_sq, work, rep):
+    """V2.73 from FiiO's official ZIP: its main_os/ota_v273 files are checked against the same pins and signed
+    manifest as the OTA-set download (otaset.stock_rootfs_from_zip)."""
+    from . import otaset
+    otaset.stock_rootfs_from_zip(zip_path, stock_sq, work, rep)
+
+
+def _recovery_zip(params):
+    """The ZIP the recovery-page reference is read from. For V2.73 it is the V2.73 ZIP the user installed from, else
+    FiiO's V2.57 or V2.73 ZIP given as recovery_zip (recovery 18 is the same in all; the catalogue check still has
+    to pass). Without a ZIP, the V2.73 firmware itself still comes from the OTA set."""
+    if params.get("base") == OTA_SET_BASE:
+        return params.get("firmware") or params.get("recovery_zip")
+    return params.get("firmware")
+
+
+def _check_selected_base(params, mver):
+    selected = params.get("base")
+    if selected is not None and selected != mver:
+        raise imagebuild.BuildError(
+            f"Selected firmware V{selected} does not match the stock image V{mver}.",
+            code="E270", action="choose the Disc's firmware and a matching stock image")
 
 
 def do_install(params, rep, confirm):
@@ -177,6 +467,7 @@ def do_install(params, rep, confirm):
     Extract -> save bone-stock -> build -> confirm -> flash. Returns result dict."""
     if params.get("firmware") and not params.get("stock"):
         require_firmware_dependencies()
+    params, zip273 = _with_zip273_base(params)
     ui_bin = params.get("ui_binary") or bundle.data("mq_ui", required=False)
     if not ui_bin or not os.path.exists(ui_bin):
         raise imagebuild.BuildError("no diskOS UI binary (bundled 'mq_ui' missing).", code="E102",
@@ -190,7 +481,14 @@ def do_install(params, rep, confirm):
 
     # 1) obtain the stock rootfs + save it as the restore image
     stock_sq = os.path.join(work, "stock_rootfs.squashfs")
-    if params.get("stock"):
+    if params.get("base") == OTA_SET_BASE:
+        if params.get("stock") or (params.get("firmware") and not zip273):
+            raise _untrusted_273()
+        if zip273:
+            _zip_273_rootfs(params["firmware"], stock_sq, work, rep)
+        else:
+            _fetch_ota_set_rootfs(stock_sq, work, rep)
+    elif params.get("stock"):
         imagebuild._copyfile(params["stock"], stock_sq)
     elif params.get("firmware"):
         imagebuild.extract_stock_rootfs(params["firmware"], stock_sq, work, rep=rep)
@@ -202,6 +500,10 @@ def do_install(params, rep, confirm):
     # The install policy (INSTALL_FW) is checked here too, for the same reason: refusing an unsupported
     # firmware must leave the saved recovery image untouched.
     mver = imagebuild.validate_stock_rootfs(stock_sq, rep, allow_override=False)
+    if (mver == OTA_SET_BASE) != (params.get("base") == OTA_SET_BASE):
+        # V2.73 only via the OTA set for a V2.73 Disc; and a V2.73 Disc never gets another firmware's rootfs
+        raise _untrusted_273()
+    _check_selected_base(params, mver)
     imagebuild.require_installable(mver)
     if mver not in basegate.CATALOGUE:
         raise imagebuild.BuildError(f"no known firmware base for V{mver}", code="E226",
@@ -236,12 +538,40 @@ def do_install(params, rep, confirm):
     _save_state_soft(st, rep)
     # From here, flash() either raises (real failure) or returns verified. A later
     # state-save error must NOT turn a verified flash into a reported failure.
-    d = _flash_with_backup(out_bin, mver, pending, "last-flash.log", rep)
+    try:
+        d, excluded = _flash_or_confirm(out_bin, mver, pending, "last-flash.log", rep, confirm,
+                                        _recovery_zip(params), "installing diskOS", summary)
+    except _Declined:
+        rep.warning("aborted (nothing written to the device).")
+        return {"ok": False, "aborted": True}
+    if excluded:                                       # the confirmation recorded its own fields in the state file
+        st = state.load()
     st.update({"phase": "flash-verified", "installed": True,
                "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     _save_state_soft(st, rep)
+    if excluded:
+        rep.ok("Installed. " + _still_unreadable(excluded))
     rep.ok("diskOS flashed and verified. Power-cycle the device to boot it.")
-    return {"ok": True, "debug": d}
+    result = {"ok": True, "debug": d, "startup_note": INSTALL_STARTUP_NOTE}
+    if excluded:
+        result["recovery_note"] = _still_unreadable(excluded)
+    return result
+
+
+def _usable_273_backup():
+    """True when a saved stock backup exists, its record is not damaged, and the record says V2.73. A V2.57 or older
+    backup (installed before FiiO's own V2.73 update) or an unrecorded legacy one cannot restore a V2.73 Disc."""
+    pst, _why = state.pointer_status()
+    if pst == "damaged" or not state.have_stock_image():
+        return False
+    gen = state.current_generation()
+    m = state.read_manifest(gen) if gen else None
+    if not (m and m.get("main_os_ver") == OTA_SET_BASE):
+        return False
+    try:                       # same validation the resolver applies: an unreadable image is rebuilt, not trusted
+        return imagebuild.validate_stock_rootfs(state.stock_paths()[0], None) == OTA_SET_BASE
+    except errors.DiskOSError:
+        return False
 
 
 def do_restore(params, rep, confirm):
@@ -250,15 +580,37 @@ def do_restore(params, rep, confirm):
     writer first proves the Disc's kernel + recovery belong to that firmware - a V2.40 backup is never written onto a
     V2.57 Disc."""
     pending = None
-    if params.get("firmware"):
+    params, zip273 = _with_zip273_base(params)
+    ota273 = params.get("base") == OTA_SET_BASE
+    if ota273 and (params.get("stock") or (params.get("firmware") and not zip273)):
+        raise _untrusted_273()
+    if ota273 and (zip273 or not _usable_273_backup()):
+        # V2.73 with the user's V2.73 ZIP, or with no usable saved backup: rebuild the stock rootfs from the signed
+        # OTA files (that ZIP's copy, or the download), as install does
+        work = state.build_dir()
+        stock_sq = os.path.join(work, "stock_rootfs.squashfs")
+        if zip273:
+            require_firmware_dependencies()
+            _zip_273_rootfs(params["firmware"], stock_sq, work, rep)
+        else:
+            _fetch_ota_set_rootfs(stock_sq, work, rep)
+        mver = imagebuild.validate_stock_rootfs(stock_sq, rep, allow_override=False)
+        if mver != OTA_SET_BASE:
+            raise _untrusted_273()
+        pending = _stage_stock(stock_sq, mver, rep, "restore OTA set")
+        stock_bin = state.generation_paths(pending)[0]
+    elif params.get("firmware"):
         require_firmware_dependencies()
         work = state.build_dir()
         stock_sq = os.path.join(work, "stock_rootfs.squashfs")
         imagebuild.extract_stock_rootfs(params["firmware"], stock_sq, work, rep=rep)
         mver = imagebuild.validate_stock_rootfs(stock_sq, rep)
+        if mver == OTA_SET_BASE:                       # V2.73 bytes only from the signed OTA set, never a ZIP
+            raise _untrusted_273()
         if mver not in basegate.CATALOGUE:
             raise flasher.FlashError(f"no known firmware base for V{mver}", code="E143",
                                      action="this firmware version is not supported by this installer")
+        _check_selected_base(params, mver)
         pending = _stage_stock(stock_sq, mver, rep, "restore --firmware")
         stock_bin = state.generation_paths(pending)[0]
     else:
@@ -277,10 +629,13 @@ def do_restore(params, rep, confirm):
         stock_bin = _ensure_full_size(stock_bin, rep)
         # Never restore-flash an unvalidated image: product/version/known-good-hash, not just size+magic.
         mver = imagebuild.validate_stock_rootfs(stock_bin, rep)
+        _check_selected_base(params, mver)
         gen = state.current_generation()
         m = state.read_manifest(gen) if gen else None
         if m is not None and "main_os_ver" not in m:
             m = None                                   # saved without a base record: treat like a legacy backup
+        if mver == OTA_SET_BASE and m is None:
+            raise _untrusted_273()
         if m is not None and m.get("main_os_ver") != mver:
             raise flasher.FlashError(
                 f"the saved backup's record says V{m.get('main_os_ver')} but its image is V{mver} - refusing",
@@ -317,24 +672,41 @@ def do_restore(params, rep, confirm):
     st.update({"phase": "restore-started"})
     _save_state_soft(st, rep)
     try:
-        d = _flash_with_backup(stock_bin, mver, pending, "last-restore.log", rep)
+        d, excluded = _flash_or_confirm(stock_bin, mver, pending, "last-restore.log", rep, confirm,
+                                        _recovery_zip(params), "restoring stock firmware", summary)
+    except _Declined:
+        rep.warning("aborted (device unchanged).")
+        return {"ok": False, "aborted": True}
     except flasher.BaseRefused as e:
         have = e.verdict.get("matched_base")
-        if have and have != mver and not params.get("firmware"):
+        if have == OTA_SET_BASE and mver != have and not params.get("firmware") and not ota273:
+            raise flasher.BaseRefused(
+                f"Nothing was written. Your saved stock backup is FiiO {basegate.CATALOGUE[mver]['name']}, but this "
+                f"Disc is on {basegate.CATALOGUE[have]['name']}. Choose V2.73 and download FiiO's update "
+                "or restore with FiiO's official V2.73 ZIP (--firmware <zip>).",
+                e.verdict, code=e.code, action=None)
+        if have and have != mver and not params.get("firmware") and not ota273:
             raise flasher.BaseRefused(
                 f"Nothing was written. Your saved stock backup is FiiO {basegate.CATALOGUE[mver]['name']}, but this "
                 f"Disc is on {basegate.CATALOGUE[have]['name']}. To restore stock on this Disc, run restore-stock "
                 f"with FiiO's V{have[0]}.{have[1:]} firmware .zip (restore-stock --firmware <zip>).",
                 e.verdict, code=e.code, action=None)
         raise
+    if excluded:                                       # the confirmation recorded its own fields in the state file
+        st = state.load()
     st.update({"phase": "restore-verified", "installed": False})
     _save_state_soft(st, rep)
+    if excluded:
+        rep.ok("Stock restored. " + _still_unreadable(excluded))
     rep.ok("Stock system reflashed. Power-cycle to boot stock.")
     rep.warning("This deactivates diskOS but is not a byte-for-byte factory wipe: the diskOS "
                 "files under /usr/data (a separate partition) remain, inert - they do nothing "
                 "without the boot hook this reflash removed. (The UI embedded in the diskOS "
                 "rootfs is gone, since this reflash overwrote that partition with stock.)")
-    return {"ok": True, "debug": d}
+    result = {"ok": True, "debug": d}
+    if excluded:
+        result["recovery_note"] = _still_unreadable(excluded)
+    return result
 
 
 def do_remove(params, rep, confirm):

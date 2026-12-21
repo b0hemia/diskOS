@@ -1,7 +1,10 @@
+#include "motion.h"
+#include "frame_clock.h"
 #include "indic.h"
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
 #include "screens.h"
+#include "i18n.h"
 #include "theme.h"
 #include "sdio.h"
 #include "musicdb.h"
@@ -282,7 +285,7 @@ static void aw_labels(void){
         lv_label_set_text(g_initial, in); lv_obj_clear_flag(g_initial, LV_OBJ_FLAG_HIDDEN);
     }else lv_obj_add_flag(g_initial, LV_OBJ_FLAG_HIDDEN);
     lv_label_set_text(g_name, g_names[g_cur]);
-    lv_label_set_text(g_artist, mdb_artist_missing(g_artists[g_cur]) ? "Unknown artist" : g_artists[g_cur]);
+    lv_label_set_text(g_artist, mdb_artist_missing(g_artists[g_cur]) ? tr("Unknown artist") : g_artists[g_cur]);
     indic_stack_fit(g_name,g_artist,NULL);
     char cc[24]; snprintf(cc,sizeof cc,"%d / %d", g_cur+1, g_nalb); lv_label_set_text(g_counter, cc);
 }
@@ -318,50 +321,79 @@ static void aw_anim_to(float to, uint32_t dur){          /* glide g_posf -> to (
 }
 void albumwall_step(int dir){                            /* discrete: one album (keys / demo) */
     if(g_nalb<=0) return;
+    albumwall_drag_cancel();
     aw_anim_to(roundf(g_posf) + (dir>=0?1.0f:-1.0f), 210);
 }
-/* continuous nudge (rim scroll) + snap-to-nearest (rim release) */
-void albumwall_scroll_rel(float d_alb){ if(g_nalb<=0) return; lv_anim_delete(&g_anim_tag,NULL); g_animating=0; aw_apply_pos(g_posf + d_alb); }
-void albumwall_settle(void){ if(g_nalb<=0) return; aw_anim_to(roundf(g_posf), 200); }
+/* Gesture positions are expressed in pixels internally so the shared spring
+ * uses the same subpixel settle threshold as list and Back motion. */
+#define AW_PROJECTION_S 0.220
+#define AW_MAX_THROW 8.0
 
-/* ---- finger drag + inertial fling --------------------------------------------------------------- */
-#define AW_PX_PER_ALB 110.0f                             /* horizontal finger travel that advances one album */
-static int      g_drag_on;
-static float    g_drag_base;                             /* g_posf at press */
-static int      g_drag_sx;                               /* press x */
-static float    g_drag_vel;                              /* smoothed velocity, albums/ms (>0 = toward next) */
-static int      g_drag_lastx, g_drag_renderx; static uint32_t g_drag_lastt;
-void albumwall_drag_begin(int px){
-    if(g_nalb<=0) return;
-    lv_anim_delete(&g_anim_tag, NULL); g_animating = 0;  /* grab: stop any fling/step in flight */
-    g_drag_on = 1; g_drag_base = g_posf; g_drag_sx = px;
-    g_drag_vel = 0; g_drag_lastx = px; g_drag_renderx = px; g_drag_lastt = lv_tick_get();
+static motion_t g_swipe_motion;
+static double g_drag_base, g_drag_target, g_drag_shown;
+static bool g_drag_on, g_swipe_pending;
+
+void albumwall_drag_begin(void)
+{
+    if(g_nalb <= 0) return;
+    lv_anim_delete(&g_anim_tag, NULL);
+    g_animating = 0;
+    motion_cancel(&g_swipe_motion);
+    g_swipe_pending = false;
+    g_drag_on = true;
+    g_drag_base = g_drag_target = g_drag_shown = g_posf * ALBUMWALL_DRAG_PX_PER_ALBUM;
 }
-void albumwall_drag(int px){
-    if(!g_drag_on || g_nalb<=0) return;
-    if(px != g_drag_renderx){                            /* only re-render when the finger actually moved */
-        aw_apply_pos(g_drag_base - (float)(px - g_drag_sx)/AW_PX_PER_ALB);  /* finger left => next */
-        g_drag_renderx = px;
-    }
-    uint32_t now = lv_tick_get(), dt = now - g_drag_lastt;
-    if(dt >= 8){                                         /* resample velocity on a stable interval */
-        float v = -(float)(px - g_drag_lastx)/AW_PX_PER_ALB/(float)dt;
-        g_drag_vel = g_drag_vel*0.4f + v*0.6f;
-        g_drag_lastx = px; g_drag_lastt = now;
-    }
+
+void albumwall_drag_offset(double albums)
+{
+    if(!g_drag_on) return;
+    double target = g_drag_base + albums * ALBUMWALL_DRAG_PX_PER_ALBUM;
+    if(target == g_drag_target) return;
+    g_drag_target = target;
+    g_swipe_pending = true;
+    frame_clock_activity();
 }
-void albumwall_drag_cancel(void){ g_drag_on = 0; }
-void albumwall_drag_end(void){                           /* release: throw a few albums, decelerate, snap */
-    if(!g_drag_on || g_nalb<=0){ g_drag_on = 0; return; }
-    g_drag_on = 0;
-    float thr = g_drag_vel * 220.0f;                     /* coast ~220ms of the release velocity */
-    if(thr >  8) thr =  8; else if(thr < -8) thr = -8;   /* cap the throw so a hard flick stays controllable */
-    float target = roundf(g_posf + thr);
-    float dist = target - g_posf; if(dist<0) dist=-dist;
-    uint32_t dur = (uint32_t)(dist*120.0f) + 130; if(dur > 700) dur = 700;
-    aw_anim_to(target, dur);
+
+void albumwall_drag_cancel(void)
+{
+    g_drag_on = g_swipe_pending = false;
+    motion_cancel(&g_swipe_motion);
 }
-void albumwall_play(void){ if(g_nalb<=0) return; ui_set_workmode(0); if(ui_play_list(3,g_names[g_cur],1)) screen_show(SCR_NOWPLAYING); }
+
+void albumwall_drag_end(int64_t time_us, double albums_per_sec)
+{
+    if(!g_drag_on) return;
+    g_drag_on = false;
+    double pos = g_drag_target / ALBUMWALL_DRAG_PX_PER_ALBUM;
+    double target = round(pos + albums_per_sec * AW_PROJECTION_S);
+    target = LV_CLAMP(ceil(pos - AW_MAX_THROW), target, floor(pos + AW_MAX_THROW));
+    motion_spring_to(&g_swipe_motion, time_us, g_drag_target, albums_per_sec * ALBUMWALL_DRAG_PX_PER_ALBUM,
+                     target * ALBUMWALL_DRAG_PX_PER_ALBUM, !screen_anim_on());
+    g_swipe_pending = true;
+    frame_clock_activity();
+}
+
+bool albumwall_motion_running(void)
+{
+    return !g_drag_on && (g_swipe_pending || motion_running(&g_swipe_motion));
+}
+
+int32_t albumwall_motion_position(void)
+{
+    return (int32_t)lround(g_posf * ALBUMWALL_DRAG_PX_PER_ALBUM);
+}
+
+void albumwall_motion_step(int64_t time_us)
+{
+    if(!g_swipe_pending && !motion_running(&g_swipe_motion)) return;
+    double pos = g_drag_on ? g_drag_target : motion_step(&g_swipe_motion, time_us);
+    g_swipe_pending = false;
+    if(pos == g_drag_shown) return;
+    g_drag_shown = pos;
+    aw_apply_pos(fmod(pos / ALBUMWALL_DRAG_PX_PER_ALBUM, g_nalb));
+}
+
+void albumwall_play(void){ if(g_nalb<=0) return; ui_set_workmode(ui_inorder_mode()); if(ui_play_list(3,g_names[g_cur],1)) screen_show(SCR_NOWPLAYING); }
 void albumwall_open(void){ if(g_nalb<=0) return; library_open_album(g_names[g_cur]); screen_show(SCR_LIBRARY); }
 
 /* ---- prefetch ----------------------------------------------------------------------------------- */
@@ -615,6 +647,7 @@ void albumwall_refresh(void){
           }
       }
     }
+    albumwall_drag_cancel();
     lv_anim_delete(&g_anim_tag, NULL);           /* stop any in-flight fling BEFORE lv_obj_clean frees the widgets it animates */
     for(int i=0;i<AW_LRU;i++) aw_drop(&g_lru[i]);   /* album list may have changed */
     g_off = 0; g_animating = 0; g_drag_on = 0;
@@ -628,7 +661,7 @@ void albumwall_refresh(void){
     g_nalb = g_names ? mdb_albums(g_names, g_artists, g_counts, g_names_cap) : 0;
     if(g_nalb <= 0){
         lv_obj_t *e = lv_label_create(g_root);
-        lv_label_set_text(e, g_names ? "No albums found" : "Out of memory");
+        lv_label_set_text(e, tr(g_names ? "No albums found" : "Out of memory"));
         lv_obj_center(e); lv_obj_set_style_text_color(e, TC(TEXT_MUTED), 0);
         return;
     }
@@ -654,12 +687,12 @@ void albumwall_refresh(void){
     lv_obj_add_flag(g_initial, LV_OBJ_FLAG_HIDDEN);
 
     g_name = indic_label_create(g_root);
-    lv_label_set_long_mode(g_name, LV_LABEL_LONG_DOT); lv_obj_set_size(g_name, 260, 24);
+    lv_obj_set_width(g_name, 260); theme_label_one_line(g_name);
     lv_obj_set_style_text_align(g_name, LV_TEXT_ALIGN_CENTER, 0); lv_obj_align(g_name, LV_ALIGN_TOP_MID, 0, 266);
     lv_obj_set_style_text_font(g_name, TF(USER_18), 0); lv_obj_set_style_text_color(g_name, TC(TEXT_PRIMARY), 0);
 
     g_artist = indic_label_create(g_root);
-    lv_label_set_long_mode(g_artist, LV_LABEL_LONG_DOT); lv_obj_set_size(g_artist, 220, 20);
+    lv_obj_set_width(g_artist, 220); theme_label_one_line(g_artist);
     lv_obj_set_style_text_align(g_artist, LV_TEXT_ALIGN_CENTER, 0); lv_obj_align(g_artist, LV_ALIGN_TOP_MID, 0, 292);
     lv_obj_set_style_text_font(g_artist, TF(USER_16), 0); lv_obj_set_style_text_color(g_artist, TC(TEXT_MUTED), 0);
 

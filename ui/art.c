@@ -125,6 +125,15 @@ static int art_child_close_fds(int first, int fallback_max, int fallback_complet
  * it when the user skips ahead. Prewarm / fallback decodes pass cancellable=0 and
  * are never registered, so cancelling a skip only targets the on-screen track. */
 static pthread_mutex_t g_pid_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Oldest first. Updated and read under g_pid_mu, never written to the artwork cache. */
+#define ART_COVER_HINT_MAX 16
+static struct {
+    char track[TRACK_PATH_MAX];
+    const char *folder_cover;
+    struct stat revision;
+} g_cover_hints[ART_COVER_HINT_MAX];
+static unsigned g_cover_hint_count;
+static uint64_t g_cover_hint_media;
 static volatile pid_t  g_live_pid = 0;
 static pid_t g_spec_pid;
 static unsigned g_spec_gen;
@@ -192,9 +201,12 @@ void art_spec_cancel(void){
     if(g_spec_pid > 0) kill(-g_spec_pid, SIGKILL);
     pthread_mutex_unlock(&g_pid_mu);
 }
+static int art_request_current_locked(int owner, unsigned gen){
+    return owner >= 2 ? gen == g_spec_gen : !owner || gen == g_cancel_gen;
+}
 int art_request_current(int owner, unsigned gen){
     pthread_mutex_lock(&g_pid_mu);
-    int ok = owner >= 2 ? gen == g_spec_gen : !owner || gen == g_cancel_gen;
+    int ok = art_request_current_locked(owner, gen);
     pthread_mutex_unlock(&g_pid_mu); return ok;
 }
 /* Kill EVERY decoder child, including the deliberately non-cancellable prewarm and fallback ones. Used
@@ -203,6 +215,7 @@ void art_kill_all(void){
     pthread_mutex_lock(&g_pid_mu);
     g_cancel_gen++;
     g_kill_gen++;
+    g_cover_hint_count = 0;
     for(int i = 0; i < ART_MAX_CHILDREN; i++){
         pid_t p = g_all_pids[i];
         if(p > 0){ kill(-p, SIGKILL); kill(p, SIGKILL); }
@@ -219,15 +232,65 @@ void art_kill_all(void){
  * 5 malformed, 6 over a limit, 7 I/O), or -1 when it was killed, cancelled, timed out or never started. Lets a caller
  * tell "this picture cannot be decoded" from "this attempt was interrupted" - the return value can't. */
 static __thread int t_art_exit = -1;
+/* Keep the deadline outcome separate from the child's exit status, including after a late successful exit. */
+static __thread int t_art_timed_out;
 static __thread art_resolution *t_resolution;
+static __thread struct stat *t_cover_probe;
 static __thread const art_picture_id *t_known;
 static __thread const art_picture_id *t_saver_picture;
 int art_last_exit(void){ return t_art_exit; }
+static int art_picture_container(int fd, const struct stat *revision){
+    unsigned char head[12];
+    if(revision->st_size <= 0) return 0;
+    size_t n = revision->st_size < (off_t)sizeof head
+             ? (size_t)revision->st_size : sizeof head;
+    for(size_t got = 0; got < n;){
+        ssize_t r = pread(fd, head + got, n - got, (off_t)got);
+        if(r < 0 && errno == EINTR) continue;
+        if(r <= 0) return 0;
+        got += (size_t)r;
+    }
+
+    /* Mirror diskos_artdec.c main()'s embedded-picture dispatch. */
+    return (n >= 3 && !memcmp(head, "ID3", 3)) ||
+           (n >= 4 && (!memcmp(head, "fLaC", 4) || !memcmp(head, "OggS", 4))) ||
+           (n >= 8 && !memcmp(head + 4, "ftyp", 4)) ||
+           (n >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4));
+}
+
+static void art_child_probe_cover(char **argv, const char *input, const char *note){
+    static char pinned[] = "/proc/self/fd/0";
+    struct stat revision = {0};
+    int fd = open(input, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if(fd < 0) return;
+
+    if(fstat(fd, &revision) != 0 || !S_ISREG(revision.st_mode) ||
+       (fd != STDIN_FILENO && dup2(fd, STDIN_FILENO) != STDIN_FILENO)){
+        close(fd);
+        return;
+    }
+    if(fd != STDIN_FILENO) close(fd);
+    if(access(pinned, R_OK) != 0 || fcntl(STDIN_FILENO, F_SETFD, 0) != 0){
+        close(STDIN_FILENO);
+        return;
+    }
+
+    argv[2] = pinned;
+    if(!art_picture_container(STDIN_FILENO, &revision)) return;
+    int out = open(note, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if(out < 0) return;
+    ssize_t n;
+    do n = write(out, &revision, sizeof revision); while(n < 0 && errno == EINTR);
+    int closed = close(out);
+    if(n != (ssize_t)sizeof revision || closed != 0) unlink(note);
+}
+
 static int art_run_helper(const char *input, const char *saver_raw, const char *cover_bmp,
                     const char *thumb_bmp, const char *backdrop_bmp, int cancellable, unsigned gen0,
                     int64_t deadline_ms){
     t_art_exit = -1;
-    if(art_now_ms() >= deadline_ms) return -1;     /* request deadline already spent: never start another child */
+    t_art_timed_out = 0;
+    if(art_now_ms() >= deadline_ms){ t_art_timed_out = 1; return -1; } /* never start another child */
     /* A fresh directory per attempt, on the same filesystem as the outputs: the helper creates its three files
      * inside it exclusively, and only a complete, validated set is renamed into place. Leftovers from a killed
      * or failed attempt can never be mistaken for a result. */
@@ -238,6 +301,8 @@ static int art_run_helper(const char *input, const char *saver_raw, const char *
     snprintf(stage, sizeof stage, "%s/.diskos-artdec-XXXXXX", ART_TMP_ROOT);
     if(!mkdtemp(stage)) return -1;
     char sc[sizeof stage+16], st_[sizeof stage+16], sb[sizeof stage+16], sv[sizeof stage+16], si[sizeof stage+16], sk[sizeof stage+16];
+    char note[sizeof stage + 16];
+    snprintf(note, sizeof note, "%s/cover-source", stage);
     snprintf(sc, sizeof sc, "%s/c.bmp", stage); snprintf(st_, sizeof st_, "%s/t.bmp", stage); snprintf(sb, sizeof sb, "%s/b.bmp", stage);
     snprintf(sv, sizeof sv, "%s/v.bgra", stage);
     snprintf(si, sizeof si, "%s/identity", stage); snprintf(sk, sizeof sk, "%s/known", stage);
@@ -282,9 +347,12 @@ static int art_run_helper(const char *input, const char *saver_raw, const char *
         setpgid(0, 0);                       /* own group so a single kill takes the whole helper */
 #ifdef ART_HELPER_EMBEDDED
         /* only the verified copy is kept, on close-on-exec fd 3; the helper inherits nothing above 2 */
-        if(dup2(exe, 3) != 3 || fcntl(3, F_SETFD, FD_CLOEXEC) || art_child_close_fds(4, maxfd, fallback_complete) != 0) _exit(126);
+        if(dup2(exe, 3) != 3 || fcntl(3, F_SETFD, FD_CLOEXEC)) _exit(126);
+        if(t_cover_probe) art_child_probe_cover(argv, input, note);
+        if(art_child_close_fds(4, maxfd, fallback_complete) != 0) _exit(126);
         eh_exec(3, argv, environ);           /* same argv and environment as execv */
 #else
+        if(t_cover_probe) art_child_probe_cover(argv, input, note);
         if(art_child_close_fds(3, maxfd, fallback_complete) != 0) _exit(126);   /* never exec with unknown fds open */
         execv(ARTDEC_PATH, argv);
 #endif
@@ -307,6 +375,7 @@ static int art_run_helper(const char *input, const char *saver_raw, const char *
     int status = 0, killed = 0; pid_t w = 0;
     for(;;){
         if(art_now_ms() >= deadline_ms){                           /* over the shared deadline -> kill */
+            t_art_timed_out = 1;
             pthread_mutex_lock(&g_pid_mu); kill(-pid, SIGKILL); kill(pid, SIGKILL); pthread_mutex_unlock(&g_pid_mu);
             killed = 1;
             int64_t rdl = art_now_ms() + 1000;                     /* bounded reap ~1s (real time) */
@@ -338,6 +407,14 @@ static int art_run_helper(const char *input, const char *saver_raw, const char *
     }
     if(killed) goto cleanup;                                       /* waitpid failed / killed on timeout */
     if(WIFEXITED(status)) t_art_exit = WEXITSTATUS(status);        /* killed by a signal (cancel): stays -1 */
+    if(t_cover_probe && t_art_exit == 4){
+        FILE *f = fopen(note, "rb");
+        if(f){
+            struct stat revision;
+            if(fread(&revision, sizeof revision, 1, f) == 1) *t_cover_probe = revision;
+            fclose(f);
+        }
+    }
     int reused = t_resolution && t_art_exit == ART_ID_REUSED;
     if(!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && !reused)) goto cleanup;   /* killed, no picture, or bad input */
     /* publish only a complete set with the exact expected layout, and only if this request is still current */
@@ -360,7 +437,7 @@ static int art_run_helper(const char *input, const char *saver_raw, const char *
      * revocation takes: no cancel can land between the check and the publish. (Renames are within tmpfs.) */
     pthread_mutex_lock(&g_pid_mu);
     if(((cancellable == 1 && g_cancel_gen != gen0) || (cancellable >= 2 && g_spec_gen != gen0)) || (t_kill_armed && g_kill_gen != t_kill0)) ret = -2;
-    else if(art_now_ms() >= deadline_ms) ret = -1;          /* finished past the request deadline: not used */
+    else if(art_now_ms() >= deadline_ms) t_art_timed_out = 1; /* finished past the deadline: ret stays -1 */
     else if(reused) ret = ART_ID_REUSED;
     else if(saver_raw) ret = rename(sv, saver_raw) == 0 ? 0 : -1;
     else if(rename(sc, cover_bmp) != 0) ret = -1;
@@ -379,6 +456,7 @@ cleanup:
     if(exe >= 0) close(exe);                 /* not started */
 #endif
     if(!art_request_current(cancellable,gen0)) ret=-2;
+    if(t_cover_probe) unlink(note);
     unlink(si); unlink(sk); unlink(sc); unlink(st_); unlink(sb); unlink(sv);               /* whatever is left of this attempt */
     rmdir(stage);
     return ret;
@@ -456,6 +534,106 @@ unsigned art_cancel_gen(void){
     unsigned g; pthread_mutex_lock(&g_pid_mu); g = g_cancel_gen; pthread_mutex_unlock(&g_pid_mu); return g;
 }
 
+static const char *art_embedded_failure(void){
+    if(t_art_timed_out) return "timeout";
+    switch(t_art_exit){
+    case 3: return NULL; /* no picture */
+    case 4: return "unsupported format";
+    case 5: return "corrupt";
+    case 6: return "size or resource limit";
+    case 7: return "I/O error";
+    case 0:
+    case ART_ID_REUSED: return "unusable helper output";
+    default: return "helper failed";
+    }
+}
+
+static void art_record_cover_hint(const char *track, const struct stat *revision, const char *folder_cover,
+                                  uint64_t media, int owner, unsigned gen){
+    size_t len = strlen(track);
+    if(!len || len >= TRACK_PATH_MAX) return;
+    if(sd_io_generation() != media) return;
+
+    pthread_mutex_lock(&g_pid_mu);
+    if(g_kill_gen == t_kill0 && art_request_current_locked(owner, gen)){
+        if(g_cover_hint_media != media){
+            g_cover_hint_media = media;
+            g_cover_hint_count = 0;
+        }
+        unsigned i = 0;
+        while(i < g_cover_hint_count && strcmp(g_cover_hints[i].track, track)) i++;
+        if(revision){
+            if(i == ART_COVER_HINT_MAX){
+                i--;
+                memmove(g_cover_hints, g_cover_hints + 1, i * sizeof g_cover_hints[0]);
+            }else if(i == g_cover_hint_count) g_cover_hint_count++;
+            memcpy(g_cover_hints[i].track, track, len + 1);
+            g_cover_hints[i].folder_cover = folder_cover;
+            g_cover_hints[i].revision = *revision;
+        }else if(i < g_cover_hint_count){
+            g_cover_hint_count--;
+            memmove(g_cover_hints + i, g_cover_hints + i + 1, (g_cover_hint_count - i) * sizeof g_cover_hints[0]);
+        }
+    }
+    pthread_mutex_unlock(&g_pid_mu);
+}
+
+static int art_same_file(const struct stat *a, const struct stat *b){
+    return a->st_dev==b->st_dev && a->st_ino==b->st_ino && a->st_size==b->st_size &&
+        a->st_mtim.tv_sec==b->st_mtim.tv_sec && a->st_mtim.tv_nsec==b->st_mtim.tv_nsec &&
+        a->st_ctim.tv_sec==b->st_ctim.tv_sec && a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+
+int art_cover_hint(const char *track, const struct stat *revision,
+                   uint64_t revision_generation, const char **folder_cover){
+    if(!track[0] || !revision || pthread_mutex_trylock(&g_pid_mu) != 0) return 0;
+
+    int found = 0;
+    uint64_t media;
+    if(g_cover_hint_count && sd_io_try_generation(&media) &&
+       media == revision_generation && media == g_cover_hint_media){
+        for(unsigned i = 0; i < g_cover_hint_count; i++){
+            if(strcmp(g_cover_hints[i].track, track) == 0 &&
+               art_same_file(&g_cover_hints[i].revision, revision)){
+                *folder_cover = g_cover_hints[i].folder_cover;
+                found = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_pid_mu);
+    return found;
+}
+
+static void art_log_embedded_failure(const char *track, const char *reason, const char *folder_cover,
+                                     int owner, unsigned gen){
+    /* Keep the first 16 distinct paths for this UI process (a theme reload re-execs the UI and starts a new
+     * budget; accepted for a diagnostic). Reserve a slot only while the request is current. */
+    static char logged[16][TRACK_PATH_MAX];
+    static unsigned used;
+    size_t len = strlen(track);
+    if(len >= sizeof logged[0]) return;
+    /* Quiesce can close SD admission while the decode lease drains, with the kill token still current. */
+    if(!sd_io_begin()) return;
+    sd_io_end();
+    pthread_mutex_lock(&g_pid_mu);
+    int log = used < sizeof logged / sizeof logged[0] && g_kill_gen == t_kill0 && art_request_current_locked(owner, gen);
+    for(unsigned i = 0; log && i < used; i++) if(!strcmp(track, logged[i])) log = 0;
+    if(log) memcpy(logged[used++], track, len + 1);
+    pthread_mutex_unlock(&g_pid_mu);
+    if(!log) return;
+
+    /* Show only the basename. Keep control bytes and non-ASCII filenames from breaking the log line. */
+    const char *slash = strrchr(track, '/');
+    const unsigned char *base = (const unsigned char *)(slash ? slash + 1 : track);
+    char name[TRACK_PATH_MAX];
+    size_t n = 0;
+    for(; base[n]; n++) name[n] = base[n] >= ' ' && base[n] <= '~' ? (char)base[n] : '?';
+    name[n] = '\0';
+    fprintf(stderr, "art: embedded cover not used (%s) for %s; %s%s\n", reason, name,
+            folder_cover ? "using " : "no folder cover", folder_cover ? folder_cover : "");
+}
+
 /* gen0 = the cancel token the CALLER captured with its request. A superseding skip bumps g_cancel_gen (via
  * art_cancel), so the per-child gen check trips and no obsolete decode runs - even if the skip lands after
  * the caller validated its request but before we get here. */
@@ -469,16 +647,28 @@ static int art_make_all_ex_gen_leased(const char *track, const char *cover_bmp,
     if(t_kill_preset_valid){ t_kill0 = t_kill_preset; t_kill_preset_valid = 0; }
     else { pthread_mutex_lock(&g_pid_mu); t_kill0 = g_kill_gen; pthread_mutex_unlock(&g_pid_mu); }
     t_kill_armed = 1;
+    uint64_t hint_media = t_resolution ? sd_io_generation() : 0;
+    struct stat cover_revision = {0};
+    if(t_resolution) t_cover_probe = &cover_revision;
     int r = art_run_pipeline(track, cover_bmp, thumb_bmp, backdrop_bmp, cancellable, gen0, deadline);
-    if(r == 0 || r == ART_ID_REUSED){ t_kill_armed = 0; return r; }     /* embedded art */
-    if(r == -2 || t_art_exit == 7 || t_art_exit == -1){ t_kill_armed = 0; return r; }   /* superseded or revoked - stop */
+    t_cover_probe = NULL;
+    if(r == 0 || r == ART_ID_REUSED){     /* embedded art */
+        if(t_resolution) art_record_cover_hint(track, NULL, NULL, hint_media, cancellable, gen0);
+        t_kill_armed = 0;
+        return r;
+    }
+    /* Track resolutions use resolve mode. Online artwork uses this pipeline for a standalone image. */
+    const char *reason = t_resolution && r != -2 ? art_embedded_failure() : NULL;
+    const struct stat *hint_revision = t_art_exit == 4 && !t_art_timed_out &&
+                                      S_ISREG(cover_revision.st_mode) ? &cover_revision : NULL;
+    const char *folder_cover = NULL;
+    if(r == -2 || t_art_exit == 7 || t_art_exit == -1) goto done;
 
     int absent = t_art_exit == 3;
     const char *slash = strrchr(track, '/');       /* else try a sibling cover file */
-    if(!slash){ t_kill_armed = 0; return -1; }
-    size_t dlen = (size_t)(slash - track);
-    if(!art_cover_dir_fits(dlen)){ t_kill_armed = 0; return -1; }
-    for(unsigned i=0; i<sizeof ART_COVER_NAMES/sizeof ART_COVER_NAMES[0]; i++){
+    size_t dlen = slash ? (size_t)(slash - track) : 0;
+    if(!art_cover_dir_fits(dlen)) goto done;
+    for(unsigned i = 0; i < ART_COVER_N; i++){
         if(art_now_ms() >= deadline){ absent = 0; break; }
         unsigned kg; pthread_mutex_lock(&g_pid_mu); kg = g_kill_gen; pthread_mutex_unlock(&g_pid_mu);
         if(kg != t_kill0){ absent = 0; break; }                   /* SD revoked since this request began - stop probing */
@@ -488,12 +678,15 @@ static int art_make_all_ex_gen_leased(const char *track, const char *cover_bmp,
         if(access(cov, R_OK) != 0){ if(errno != ENOENT) absent = 0; continue; }
         r = art_run_pipeline(cov, cover_bmp, thumb_bmp, backdrop_bmp, cancellable, gen0, deadline);
         if(t_art_exit != 3) absent = 0;
-        if(r == 0 || r == ART_ID_REUSED) break;                          /* rendered from the external cover */
+        if(r == 0 || r == ART_ID_REUSED){ folder_cover = ART_COVER_NAMES[i]; break; }
         if(r == -2 || t_art_exit == 7 || t_art_exit == -1) break;                          /* superseded or revoked between attempts - stop */
     }
-    t_kill_armed = 0;
     if(t_resolution && r != 0 && r != ART_ID_REUSED)
         t_resolution->state = absent && r != -2 && t_art_exit == 3 ? ART_ABSENT : ART_FAILED;
+done:
+    if(reason && r != -2) art_log_embedded_failure(track, reason, folder_cover, cancellable, gen0);
+    if(t_resolution && r != -2) art_record_cover_hint(track, hint_revision, folder_cover, hint_media, cancellable, gen0);
+    t_kill_armed = 0;
     return r == 0 || r == ART_ID_REUSED || r == -2 ? r : -1;
 }
 
@@ -563,11 +756,6 @@ int art_make_all_ex_gen(const char *track, const char *cover_bmp, const char *th
 #ifndef RECEIVER_ART_PATH
 #define RECEIVER_ART_PATH "/usr/data/fiio/cover.jpg"
 #endif
-static int receiver_art_same_file(const struct stat *a, const struct stat *b){
-    return a->st_dev==b->st_dev && a->st_ino==b->st_ino && a->st_size==b->st_size &&
-        a->st_mtim.tv_sec==b->st_mtim.tv_sec && a->st_mtim.tv_nsec==b->st_mtim.tv_nsec &&
-        a->st_ctim.tv_sec==b->st_ctim.tv_sec && a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
-}
 /* One immutable, bounded tmpfs snapshot. No sibling/online fallback or SD cache.
  * aa05 does not prove publication succeeded or that these bytes own this item
  * (see the binding in ipc.c). File checks protect the copy interval only. */
@@ -596,7 +784,7 @@ int art_receiver_decode(const receiver_art_key *key, const char *cover,
         left-=n;
     }
     if(fstat(src,&after) || lstat(RECEIVER_ART_PATH,&path) ||
-       !receiver_art_same_file(&before,&after) || !receiver_art_same_file(&before,&path)) goto done;
+       !art_same_file(&before,&after) || !art_same_file(&before,&path)) goto done;
     close(dst); dst=-1;
     rc=art_run_pipeline(temp,cover,thumb,backdrop,1,gen,art_now_ms()+15000);
     if(!receiver_art_current(key)) rc=-2;

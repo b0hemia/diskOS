@@ -47,10 +47,13 @@ typedef struct {
 int32_t ui_dialog_circle_cap(int32_t width, int32_t margin);
 /* build the parts under `parent` (the scrim, or the panel itself when there is no scrim); not yet sized in height */
 ui_dialog_t ui_dialog_create(lv_obj_t *parent, const ui_dialog_cfg_t *cfg);
-/* a dialog button (108x40, 4 px extra click area, raised fill, label in `col`) inside the actions row; `cb` runs on
- * CLICKED through ui_on() under `action`. Two buttons that do not fit side by side are stacked, in the same order. */
+/* a dialog button (108x40, 4 px extra click area, raised fill, label in `col`; ui_dialog_finalize makes the label
+ * readable on the theme's fill) inside the actions row; `cb` runs on CLICKED through ui_on() under `action`. Two
+ * buttons that do not fit side by side are stacked, in the same order. */
 lv_obj_t *ui_dialog_button(const ui_dialog_t *d, const char *text, theme_color_role_t col, lv_event_cb_t cb,
                            const char *action);
+/* Fit each label to the themed button's resting fill, preserving colours that already pass. */
+void ui_dialog_fit_label(lv_obj_t *button);
 /* a wrapped, centred label filling the content width (caller styles font and colour) */
 lv_obj_t *ui_dialog_label(const ui_dialog_t *d, const char *text);
 /* apply the theme to the dialog, then measure the laid-out content, size the panel to min(natural, cap), give the

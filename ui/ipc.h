@@ -5,6 +5,13 @@
 #include <stdint.h>
 #include "track_path.h"
 
+#ifdef DISKOS_TEST_OUTPUTS
+unsigned ipc_usb_notice_seq(void);
+int ipc_usb_peer_confirmed(unsigned generation);
+int ipc_usb_pause_state(unsigned generation, unsigned *report);
+int ipc_usb_pause(unsigned generation, unsigned report);
+#endif
+
 /* Main-thread runtime #28 experiment. eligible means confirmed local BT intent;
  * preference must be an explicit 0/1. Absent/invalid debug file sends nothing
  * unless restoring an experiment already active in this process. */
@@ -31,6 +38,8 @@ void ipc_receiver_metadata(ipc_receiver_meta *out);
 unsigned ipc_transport_seq(void); /* main-thread transport-attempt epoch */
 typedef struct {
     char title[IPC_TITLE_CAPACITY];
+    char filename_title[IPC_TITLE_CAPACITY]; /* display only; title stays unchanged for Last.fm */
+    int title_is_filename;
     char artist[160];
     char album[160];
     char playing_num[24];
@@ -63,6 +72,7 @@ typedef struct {
                           * belongs to this track and not a stale one - used to gate audiobook checkpoints. */
 } track_state_t;
 
+
 typedef struct {
     track_state_t state;
     char player_title[IPC_TITLE_CAPACITY];
@@ -70,32 +80,49 @@ typedef struct {
 } ipc_title_event;
 /* Main-thread handoff: copied evidence; no controller call under the IPC lock. */
 void ipc_get_title_event(ipc_title_event *out);
-/* Compare and publish under one lock. On rejection, replace event with latest evidence. */
+enum { IPC_TITLE_STOCK, IPC_TITLE_TAG, IPC_TITLE_FILENAME };
+/* Compare and publish under one lock. On rejection, replace event with latest evidence.
+ * FILENAME freezes the stock title and supplies a separate scanner-style display name,
+ * only with known plain local-file evidence. TAG never removes an extension. */
 int ipc_publish_title(ipc_title_event *event, const char *title, int freeze);
 
 /* Scanner records successful commits; only the main owner advances the controller. */
 void ipc_note_library_commit(void);
 uint64_t ipc_library_epoch(void);
 static inline const char *ipc_display_title(const track_state_t *st){
-    return st->title;
+    return st->title_is_filename ? st->filename_title : st->title;
 }
 
 #define VOL_MAX 120   /* device MAX_VOL (sysconfig); a714 VV is on this same 0..120 scale */
 
 int  ipc_start(void);                  /* open queues + start thread; 0=ok */
+/* V2.73 builds a202 with a JSON library: call once before ipc_start. Default 0 = template layout. */
+void ipc_set_a2_library(int on);
+/* Firmware whose 0100 plays the DLNA queue while in DLNA mode (V2.73 only): call once before ipc_start. With it on, a local
+ * 0100 is preceded by 0657000C0008 unless one already reached this player since the last non-local mode report. */
+void ipc_set_dlna_local_guard(int on);
 void ipc_get_state(track_state_t *out);
 /* Read-only complete A2 plus last accepted user toggle epoch and its A2 boundary.
  * Raw reply state 0=playing, 1=paused. Short replies carry have_track=0. */
 int ipc_resume_snapshot(track_state_t *out, unsigned *serial, unsigned *toggle, unsigned *after_report);
+int ipc_local_playback_quiet(void);     /* confirmed Local pause/stop; may request a fresh status after transport or position changes */
 /* Battery drain owns transport until end. Poll uses complete A2 newer than ownership and quiet after the last
  * stamped frame, toggles at most once for confirmed playing, and returns 1 only with settled stop evidence (or a
  * confirmed receiver mode). Holds re-proves that stop through the sync until 0806 (-1 failed, 0 settling, 1 holding);
  * it never toggles. Fail marks a failed drain: transport stays owned, but a pause of audio the player reports playing,
  * on a report newer than the failure, is admitted through ipc_send_cmd. See ipc.c "battery shutdown". */
+/* Checked Restart / Shut down holds source and transport until the card is released. */
+void ipc_sd_close_hold(int on);
+int ipc_sd_close_valid(unsigned generation);
+int ipc_sd_close_commit(unsigned generation, int (*restart)(void), int (*ready)(void));
+int ipc_sd_close_cancel(unsigned generation);
 void ipc_battery_stop_begin(void);
 int ipc_battery_stop_poll(void);
 int ipc_battery_stop_holds(void);
 void ipc_battery_stop_fail(void);
+/* power.c, outside every ipc lock, at most every few hundred ms while a stop is owned: 1 if the bound player has no
+ * playback PCM open and nothing open or mapped on the card's mount. Used only while the player has never answered. */
+void ipc_battery_stop_idle_evidence(int idle);
 void ipc_battery_stop_end(void);
 void ipc_note_external_transport(void);   /* physical play/pause press seen by diskOS: restarts the QUIET clock */
 void ipc_seed_state(const track_state_t *s);  /* startup resume-state seed */
@@ -104,8 +131,38 @@ void ipc_seed_state(const track_state_t *s);  /* startup resume-state seed */
 void ipc_host_set_state(const track_state_t *s);
 #endif
 int  ipc_send_cmd(const char *frame);  /* e.g. "0201000C0000" play/pause; 0=queued, -1=failed */
+int  ipc_send_cmd_for_generation(const char *frame, unsigned generation);
+int  ipc_output_resume_toggle(unsigned generation, uint64_t token);
 int  ipc_send_probe(const char *frame);/* background send (state-sync/health): silent, no toast */
+
+/* 0624/a408 on the stock player. A validated filePath is represented by the
+ * requested directory and its exact final component. IDs include directories. */
+#define IPC_FOLDER_STALE (-2)   /* type 4 rejected before enqueue: the slot is stale */
+#define IPC_FILES_STALE (-3)
+void ipc_set_files_play_check(int (*check)(void *), void *context);
+int ipc_files_play_current(void);
+int ipc_reserved_slot_ready(void);
+#define IPC_FOLDER_DIR_MAX 379
+#define IPC_FOLDER_NAME_CAP 256
+#define IPC_FOLDER_MAX 4000
+#define IPC_FOLDER_PAGE_MAX 96
+typedef struct {
+    char name[IPC_FOLDER_NAME_CAP];
+    unsigned short id;
+    unsigned char is_dir, special;
+} ipc_folder_entry;
+typedef struct {
+    int count, total;
+    ipc_folder_entry entry[IPC_FOLDER_PAGE_MAX];
+} ipc_folder_page;
+int ipc_folder_prefix_pending(void);
+int ipc_folder_dir_valid(const char *dir);
+int ipc_folder_request(const char *dir, int offset, unsigned generation);
+int ipc_folder_take(ipc_folder_page *page);   /* 1 ready, 0 waiting, -1 unavailable */
+void ipc_folder_cancel(void);
+int ipc_folder_current(unsigned generation);
 #define IPC_SEND_DEFERRED 1 /* automatic intention remains pending, no send error */
+int  ipc_local_mode_confirmed(unsigned generation); /* positive Local source evidence in this generation */
 int  ipc_confirmed_snapshot(unsigned *generation); /* atomic current-generation evidence */
 int  ipc_send_automatic(const char *frame, unsigned generation); /* 0=queued, -1=failed, 1=deferred */
 /* Seek frame sent only while the current track is still the confirmed one with this token; 0=queued, 1=deferred/refused */
@@ -143,13 +200,34 @@ void ipc_source_cancel_arm(uint64_t id);
  * publishes that frame's receiver metadata. 0 = refused (cancelled by ipc_source_cancel_arm). */
 uint64_t ipc_observe_arm(unsigned generation);
 unsigned ipc_generation(void);         /* bumps on each /ui reattach (player restart) - v2.40 one-shot re-arm */
+/* The player's Max Volume (0711 cap) from its last a710 reply to a 0710 query: 0..VOL_MAX, or -1 when none arrived.
+ * ipc_a710_cap parses one frame (-1 = not a valid a710). Any thread. */
+int ipc_player_max_vol(void);
+int ipc_a710_cap(const char *buf, int n);
+/* 1 = the last 0666 that reached the current player selected Bluetooth, 0 = another output, -1 = unknown (none this
+ * player generation). The Bluetooth exemption from Max Volume follows this, not the UI's remembered BT MAC. */
+int ipc_output_bt(void);
+/* Send a local 0715 level only to player generation `generation` (the one it was clamped for); -1 otherwise. */
+int ipc_send_level(const char *frame, unsigned generation);
+/* An explicit Bluetooth route's BT mux (0666000C0002) or level re-send (0715...), sent only to the route's player
+ * generation with the user error policy; IPC_SEND_DEFERRED when the generation changed or RX recovery is pending.
+ * Any other frame: -1. */
+int ipc_send_bt_user(const char *frame, unsigned generation);
+/* Max Volume lowering bound to an explicit Settings edit (new_edit = 1) for this player generation and output route,
+ * re-checked on later reports (main loop, new_edit = 0); cap < 0 disarms. 1 = a lower 0715 was queued. Main thread. */
+int ipc_fit_edit(int cap, int bt_intent, int new_edit);
 /* the player's screen frames (aa23: *scr_seq bumps per frame, *on = the latest value) and power-off frames (aa03:
  * *poweroff_seq bumps per frame), with their generation under one lock. Reattach clears both counters
  * and sets *on to -1 (no screen frame yet). Counters also start at 0 at startup. */
 void ipc_screen_snapshot(int *on, unsigned *scr_seq, unsigned *poweroff_seq, unsigned *generation);
-/* Count of aa03 frames with value 0000 (the player is powering off or rebooting within seconds; value 0002 is only a prompt) in
- * this player generation, and that generation. Cleared on reattach like the counters above. Any thread. */
+/* Count of aa03 frames with value 0000 (the player is powering off or rebooting within seconds) in this player generation,
+ * and that generation. Cleared on reattach like the counters above. Any thread. */
 unsigned ipc_poweroff_announced(unsigned *generation);
+/* Count of exact aa03 frames with value 0002 in this player generation, and that generation: the player entered charge-off
+ * mode (a power-key hold on USB power: playback closed, the Disc keeps running until the cable is pulled or the key is held
+ * again, which then send value 0000; see ipc.c). Not a power-off. Cleared on reattach. Any thread. */
+unsigned ipc_chargeoff_announced(unsigned *generation);
+int ipc_idle_shutdown_allowed(unsigned generation, int include_chargeoff);
 /* The stock player's own charging report, aa1f (V2.57 mq_player adc_control.c, see ipc.c): exactly "aa1f000C0000" (not
  * charging) or "aa1f000C0001" (charging). The player sends it only when its debounced flag changes and a 0 when the battery
  * reaches 100%, never on request, so a UI restart starts without one. state: -1 = no valid report in this player

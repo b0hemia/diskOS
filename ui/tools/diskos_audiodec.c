@@ -20,9 +20,8 @@
 
 #define CODECS "aac,aac_latm,alac,opus,vorbis,wmav1,wmav2,wmapro,wmalossless,ape,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,dst"
 #define FORMATS "aac,mov,ogg,asf,ape,dsf,iff"
-#ifndef STOCK_CONFIG_HASH
-#define STOCK_CONFIG_HASH 0xff474fbfu
-#endif
+#define STOCK_CONFIG_257 0xff474fbfu
+#define STOCK_CONFIG_273 0xcdea88d5u
 /* Results deliberately match audio_decode.h without linking the UI. */
 enum { OK, END, FORMAT, IO, MEMORY, CANCELLED, TRUNCATED, ARGUMENT, DECODE };
 typedef struct {
@@ -43,12 +42,14 @@ static uint32_t config_hash(const char *p){
     return h;
 }
 static int stock_matches(void){
+    /* All three libraries must be from the same supported FFmpeg build. */
+    uint32_t config = config_hash(avcodec_configuration());
     return avcodec_version() == AV_VERSION_INT(58,54,100) &&
         avformat_version() == AV_VERSION_INT(58,29,100) &&
         avutil_version() == AV_VERSION_INT(56,31,100) &&
-        config_hash(avcodec_configuration()) == STOCK_CONFIG_HASH &&
-        config_hash(avformat_configuration()) == STOCK_CONFIG_HASH &&
-        config_hash(avutil_configuration()) == STOCK_CONFIG_HASH;
+        (config == STOCK_CONFIG_257 || config == STOCK_CONFIG_273) &&
+        config_hash(avformat_configuration()) == config &&
+        config_hash(avutil_configuration()) == config;
 }
 static int transfer(void *buf, size_t n, int writing){
     unsigned char *p = buf;
