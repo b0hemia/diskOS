@@ -814,6 +814,7 @@ static int parse_a2(const char*payload,int len){
     int accepted=!duplicate && tk[0].type==JSMN_OBJECT && tk[0].start==0 && tk[0].end==len &&
         state_val>=0 && tk[state_val].type==JSMN_PRIMITIVE &&
         stock_a2_scalar(payload+tk[state_val].start,tk[state_val].end-tk[state_val].start,0);
+    if(g_a2_library && state_val>=0 && !accepted) return 0;
     int strict = accepted && tk[state_val].end - tk[state_val].start == 1 &&
         payload[tk[state_val].start] <= '2' && receiver_object(payload,len,tk,64);
     pthread_mutex_lock(&g_mu);
@@ -863,6 +864,7 @@ static int parse_a2(const char*payload,int len){
                     /* Previous timing does not belong to this identity. An omitted
                      * duration stays unknown until this track reports its length. */
                     g_state.position_ms=0; g_state.pos_seq=0; g_state.duration_ms=0;
+                    if(g_a2_library){ g_state.sample_rate=0; g_state.is_dsd=0; }
                 }
                 g_state.player_confirmed=1; g_state.provisional=0; g_state.path_unavailable=0;
                 g_state.song_id_raw=song_id; g_state.pos_id_raw=pos_id;
