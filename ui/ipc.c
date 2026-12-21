@@ -746,22 +746,43 @@ static int parse_a2(const char*payload,int len){
     jsmn_parser p; jsmntok_t tk[64];
     static char repaired[8192], song[8192];
     jsmntok_t st[96]; int nt, n2=0, v;
-    /* An id-first song object identifies the stock layout. A recognized but
-     * malformed/ambiguous frame must never fall through to permissive JSON. */
-    const char *stock_head="{\"song\":\"{\\\"id\\\":";
-    int head_len=(int)strlen(stock_head);
-    if(len>=head_len && !memcmp(payload,stock_head,head_len)){
-        int normalized=stock_a2_normalize(payload,len,repaired,sizeof repaired);
-        if(!normalized) return 0;
-        payload=repaired; len=normalized;
-    }
-    jsmn_init(&p);
-    nt=jsmn_parse(&p,payload,len,tk,64);
-    v=nt>0 ? find_val(payload,tk,nt,"song") : -1;
-    if(v>=0 && tk[v].type==JSMN_STRING && (tk[v].end-tk[v].start)>2){
-        int decoded=unescape(payload+tk[v].start,tk[v].end-tk[v].start,song,sizeof song);
-        jsmn_parser p2; jsmn_init(&p2);
-        n2=decoded>=0 ? jsmn_parse(&p2,song,decoded,st,96) : -1;
+    if(g_a2_library){
+        /* V2.73 prints both layers with a JSON library (mq_player 0x50a65c), but the key order differs by
+         * reply: a status reply puts state last, folder tracks may add dir_pos, and some replies carry only
+         * part of the song object. Validate both objects by key (exact punctuation, scalar types, no
+         * duplicate keys) instead of matching one fixed layout. */
+        nt=receiver_object(payload,len,tk,64);
+        if(!nt) return 0;
+        v=find_val(payload,tk,nt,"song");
+        if(v>=0){
+            if(tk[v].type!=JSMN_STRING) return 0;
+            int decoded=receiver_text(payload+tk[v].start,tk[v].end-tk[v].start,song,sizeof song);
+            if(decoded<0) return 0;
+            if(decoded){
+                n2=receiver_object(song,decoded,st,96);
+                if(!n2) return 0;
+                int path=find_val(song,st,n2,"song_file_path");
+                if(path>=0 && st[path].type!=JSMN_STRING) return 0;
+            }
+        }
+    } else {
+        /* An id-first song object identifies the stock layout. A recognized but
+         * malformed/ambiguous frame must never fall through to permissive JSON. */
+        const char *stock_head="{\"song\":\"{\\\"id\\\":";
+        int head_len=(int)strlen(stock_head);
+        if(len>=head_len && !memcmp(payload,stock_head,head_len)){
+            int normalized=stock_a2_normalize(payload,len,repaired,sizeof repaired);
+            if(!normalized) return 0;
+            payload=repaired; len=normalized;
+        }
+        jsmn_init(&p);
+        nt=jsmn_parse(&p,payload,len,tk,64);
+        v=nt>0 ? find_val(payload,tk,nt,"song") : -1;
+        if(v>=0 && tk[v].type==JSMN_STRING && (tk[v].end-tk[v].start)>2){
+            int decoded=unescape(payload+tk[v].start,tk[v].end-tk[v].start,song,sizeof song);
+            jsmn_parser p2; jsmn_init(&p2);
+            n2=decoded>=0 ? jsmn_parse(&p2,song,decoded,st,96) : -1;
+        }
     }
     if(nt<1 || n2<0) return 0;
     if(n2>0 && (st[0].type!=JSMN_OBJECT || st[0].start!=0 || st[0].end!=(int)strlen(song))) return 0;
