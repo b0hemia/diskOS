@@ -8,7 +8,15 @@ import sys
 import time
 
 # --- colour (only on a TTY that isn't dumb) ---------------------------------
-_TTY = sys.stdout.isatty()
+def _isatty(stream):
+    """False for a missing stream (windowed exe / spawn child has None)."""
+    try:
+        return bool(stream is not None and stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+_TTY = _isatty(sys.stdout)
 
 
 _ASCII_SYMBOLS = {
@@ -58,7 +66,11 @@ class SafeOutput:
 
 
 def _print(text, stream=None):
-    print(text, file=SafeOutput(stream if stream is not None else sys.stdout), flush=True)
+    if stream is None:
+        stream = sys.stdout
+    if stream is None:
+        return
+    print(text, file=SafeOutput(stream), flush=True)
 
 
 def _c(code, s):
@@ -192,7 +204,7 @@ class Heartbeat:
 
 def confirm(prompt, default=False):
     """Yes/no prompt. Non-interactive stdin -> returns default (never blocks a pipe)."""
-    if not sys.stdin.isatty():
+    if not _isatty(sys.stdin):
         return default
     d = "Y/n" if default else "y/N"
     try:
