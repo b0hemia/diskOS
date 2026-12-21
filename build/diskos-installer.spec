@@ -88,7 +88,7 @@ with open(capability_hook, "w", encoding="ascii") as hook:
 binaries = []
 hookspath = []
 if _os == "macos":
-    from macos_inputs import verify as verify_macos_inputs
+    from macos_inputs import verify as verify_macos_inputs, keep_vendor_libusb
     verify_macos_inputs(ROOT, os.environ.get("DISKOS_MACOS_INPUTS", ""),
                         os.environ.get("DISKOS_MACOS_INPUTS_SHA256", ""))
     # PyInstaller's supported binary collection rewrites Mach-O dependencies.
@@ -369,6 +369,12 @@ if capability.linux_release:
         HOST_USB.match(Path(name).name) for name in entry[:2])]
     a.datas = [entry for entry in a.datas if not any(
         HOST_USB.match(Path(name).name) for name in entry[:2])]
+if _os == "macos":
+    # A host libusb (Intel Homebrew in /usr/local/lib) can be found by dependency analysis and win over the
+    # arm64 vendor copy: keep only the vendored libusb (and aliases to it) and refuse the build if it is not collected.
+    a.binaries, a.datas = keep_vendor_libusb(
+        a.binaries, a.datas, libdir, f"vendor/{TAG}/lib/libusb-1.0.0.dylib",
+    )
 pyz = PYZ(a.pure)
 if _os == "windows":
     # Keep every runtime hook in each executable, followed by its sole entry.

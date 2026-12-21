@@ -609,6 +609,8 @@ class FirmwareDependencyTests(unittest.TestCase):
         real_glob = Path.glob
         mac_inputs = types.ModuleType('macos_inputs')
         mac_inputs.verify = mock.Mock()
+        # Synthetic vendor files: the real filter has its own tests in test_macos_libusb_filter.py.
+        mac_inputs.keep_vendor_libusb = mock.Mock(side_effect=lambda binaries, datas, lib, dest: (binaries, datas))
         mac_libs = sorted(set(libfiles) | {'libusb-1.0.0.dylib'})
         def globbing(path, pattern):
             if host[0] == 'Darwin' and path == root / 'vendor/macos-arm64/lib':

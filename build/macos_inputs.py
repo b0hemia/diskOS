@@ -3,6 +3,7 @@
 import hashlib
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import platform
 import sys
@@ -13,6 +14,54 @@ VERSIONS = {'PyInstaller': '6.16.0', 'pyusb': '1.3.1', 'pycryptodome': '3.23.0',
             'certifi': '2026.2.25', 'platformdirs': '4.2.2',
             'pyinstaller-hooks-contrib': '2025.9', 'packaging': '25.0',
             'altgraph': '0.17.4', 'macholib': '1.16.3'}
+
+
+def keep_vendor_libusb(binaries, datas, vendor_lib, required_dest):
+    """Keep only the vendored libusb in the frozen app: drop every host libusb entry and any alias that does not
+    end at the vendored file; fail loudly if it is not collected at required_dest (where the app opens it).
+    Entries are (dest, source, kind) as in Analysis.binaries / Analysis.datas."""
+    vendor_lib = Path(vendor_lib).resolve()
+    vendor_file = vendor_lib / Path(required_dest).name
+
+    def is_libusb(entry):
+        return any(Path(name).name.casefold().startswith(
+            ('libusb', 'usb-1.0', 'usb-0.1')
+        ) for name in entry[:2])
+
+    def vendor_copy(entry):
+        try:
+            source = Path(entry[1]).resolve(strict=True)
+            return (entry[2] == 'BINARY'
+                    and any(parent.samefile(vendor_lib) for parent in source.parents)
+                    and source.samefile(vendor_file))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    vendor_entries = [entry for entry in binaries
+                      if is_libusb(entry) and vendor_copy(entry)]
+    vendor_dests = {entry[0] for entry in vendor_entries}
+    if required_dest not in vendor_dests:
+        raise SystemExit(f'REFUSING to build: missing vendored binary at {required_dest}')
+
+    links = {dest: target for dest, target, kind in datas if kind == 'SYMLINK'}
+
+    def points_to_vendor(dest):
+        seen = set()
+        while dest in links and dest not in seen:
+            seen.add(dest)
+            target = links[dest]
+            if os.path.isabs(target):
+                return False
+            dest = os.path.normpath(os.path.join(os.path.dirname(dest), target))
+        return dest in vendor_dests
+
+    return (
+        [entry for entry in binaries
+         if not is_libusb(entry) or entry in vendor_entries],
+        [entry for entry in datas
+         if not is_libusb(entry)
+         or (entry[2] == 'SYMLINK' and points_to_vendor(entry[0]))],
+    )
 
 
 def verify(root, lock, expected):
