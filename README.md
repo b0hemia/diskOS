@@ -45,6 +45,10 @@
 - **Flash time:** about 20 minutes, including the firmware check and verification.
 - **Going back:** restore the saved stock image, boot the stock UI once, or set stock as the default UI.
 
+## Make your own themes
+
+Every look in diskOS is a `.disktheme` file: one plain-text file that sets the colours, fonts and layout of each main screen, and can carry its own images. Put theme files in `Themes` on your SD card, then open Settings > Display > Theme to preview and apply them. diskOS adds `Themes/Starter.disktheme` for you to copy, and the eight built-in themes use the same format. See [Make a diskOS theme](docs/THEME_AUTHORING.md).
+
 ## See diskOS
 
 <table>

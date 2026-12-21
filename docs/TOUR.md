@@ -458,7 +458,7 @@ firmware gets notices without diskOS's empty-battery shutdown.
 
 Display > Theme has eight built-in themes in the .disktheme format, each with its own layout and Dark and Light palettes. Tap a theme to open its details. Use Preview to see it and Apply to switch. Use Appearance to choose the palette.
 
-To add a theme, put its .disktheme file in Themes on the SD card. The picker lists up to 64 card themes separately from the built-ins. When diskOS sees a writable mounted card it can create Themes/Starter.disktheme, keeping existing files. Selecting a missing or invalid entry in the theme picker explains the problem. If the saved card theme is missing or invalid at startup, diskOS uses Halo and retains the saved choice. Theme files can include embedded PNGs within the format's limits for image slots in supported layouts.
+To add a theme, put its .disktheme file in Themes on the SD card. The picker lists up to 64 card themes separately from the built-ins. When diskOS sees a writable mounted card it can create Themes/Starter.disktheme, keeping existing files. Selecting a missing or invalid entry in the theme picker explains the problem. If the saved card theme is missing or invalid at startup, diskOS uses Halo and retains the saved choice. Theme files can include embedded PNGs within the format's limits for image slots in supported layouts. To make your own, see [Make a diskOS theme](THEME_AUTHORING.md).
 
 Chinese, Japanese, and Korean names and titles use the stock font fallback across themes and text sizes. Gurmukhi, Devanagari, Urdu and Hebrew names use embedded Noto faces: Gurmukhi and Devanagari are shaped correctly, and Urdu and Hebrew read right to left. Zine and something retain their title faces for Latin-1 accented letters; zine also covers Cyrillic U+0400-U+045F in its own face. Theme case styling handles Latin-1, Latin Extended-A, and Cyrillic U+0400-U+045F letter pairs.
 
@@ -557,8 +557,8 @@ diskOS carries complete absolute track paths of up to 1023 bytes through the lib
 playback display, lyrics, Song Info, playlists, artwork and Beam, including audiobook resume
 and play history. Oversized paths are refused or skipped instead of cut short. An oversized
 current-track report shows Track unavailable / Path too long. Sidecar artwork also needs
-room for its filename. This is diskOS's path capacity; actual playback and the stock player's
-reporting limit at that length remain unverified on each firmware. The separate stock folder
+room for its filename. This is diskOS's own path limit; the stock player can have a lower limit
+for playback and track reports. The separate stock folder
 command still has a 511-byte payload limit.
 
 Some mono FLAC, MP3, and Opus files can play slowed down, taking about twice as long
