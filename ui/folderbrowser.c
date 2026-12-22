@@ -34,12 +34,14 @@
  * WHAT WORKS
  *   - Full folder navigation: folders (sorted first) then audio files (.mp3 /
  *     .flac / .wav, the set diskOS indexes - see scanner.c is_audio). Tap a
- *     folder to descend; the header back-chevron ascends one level and, at the
- *     SD root, leaves the screen.
+ *     folder to descend; the header back-chevron and the back swipe ascend one
+ *     level and, at the SD root, leave the screen.
  *   - The folder and list position are kept across visits and restarts (FB_PLACE_PATH, written when the screen is
  *     left or the panel goes dark, only if changed). Going up shows the folder just left.
  *   - Use the stock browser order and slot IDs for a complete ordinary music
  *     folder. A tap can wait for the stock browse before starting playback.
+ *   - Without a stock slot (the player lists no Opus, or did not answer), a tap plays through the folder's library songs
+ *     in the order shown, as an exact type-5 queue; only if that cannot be built does the song play alone.
  *   - SACD .iso images the library has IS_ISO rows for, and .cue sheets, are listed too. Tapping one plays that
  *     file's tracks (SONG rows by PATH, TRACK order) as the exact type-5 queue the album drill uses (ui_play_plan).
  *     A sheet names its audio file(s) in FILE lines; the tracks live under that audio PATH.
@@ -211,6 +213,7 @@ static int g_fb_stock, g_fb_slots, g_fb_browsing, g_fb_offset, g_fb_total;
 static int g_fb_order[FB_MAX_ENTRIES];
 static int g_fb_order_count;
 static int g_fb_playable, g_fb_can_browse, g_fb_retry;
+static int g_fb_partial;               /* the player's listing is complete but lacks files shown here (Opus): asking again gives the same */
 static struct {
     char name[FB_NAMELEN];
     unsigned transport;
@@ -582,6 +585,7 @@ static void fb_stock_poll(lv_timer_t *t){
     }
     for(int i = 0; i < g_nent; i++){
         if (!g_ent[i].stock_id) {
+            g_fb_partial = 1;
             fb_finish(t);
             return;
         }
@@ -736,7 +740,7 @@ static void fb_start_scan(int mode){
     if(mode != FB_SCAN_RETRY) g_fb_tries = 0;
     ipc_folder_cancel();
     g_fb_stock = g_fb_browsing = g_fb_slots = 0;
-    g_fb_can_browse = g_fb_retry = 0;
+    g_fb_can_browse = g_fb_retry = g_fb_partial = 0;
     if(mode != FB_SCAN_RETRY || sd_gen != g_fb_sd_gen || epoch != g_fb_library_epoch){
         if(mode == FB_SCAN_RETRY && g_fb_pending.name[0])
             ui_toast("Folder queue unavailable - try again");
@@ -907,17 +911,19 @@ static void fb_descend(const char *name){
     fb_scan();
 }
 
-/* Go up one level, to the folder just left (mid-list). At the SD root, leave the screen (the header chevron is the
- * screen's back affordance there). We only ever descend from FB_ROOT, so the
- * parent is always a valid ancestor >= FB_ROOT. */
-static void fb_ascend(void){
-    if(strcmp(g_dir, FB_ROOT) == 0){ screen_back(); return; }
+int folderbrowser_at_root(void){ return strcmp(g_dir, FB_ROOT) == 0; }
+
+/* Go up one level, to the folder just left (mid-list): 1. At the SD root nothing changes: 0, and the caller leaves the
+ * screen. We only ever descend from FB_ROOT, so the parent is always a valid ancestor >= FB_ROOT. */
+int folderbrowser_back(void){
+    if(folderbrowser_at_root()) return 0;
     g_fb_want.path[0] = 0;
     g_fb_mark = (fb_mark_t){.off = -(FB_LIST_H - FB_ROW_H) / 2};
     snprintf(g_fb_mark.name, sizeof g_fb_mark.name, "%s", fb_basename(g_dir));
     fb_parent(g_dir);
     g_fb_climb = 1;
     fb_scan();
+    return 1;
 }
 
 static int fb_slots_current(void){
@@ -937,6 +943,29 @@ static void fb_wait_play(const fb_entry_t *entry, int refresh){
     memcpy(g_fb_pending.name, name, sizeof name);
     g_fb_pending.transport = ipc_transport_seq();
     ui_toast("Starting...");
+}
+
+static void fb_song_match(void *ctx, const char *name, int id){
+    int *ids = ctx;
+    fb_entry_t key = {0};
+    if(strlen(name) >= sizeof key.name) return;
+    strcpy(key.name, name);
+    int i = fb_find(g_ent, g_nent, &key);
+    if(i >= 0 && g_ent[i].kind == FB_K_AUDIO) ids[i] = id;
+}
+/* The library's songs among the rows shown, in the order shown. A file with CUE tracks is not one of them: the player
+ * would put it after the plain files. 1 = built (caller frees). */
+static int fb_folder_plan(mdb_plan_t *plan){
+    int *ids = calloc((size_t)g_nent, sizeof *ids);
+    *plan = (mdb_plan_t){.list_type = 5, .ids = malloc((size_t)g_nent * sizeof *ids)};
+    if(ids && plan->ids && mdb_folder_songs(g_dir, fb_song_match, ids))
+        for(int row = 0; row < g_nent; row++){
+            int id = ids[fb_display_entry(row) - g_ent];
+            if(id > 0) plan->ids[plan->count++] = id;
+        }
+    free(ids);
+    if(!plan->count) mdb_plan_free(plan);
+    return plan->count > 0;
 }
 
 static void fb_play_entry(const fb_entry_t *entry, int retry){
@@ -972,13 +1001,17 @@ static void fb_play_entry(const fb_entry_t *entry, int retry){
         }
     }
 
-    g_fb_retry = g_fb_can_browse && fw_folder_list_supported();
-    int started = entry->backing.id > 0
-        ? ui_play_backing_track(full, &entry->backing, g_fb_library_epoch)
-        : ui_play_song_by_path(full);
+    g_fb_retry = g_fb_can_browse && !g_fb_partial && fw_folder_list_supported();
+    int started;
+    mdb_plan_t folder;
+    if(entry->backing.id > 0) started = ui_play_backing_track(full, &entry->backing, g_fb_library_epoch);
+    else if(playback_source() == PB_SRC_LOCAL && fb_folder_plan(&folder)){
+        started = ui_play_folder_song(full, &folder);
+        mdb_plan_free(&folder);
+    } else started = ui_play_song_by_path(full);
     if(started){
         screen_show(SCR_NOWPLAYING);
-        if(playback_source() == PB_SRC_LOCAL && entry->backing.id <= 0){
+        if(started == 1 && playback_source() == PB_SRC_LOCAL && entry->backing.id <= 0){
             if(fw_folder_play_all_held()) ui_toast("Folder Play All is not available on this firmware");   /* held: no retry is armed, so promise none */
             else ui_toast("Folder queue unavailable - try again");
         }
@@ -1084,7 +1117,7 @@ static void fb_row_cb(lv_event_t *e){
 }
 
 static void fb_header_back_cb(lv_event_t *e){
-    if(lv_event_get_code(e) == LV_EVENT_CLICKED) fb_ascend();
+    if(lv_event_get_code(e) == LV_EVENT_CLICKED && !folderbrowser_back()) screen_back();
 }
 
 void folderbrowser_create(lv_obj_t *root){

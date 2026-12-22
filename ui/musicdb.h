@@ -65,6 +65,9 @@ typedef struct mdb_cue_backing {
 } mdb_cue_backing_t;
 int mdb_folder_cue_backings(const char *dir,
     void (*match)(void *, const char *, const mdb_cue_backing_t *), void *ctx);
+/* match(ctx, file name, SONG.ID) for each file directly in dir that has exactly one library row, a plain one.
+ * 1 = all given, 0 = read failure, or a queue of this many rows would take too long to write. */
+int mdb_folder_songs(const char *dir, void (*match)(void *, const char *, int), void *ctx);
 int mdb_cue_backing_id(const char *path, const mdb_cue_backing_t *backing);
 /* On-demand ALBUM for a song ID. 1 if a non-empty album was found. */
 int               mdb_song_album(int id, char *out, int cap);
@@ -87,7 +90,7 @@ typedef struct {
     int  owner_null;       /* 1 when both ALBUM_ARTIST and ARTIST are NULL */
     char album[MDB_STR];   /* raw ALBUM (never NULL/empty for a keyed album) */
 } mdb_album_key_t;
-typedef struct {
+typedef struct mdb_plan {
     int  list_type;        /* 2 artist, 3 album, 7 artist+album, 8 genre+album, 10 genre (stock queues); 5 = exact reserved-slot queue */
     char name[2*MDB_STR + 40];   /* the 0100 payload for the stock types */
     int *ids; int count;   /* the queue, in the exact order the player will play it (malloc'd: mdb_plan_free) */

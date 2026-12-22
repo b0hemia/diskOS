@@ -752,6 +752,31 @@ int mdb_folder_cue_backings(const char *dir,
     return rc == SQLITE_DONE;
 }
 
+/* One directory query for a whole folder. mdb_plan_materialize looks each row up by PATH again: without the scanner's
+ * index that reads the full table per row (seconds for a large folder), so only a small folder is given then. */
+#define MDB_FOLDER_UNINDEXED 100
+int mdb_folder_songs(const char *dir, void (*match)(void *, const char *, int), void *ctx){
+    sqlite3 *d = db(); if(!d) return 0;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, "SELECT 1 FROM sqlite_master WHERE type='index' AND name='diskos_song_path';", -1, &st, NULL) != SQLITE_OK) return 0;
+    int rc = sqlite3_step(st), indexed = rc == SQLITE_ROW, rows = 0;
+    sqlite3_finalize(st);
+    if(!indexed && rc != SQLITE_DONE) return 0;
+    /* '0' is the first byte after '/' */
+    if(sqlite3_prepare_v2(d, "SELECT PATH,ID FROM SONG WHERE PATH>=?1||'/' AND PATH<?1||'0' "
+                             "AND instr(substr(PATH,length(?1)+2),'/')=0 "
+                             "GROUP BY PATH HAVING COUNT(*)=1 AND IS_CUE=0 AND IS_ISO=0;", -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_text(st, 1, dir, -1, SQLITE_STATIC);
+    size_t skip = strlen(dir) + 1;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW && (indexed || ++rows <= MDB_FOLDER_UNINDEXED)){
+        const char *path = (const char *)sqlite3_column_text(st, 0);
+        if(!path) break;   /* no memory: rc is not SQLITE_DONE */
+        match(ctx, path + skip, sqlite3_column_int(st, 1));
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
 int mdb_cue_backing_id(const char *path, const mdb_cue_backing_t *backing){
     sqlite3 *d = db(); if(!d) return -1;
     sqlite3_stmt *st;

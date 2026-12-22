@@ -42,6 +42,8 @@ update epoch.
   minutes of a boot.
 - When an install stops at a flash block, the message says which chip the Disc has and what
   failed.
+- Files: a Back swipe goes up one folder, like the arrow at the top. At the top of the card it
+  leaves the screen.
 - V2.73: these are still not available: the power-key charging dialog and Bluetooth auto-next.
   Stock V2.73's new features, such as third-party apps, NAS and FIIO Link, are not available
   under diskOS in this release. USB audio output is unavailable in this release on every
@@ -50,6 +52,8 @@ update epoch.
 
 ### Fixed
 
+- Files: a song tapped in a folder with Opus or OGA files played by itself and Next started it
+  again. The folder's songs now play in the order shown.
 - Installer: on Discs with an XT26G02C flash chip, pages that the chip had already corrected, with
   2 or 6 corrected bits, were read as failures, so an install or a Restore Stock could stop
   with F103 on a good block. The flash status is now read by the rule of each chip (#76).

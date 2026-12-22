@@ -2814,8 +2814,9 @@ static int on_song_play(int id){
     if(pos < 1){ ui_toast("Couldn't find that song"); return 0; }  /* don't fall back to track 1 */
     return ui_play_list_tap(lt, name, pos, id);
 }
-/* Files fallback: use the same exact queue as a CUE/ISO tap, with just the selected library row. */
-static int ui_play_files_path(const char *path, const mdb_cue_backing_t *backing, uint64_t listed_epoch){
+/* Files fallback: use the same exact queue as a CUE/ISO tap, with the songs of `folder` (a type-5 plan, reordered here) or,
+ * without one that can be used, with just the selected library row. Returns as ui_play_folder_song. */
+static int ui_play_files_path(const char *path, const mdb_cue_backing_t *backing, uint64_t listed_epoch, mdb_plan_t *folder){
     if(!path || !*path) return 0;
     uint64_t tap_epoch = ipc_library_epoch();
     if (scanner_active() || !ipc_files_play_current()) {
@@ -2837,11 +2838,15 @@ static int ui_play_files_path(const char *path, const mdb_cue_backing_t *backing
     if(!ui_local_playback_allowed()){ ui_toast("Return to local playback first"); return 0; }
 
     if(ui_reserved_slot_refuse()) return 0;
-    plan.ids = malloc(sizeof *plan.ids);
-    if(!plan.ids){ ui_toast("Couldn't play that list"); return 0; }
-    plan.ids[0] = id;
-    int ready = mdb_plan_materialize(&plan);
-    mdb_plan_free(&plan);
+    int in_folder = folder && mdb_plan_pos(folder, id) && mdb_plan_materialize(folder);
+    int ready = in_folder;
+    if(!in_folder){
+        plan.ids = malloc(sizeof *plan.ids);
+        if(!plan.ids){ ui_toast("Couldn't play that list"); return 0; }
+        plan.ids[0] = id;
+        ready = mdb_plan_materialize(&plan);
+        mdb_plan_free(&plan);
+    }
     int current = backing ? mdb_cue_backing_id(path, backing) : mdb_song_id_by_path(path);
     if(current < 0 || scanner_active() || ipc_library_epoch() != tap_epoch){
         ui_toast("Library busy - try again");
@@ -2856,15 +2861,20 @@ static int ui_play_files_path(const char *path, const mdb_cue_backing_t *backing
     }
     if(!g_playing && ui_get_source_mode() == 0 && !g_route_mac[0] && !fw_needs_localplayer_init())
         ipc_send_cmd("0657000C0008");
-    return ui_play_list(5, "", 1);
+    if(!ui_play_list(5, "", in_folder ? mdb_plan_pos(folder, id) : 1)) return 0;
+    return in_folder ? 2 : 1;
+}
+
+int ui_play_folder_song(const char *path, mdb_plan_t *folder){
+    return ui_play_files_path(path, NULL, 0, folder);
 }
 
 int ui_play_song_by_path(const char *path){
-    return ui_play_files_path(path, NULL, 0);
+    return ui_play_files_path(path, NULL, 0, NULL);
 }
 
 int ui_play_backing_track(const char *path, const mdb_cue_backing_t *backing, uint64_t listed_epoch){
-    return ui_play_files_path(path, backing, listed_epoch);
+    return ui_play_files_path(path, backing, listed_epoch, NULL);
 }
 
 /* ---- Audiobook playback session ---------------------------------------------------------------------
@@ -4289,8 +4299,8 @@ static void touch_legacy_dispatch(void)
                 }
             } else if(back_swipe){
                 fprintf(stderr,"BACK swipe sx=%d dx=%d dy=%d dt=%u\n",touch_loop.sx,dx,dy,dt); fflush(stderr);
-                /* inside Library, step through its sub-views first */
-                if(!(cur==SCR_LIBRARY && library_back())) screen_back();
+                /* inside Library, step through its sub-views first; inside Folders, go up its folders */
+                if(!(cur==SCR_LIBRARY && library_back()) && !(cur==SCR_FOLDER && folderbrowser_back())) screen_back();
             }
             }
             touch_loop.edge_back = 0; touch_loop.nav_press_ok = 0;   /* every release ends the gesture: rim scroll, seek, overlay and wake releases too */

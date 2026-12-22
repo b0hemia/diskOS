@@ -560,6 +560,7 @@ static int backdrag_eligible(void)
     switch (cur) {
     case SCR_HOME: case SCR_QUICK: case SCR_SAVER: case SCR_NOWPLAYING: return 0;
     case SCR_SETTING_DETAIL: return !settings_theme_subpage();
+    case SCR_FOLDER: return folderbrowser_at_root();   /* below it the release goes up one folder */
     case SCR_CUSTOM_PICKER: return !custom_picker_busy() && !custom_picker_preview_open();
     default: return 1;
     }

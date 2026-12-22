@@ -354,8 +354,12 @@ int  ui_press_travel(void);   /* px the current/last touch moved; tap handlers u
 int  ui_play_folder_track(const char *dir, int id); /* IPC_FOLDER_STALE if the stock slot expired */
 int  ui_play_folder_all(const char *dir);
 void folderbrowser_cancel_pending(void);
+int  folderbrowser_at_root(void);
+int  folderbrowser_back(void);   /* a user's Back in Folders: 1 = went up one folder, 0 = at the card root, leave the screen */
 struct mdb_cue_backing;
 int  ui_play_backing_track(const char *path, const struct mdb_cue_backing *backing, uint64_t listed_epoch);
+struct mdb_plan;
+int  ui_play_folder_song(const char *path, struct mdb_plan *folder);   /* through the songs of its folder: 2 = sent, 1 = that song alone was sent, 0 = refused */
 int  ui_play_song_by_path(const char *path);   /* folder browser: play a track by absolute path (1=ok) */
 int  ui_play_playlist(long pid, int pos);
 int  ui_play_playlist_occurrence(long pid, long long occurrence);   /* a tapped row by its membership ID */

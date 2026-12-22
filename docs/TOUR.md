@@ -60,7 +60,7 @@ Press a volume key to change the level when that key action is set to Adjust Vol
 
 ### Back and Home gestures
 
-Swipe right from the left edge to go Back one page. Swipe up from the bottom edge of the screen to go Home. Going Home closes the screens above it; Library next opens at its top level. On screens that support interactive Back, such as the Library menu and Settings pages, the page follows your finger and completes or returns when you lift. With Animations off it settles immediately on lift. Within Library, Back from the A-Z grid closes the grid and leaves you in the list. You can still pull down Quick Settings over the grid. A scroll that starts in a list stays with the list, even if the flick ends outside it.
+Swipe right from the left edge to go Back one page. Swipe up from the bottom edge of the screen to go Home. Going Home closes the screens above it; Library next opens at its top level. On screens that support interactive Back, such as the Library menu and Settings pages, the page follows your finger and completes or returns when you lift. With Animations off it settles immediately on lift. Within Library, Back from the A-Z grid closes the grid and leaves you in the list. Inside a folder in Folders, a Back swipe goes up one folder when you lift. You can still pull down Quick Settings over the grid. A scroll that starts in a list stays with the list, even if the flick ends outside it.
 
 ### Screensaver and screen off
 
@@ -245,7 +245,7 @@ Library > Books lists indexed .m4b audiobooks separately from music, with author
 
 ### Browse Files
 
-Library > Folders opens the microSD card as folders and files. Tap a folder to descend, the header Back control to ascend, or a supported file to request playback. Tapping a .cue sheet or an indexed SACD .iso starts its indexed tracks in track order. On V2.28, V2.40, V2.57 and V2.73, Folders uses the stock folder order when it can verify the listing. An early tap on an audio file can wait for that check. A confirmed stock slot starts the folder queue at the chosen track and can play a supported file without an index entry. If the listing cannot be verified, an indexed selection can play by itself. On V2.57 and V2.73, Play All starts the current folder. On V2.57 it also works with Shuffle.
+Library > Folders opens the microSD card as folders and files. Tap a folder to descend, use the header Back control or a Back swipe to go up one folder, or tap a supported file to request playback. Tapping a .cue sheet or an indexed SACD .iso starts its indexed tracks in track order. On V2.28, V2.40, V2.57 and V2.73, Folders uses the stock folder order when it can verify the listing. An early tap on an audio file can wait for that check. A confirmed stock slot starts the folder queue at the chosen track and can play a supported file without an index entry. If the player does not list every file in the folder, for example Opus files, a tapped song plays through the folder's library songs in the order shown; if that queue cannot be built, the song plays by itself. On V2.57 and V2.73, Play All starts the current folder. On V2.57 it also works with Shuffle.
 
 On V2.09, ordinary files in Folders need a library entry and play through the all-songs queue. The stock folder command's separate 511-byte limit is listed under [Limits](#limits).
 
