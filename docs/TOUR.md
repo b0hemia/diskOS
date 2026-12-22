@@ -1,6 +1,6 @@
-# A tour of diskOS 1.3.0
+# A tour of diskOS 1.3.1
 
-diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. The available player controls differ on V2.09, V2.28, V2.40, V2.57 and V2.73; unavailable firmware-specific controls say "Not on this firmware". AirPlay Receiving is offered on V2.40 and V2.57 only. Some features are not available on V2.73 yet; see [Installing on V2.73](INSTALL.md#installing-on-v273).
+diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. The available player controls differ on V2.09, V2.28, V2.40, V2.57 and V2.73; unavailable firmware-specific controls say "Not on this firmware". AirPlay Receiving is offered on V2.40, V2.57 and V2.73. A few features are not available on V2.73; see [Installing on V2.73](INSTALL.md#installing-on-v273).
 
 [Home](../README.md) | [Install](INSTALL.md) | [Docs](README.md)
 
@@ -121,7 +121,7 @@ If Wi-Fi is off, tap Wi-Fi settings to connect. Use Search again to refresh the 
 
 AirPlay PIN pairing uses a keypad on the Disc; enter the digits shown by the receiver and tap Pair. Successful pairing is remembered. If pairing fails before PIN entry, Beam keeps the failure on screen so you can try again. After a PIN or verification failure, Forget pairing clears the saved pairing before retrying. Password-protected AirPlay 1 receivers are not supported.
 
-While you beam, the Disc stays quiet. Play, pause, skip, seek, volume keys and the volume dial act on the receiver. On V2.57, the physical play/pause key also pauses and resumes the Cast or AirPlay receiver when the key reader is available, without starting local playback. Other firmware keeps its previous key behavior. A press early in the handoff can cancel it. Now Playing says "Beaming to" with its name, or "Paused -" with its name when paused. Before starting, set all three volume-key actions (Press, Double Press and Long Press) to Adjust Volume under Settings > Controls. If they need changing, the picker explains this before listing devices and its Controls button opens that category directly. You cannot change them to Switch Track during Beam.
+While you beam, the Disc stays quiet. Play, pause, skip, seek, volume keys and the volume dial act on the receiver. On V2.57 and V2.73, the physical play/pause key also pauses and resumes the Cast or AirPlay receiver when the key reader is available, without starting local playback. Other firmware keeps its previous key behavior. A press early in the handoff can cancel it. Now Playing says "Beaming to" with its name, or "Paused -" with its name when paused. Before starting, set all three volume-key actions (Press, Double Press and Long Press) to Adjust Volume under Settings > Controls. If they need changing, the picker explains this before listing devices and its Controls button opens that category directly. You cannot change them to Switch Track during Beam.
 
 Compatible AirPlay receivers show the track's cover, title, artist and progress. TV remotes can play, pause and skip to the next or previous track where supported. Cast and AirPlay covers update with the track; Beam waits up to 15 seconds for a cover that is not ready when playback starts.
 
@@ -137,7 +137,7 @@ Remote sessions hold off idle shutdown while in use. The sleep timer ends remote
 
 ### AirPlay Receiving
 
-On V2.40 and V2.57, choose AirPlay Receiving as a source (Quick Settings > Source, or Settings > Network > Audio Source), then pick SNOWSKY DISC on your iPhone or Mac. The Disc must be on Wi-Fi. The row is hidden on V2.09 and V2.28.
+On V2.40, V2.57 and V2.73, choose AirPlay Receiving as a source (Quick Settings > Source, or Settings > Network > Audio Source), then pick SNOWSKY DISC on your iPhone or Mac. The Disc must be on Wi-Fi. The row is hidden on V2.09 and V2.28.
 
 The receiving view follows your theme and shows the track, artist and cover the sender provides. Use previous, play/pause and next to control playback. When the sender provides usable timing, Now Playing shows progress or elapsed and remaining time, depending on the theme. Timing stays hidden when it is unavailable.
 
@@ -168,7 +168,7 @@ Lyrics first looks for a local .lrc beside the song, then lyrics embedded in its
 
 ### Equalizer
 
-The Equalizer row offers Off, Jazz, Rock, R&B, Hip-Hop, Pop, Dance, Classical, Retro, Sibilance 1 and 2, and USER1 through USER10. Custom EQ shows ten fixed bands from 32 Hz to 16 kHz plus a master level; choose a USER slot, scroll sideways to reach more bands, and drag its sliders within -12 to +12 dB. The controls leave space for longer fitted page titles. If a slot cannot be read, the previous curve and slot stay visible; editing is refused until a successful read. Retry the slot selection. On firmware where the stock curve can be written, changes save to that slot and are sent to the player. On V2.57 the editor works like the stock one: each change edits one band of a ten-band USER preset, keeps the other bands and their Q values, and the saved row is read back after each change. Advanced parametric presets made elsewhere stay view-only. On V2.73, Custom EQ is view-only.
+The Equalizer row offers Off, Jazz, Rock, R&B, Hip-Hop, Pop, Dance, Classical, Retro, Sibilance 1 and 2, and USER1 through USER10. Custom EQ shows ten fixed bands from 32 Hz to 16 kHz plus a master level; choose a USER slot, scroll sideways to reach more bands, and drag its sliders within -12 to +12 dB. The controls leave space for longer fitted page titles. If a slot cannot be read, the previous curve and slot stay visible; editing is refused until a successful read. Retry the slot selection. On firmware where the stock curve can be written, changes save to that slot and are sent to the player. On V2.57 and V2.73 the editor works like the stock one: each change edits one band of a ten-band USER preset, keeps the other bands and their Q values, and the saved row is read back after each change. Advanced parametric presets made elsewhere stay view-only.
 
 <table>
 <tr>
@@ -245,9 +245,9 @@ Library > Books lists indexed .m4b audiobooks separately from music, with author
 
 ### Browse Files
 
-Library > Folders opens the microSD card as folders and files. Tap a folder to descend, the header Back control to ascend, or a supported file to request playback. Tapping a .cue sheet or an indexed SACD .iso starts its indexed tracks in track order. On V2.28, V2.40 and V2.57, Folders uses the stock folder order when it can verify the listing. An early tap on an audio file can wait for that check. A confirmed stock slot starts the folder queue at the chosen track and can play a supported file without an index entry. If the listing cannot be verified, an indexed selection can play by itself. On V2.57, Play All starts the current folder and also works with Shuffle.
+Library > Folders opens the microSD card as folders and files. Tap a folder to descend, the header Back control to ascend, or a supported file to request playback. Tapping a .cue sheet or an indexed SACD .iso starts its indexed tracks in track order. On V2.28, V2.40, V2.57 and V2.73, Folders uses the stock folder order when it can verify the listing. An early tap on an audio file can wait for that check. A confirmed stock slot starts the folder queue at the chosen track and can play a supported file without an index entry. If the listing cannot be verified, an indexed selection can play by itself. On V2.57 and V2.73, Play All starts the current folder. On V2.57 it also works with Shuffle.
 
-On V2.09 and V2.73, ordinary files in Folders need a library entry and play through the all-songs queue. The stock folder command's separate 511-byte limit is listed under [Limits](#limits).
+On V2.09, ordinary files in Folders need a library entry and play through the all-songs queue. The stock folder command's separate 511-byte limit is listed under [Limits](#limits).
 
 ## Make it yours
 
@@ -306,16 +306,16 @@ Audio controls equalization, DAC options and output limits. SPDIF Output is avai
 
 ### Settings: Network
 
-Switch a radio on its row, tap the row to open it, rescan, and tap a listed device or network. Bluetooth Codec is available on V2.57; older bases say "Not on this firmware". Further taps are disabled while a radio starts. USB DAC makes the Disc a sound card for a computer. USB Storage gives the computer the card: eject it safely before returning to Local Playback.
+Switch a radio on its row, tap the row to open it, rescan, and tap a listed device or network. Bluetooth Codec is available on V2.57 and V2.73; older bases say "Not on this firmware". Further taps are disabled while a radio starts. USB DAC makes the Disc a sound card for a computer. USB Storage gives the computer the card: eject it safely before returning to Local Playback.
 
 | Row | Action and default |
 |---|---|
 | Wi-Fi | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, connection, and saved-network details. A failed typed password can offer **Try again**. |
 | Bluetooth | Switch the radio on the row; tapping the row while it is off turns it on, and tapping it while it is on opens scanning, pairing, connection, and device details. Paired devices appear first. |
-| Bluetooth Codec | SBC by default; V2.57 offers AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
+| Bluetooth Codec | SBC by default; V2.57 and V2.73 offer AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
 | Device name | The Disc's network name (letters, digits and hyphens, up to 32 characters, starting and ending with a letter or digit) and the name Beam shows to receivers. Applies after a restart; needs a full flash of 1.2.2 or later. Reset this name returns to the stock default. |
 | Bluetooth name | The name other Bluetooth devices see (printable ASCII, up to 32 characters and nine words). Reset this name returns to SNOWSKY DISC. A pending change applies when Bluetooth is available. |
-| Audio Source | On V2.73, Audio Source switching is unavailable, including Bluetooth Receiving, USB DAC and USB Storage. On other supported firmware, open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40 and V2.57), USB DAC, or USB Storage. Local Playback is the usual music mode. |
+| Audio Source | Open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40, V2.57 and V2.73), USB DAC, or USB Storage. Local Playback is the usual music mode. |
 
 ### Settings: Display
 
@@ -507,11 +507,12 @@ With Weather on Home enabled, tap the glance to open Weather. "Weather unavailab
 
 ### Updates, startup, and power
 
-On diskOS 1.2.3 with stock firmware V2.57 or older, the signed 1.3.0 app update is available over Wi-Fi.
+On diskOS 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.1 app update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
-Fresh installs, V2.73 Discs and older versions use the installer.
+V2.73 Discs on 1.3.0 can use it too. Fresh installs and older versions use the installer.
 App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer; an app update does not carry them.
+The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
 The network name hook, per-flash identity and boot-script update-retention fix introduced in
 1.2.2 require a full flash with 1.2.2 or later; see the [1.2.2 release notes](RELEASE_NOTES_1.2.2.md).
 A download shows a progress bar with a percentage and a Cancel button, then Verifying and Saving.
@@ -533,13 +534,13 @@ and its glow follows the current theme's accent. The wordmark uses Archivo, matc
 website and installer.
 A lost touch cancels its active seek, Back swipe, or volume drag.
 
-The stock player handles the physical power button: one press blanks the display and another restores it. Touch wakes diskOS idle dimming or Screen Off, but a panel put to sleep by the stock player needs the power button. On V2.57, one power-button press also wakes diskOS Screen Off. Button wake restores your diskOS brightness.
+The stock player handles the physical power button: one press blanks the display and another restores it. Touch wakes diskOS idle dimming or Screen Off, but a panel put to sleep by the stock player needs the power button. On V2.57 and V2.73, one power-button press also wakes diskOS Screen Off. Button wake restores your diskOS brightness.
 
 Use Settings > Device > Restart to confirm a restart. On V2.57 and V2.73, use Settings > Battery & Power > Shut down to confirm a power-off. Both actions drain and flush pending writes and check that a writable card has been remounted read-only before proceeding. A busy card or timeout can cancel the action. If the card is in USB Storage, eject it on your computer and leave USB Storage first.
 
 On V2.57, a shutdown requested by the sleep timer or idle power-off shows the closing animation if the screen is lit. When the player announces a power-key shutdown, diskOS stops new card work, stops cover helpers and image previews, and attempts to drain and flush pending work before the player turns off. It joins a shutdown already in progress. It cannot guarantee flushing finishes before stock shutdown. If the player restarts, card access resumes and the library is checked again. This path depends on the firmware sending the shutdown announcement. The charging icon follows the stock player's charging report and disappears when full; idle power-off does not run while charging, with AirPlay Receiving or Bluetooth Receiving selected, or using USB DAC or USB Storage. These idle holds do not cancel an explicit sleep-timer shutdown.
 
-The physical play/pause button controls local playback through the stock player. While beaming on V2.57, it pauses and resumes the Cast or AirPlay receiver when the key reader is available; other firmware keeps its previous key behavior. The Volume Up and Volume Down keys adjust volume by default, or switch tracks according to the Vol Keys settings on V2.57 and V2.73. The separate Screensaver, Screen Off, Sleep Timer, and Idle Power-off choices control later idle behavior. For USB Storage, eject the card safely on the computer before changing modes; diskOS can refuse the switch when card ownership is uncertain.
+The physical play/pause button controls local playback through the stock player. While beaming on V2.57 and V2.73, it pauses and resumes the Cast or AirPlay receiver when the key reader is available; other firmware keeps its previous key behavior. The Volume Up and Volume Down keys adjust volume by default, or switch tracks according to the Vol Keys settings on V2.57 and V2.73. While beaming on V2.57 and V2.73 they change the receiver's volume. The separate Screensaver, Screen Off, Sleep Timer, and Idle Power-off choices control later idle behavior. For USB Storage, eject the card safely on the computer before changing modes; diskOS can refuse the switch when card ownership is uncertain.
 
 ### Limits
 

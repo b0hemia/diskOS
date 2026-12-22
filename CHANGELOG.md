@@ -4,6 +4,61 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
+## [1.3.1] - 2026-12-23
+
+A fix release. It makes installs more reliable on Discs with a second type of flash chip, and brings
+back on stock firmware V2.73 most of what diskOS already did on V2.57. It also makes Files open
+where you left it, lets Discs used in short sessions check for updates daily, and fixes M4A tags
+behind large covers, the song position after Restart and two installer problems on Windows and
+macOS.
+
+Choose the stock firmware already on your Disc. The installer builds a matching image for V2.09,
+V2.28, V2.40, V2.57 or V2.73. You do not need to update your Disc to V2.73 to use 1.3.1. The
+installer fix is in the 1.3.1 installer itself, so a Disc that failed to install needs the 1.3.1
+installer, not an app update.
+
+On diskOS 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.1 app update is
+available over Wi-Fi. Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates,
+then tap Check on the Update diskOS row. V2.73 Discs on 1.3.0 can use it too. App updates do not replace the boot script or the image's minimum
+update epoch.
+
+### Added
+
+- V2.73: Bluetooth codec choice, Audio Source switching, folder Play All and the player's folder
+  order in Files, Custom EQ editing and AirPlay Receiving now work, as on V2.57. The power key
+  works, and the Disc's own play, volume up and volume down keys
+  control the Cast or AirPlay receiver while you beam.
+- Files opens at the folder and row where you left it. A folder that is gone opens its nearest
+  parent, and a missing card keeps the saved place.
+- Installer: the log names the flash chip of the Disc and, for a block that needed more than one
+  try, how many tries it took (#76).
+- Installer: a new refusal, F213, when the flash chip does not identify itself. Nothing is
+  written. Unplug the Disc, turn it fully off and enter boot mode again.
+
+### Changed
+
+- Automatic update checks also run on Discs that are only switched on for short sessions. The
+  check goes by the calendar when the clock is set and by uptime otherwise, after the first quiet
+  minutes of a boot.
+- When an install stops at a flash block, the message says which chip the Disc has and what
+  failed.
+- V2.73: these are still not available: the power-key charging dialog and Bluetooth auto-next.
+  Stock V2.73's new features, such as third-party apps, NAS and FIIO Link, are not available
+  under diskOS in this release. USB audio output is unavailable in this release on every
+  firmware.
+- V2.73: Audio Source asks you to stop beaming before it changes the source.
+
+### Fixed
+
+- Installer: on Discs with an XT26G02C flash chip, pages that the chip had already corrected, with
+  2 or 6 corrected bits, were read as failures, so an install or a Restore Stock could stop
+  with F103 on a good block. The flash status is now read by the rule of each chip (#76).
+- V2.73: headphones are no longer silent after stock was left on SPDIF.
+- Song position: it survives Restart.
+- M4A: tags are read when the embedded cover is larger than 4 MB.
+- Installer, Windows: Get firmware for V2.73 no longer stops the download.
+- Installer, macOS: the app bundles only its own copy of libusb.
+
 ## [1.3.0] - 2026-12-21
 
 Adds support for Discs on FiiO stock firmware V2.73, Polish as a 12th language, themes loaded

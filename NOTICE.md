@@ -140,7 +140,7 @@ texts govern their components.
 PyUSB, PyCryptodome, certifi and platformdirs. The build records the native
 shared objects and ships the exact runtime package copyright files alongside
 the notices in this repository. FreeType uses the FTL option where collected.
-The 1.3.0 build bundles CPython 3.12.11, Tcl/Tk 8.6.11, FreeType 2.10.4 and the
+The 1.3.1 build bundles CPython 3.12.11, Tcl/Tk 8.6.11, FreeType 2.10.4 and the
 other libraries listed in the bundled notice index; libcap is not bundled. See [the Linux inventory recipe](build/ONEFILE_DEPENDENCIES.md)
 and [the bundled notice index](licenses/THIRD_PARTY_BUNDLED.md).
 

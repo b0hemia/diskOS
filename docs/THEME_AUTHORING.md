@@ -1,7 +1,7 @@
 
 # Make a diskOS theme
 
-This guide covers diskOS 1.3.0. A `.disktheme` is a plain-text JSON file. It can set colours, select built-in fonts and layouts, and carry its own images. diskOS handles playback, navigation and the library.
+This guide covers diskOS 1.3.1. A `.disktheme` is a plain-text JSON file. It can set colours, select built-in fonts and layouts, and carry its own images. diskOS handles playback, navigation and the library.
 
 ## Make your first theme
 
@@ -517,7 +517,7 @@ Tap the dimmed entry and read the error. Fix the reported field, copy the update
 | `E-JSON` | Check quotes, braces, brackets and commas around the reported byte. Use an object at the top. |
 | `E-LIMIT` | Check string length, structural size, token count, nesting and the size of the resolved theme. |
 | `E-FORMAT` | Use `"diskos.theme"` and integer `1` for `format` and `format_version`. |
-| `E-NEWER` | The file declares a later format or catalogue. For 1.3.0, use the fields and entries in this guide and declare version `1` for each. |
+| `E-NEWER` | The file declares a later format or catalogue. For 1.3.1, use the fields and entries in this guide and declare version `1` for each. |
 | `E-ID` | Check the ID rules. If this is the saved filename, restore its original ID or give the new theme its own filename. |
 | `E-KEY-UNKNOWN`, `E-KEY-DUP`, `E-KEY-MISSING` | Check spelling, remove duplicate keys, or supply the required field. |
 | `E-TYPE` | Check the JSON type. Palette values must be six-digit hex strings. |

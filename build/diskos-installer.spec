@@ -35,10 +35,10 @@ if capability.linux_release and (TAG != "linux-x86_64"
         or not re.fullmatch(r"[0-9a-f]{40}", capability.source_commit)):
     raise SystemExit("REFUSING to build: Linux release requires x86-64 and a full source commit SHA")
 if capability.enable_windows_flash and (
-        not platform_probe.windows_native_runtime() or __version__ != "1.3.0"
+        not platform_probe.windows_native_runtime() or __version__ != "1.3.1"
         or not re.fullmatch(r"[0-9a-f]{40}", capability.source_commit)):
     raise SystemExit("REFUSING to enable Windows flash: native x64 Windows CPython, "
-                     "version 1.3.0 and a full source commit SHA are required")
+                     "version 1.3.1 and a full source commit SHA are required")
 
 if capability.enable_windows_flash:
     def repository_git(*args):

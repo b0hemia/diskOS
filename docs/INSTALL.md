@@ -1,11 +1,11 @@
-# Install diskOS 1.3.0
+# Install diskOS 1.3.1
 
 [Home](../README.md) | [Tour](TOUR.md) | [Privacy](PRIVACY.md)
 
 > [!CAUTION]
 > Flashing replaces the Disc's system software. Stored data is not wiped, and the SD card is not changed. Back up the card and keep a copy of the saved stock image on separate storage. Use a reliable USB cable, keep it connected, and keep the computer awake until flashing finishes. An interrupted flash may require [mask-ROM recovery](#restore-stock-and-recover).
 
-The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs, V2.73 Discs and older versions use the installer. The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer. See [Upgrading to 1.3.0](#upgrading-to-130) for the update scope and earlier full-flash requirements.
+The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs and older versions use the installer, and so does any install fix (1.3.1 changes the installer's flash status check). The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer or later. See [Upgrading to 1.3.0](#upgrading-to-130) for the update scope and earlier full-flash requirements.
 
 ## Requirements
 
@@ -146,7 +146,7 @@ After setup, run commands through `./diskos-installer`; it selects the local env
      from Debug Mode in the UI.
    - **Dev** (under **Advanced**): adds a passwordless USB-serial root shell on every boot. Use this only on a dedicated
      development device you control.
-   - **Allow diskOS updates over Wi-Fi:** checked by default in the 1.3.0 release package, which
+   - **Allow diskOS updates over Wi-Fi:** checked by default in the 1.3.1 release package, which
      includes the diskOS release key. Untick it to leave the key out. The box is disabled if a
      package has no key. Updates still require a tap on the Disc and accept only signed app bundles.
 3. Power the Disc off. Hold **Volume Down** and plug in USB to enter mask-ROM mode. The screen stays
@@ -229,13 +229,13 @@ On the command line, run `./diskos-installer install --base 273 --variant public
 
 If the installer finds unreadable recovery pages and asks for a reference, use **Get V2.57 ZIP** or **Browse for V2.57 or V2.73 ZIP...**, or rerun with `--recovery-zip /path/to/official.zip` (FiiO's V2.57 or V2.73 ZIP). The reference is used only to check recovery. When FiiO's V2.73 ZIP is the firmware, it is also the recovery reference.
 
-Choose the version the Disc reports. If the installer identifies a V2.57/V2.73 mismatch, it tells you which version to select and stops before writing. You do not need to update your Disc to V2.73 to use diskOS 1.3.0.
+Choose the version the Disc reports. If the installer identifies a V2.57/V2.73 mismatch, it tells you which version to select and stops before writing. You do not need to update your Disc to V2.73 to use diskOS 1.3.1.
 
 To move a Disc with diskOS to stock V2.73, set Default UI to Stock, run stock's update, then install diskOS again with **V2.73** selected. From diskOS 1.3.0, stock can clear its staging folder on the mounted microSD card. If a failed update leaves a stale staging folder that stock cannot clear, move the `SNOWSKY_DISC_update_images` folder off the root of the card before retrying.
 
 For Restore stock firmware, select **V2.73**, or run `./diskos-installer restore-stock --base 273`. Restore Stock can reuse a valid saved V2.73 image with its matching backup record. Choosing FiiO's V2.73 ZIP rebuilds the stock image from that ZIP. With no ZIP selected and no usable backup, the installer rebuilds stock from FiiO's V2.73 update files. Use `--recovery-zip` only with `--base 273` without `--firmware`. Keep the saved image and its backup record together.
 
-On V2.73, Bluetooth headphone playback is available. Bluetooth codec choice and auto-next, Audio Source and output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving, the play/pause key controlling a Cast or AirPlay receiver while beaming and the power-key charging dialog are not available yet. This release also leaves out stock V2.73's third-party apps, NAS and FIIO Link. USB audio output is unavailable in this release on every firmware.
+On V2.73, Bluetooth headphone playback, Bluetooth codec choice, Audio Source and output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving, the power key and the Disc's play and volume keys while beaming are available. Bluetooth auto-next and the power-key charging dialog are not available. This release also leaves out stock V2.73's third-party apps, NAS and FIIO Link. USB audio output is unavailable in this release on every firmware.
 
 ## Command line
 
@@ -302,7 +302,7 @@ will not boot. Follow [RECOVERY.txt](../RECOVERY.txt), also included in the Wind
 
 | Code | What to do |
 |---|---|
-| E101 | The host, runtime or build does not support flashing. Use the public flash-enabled 1.3.0 Windows ZIP on native Windows x64. Source runs and disabled builds are not the public flashing package; use Linux if your host is unsupported. |
+| E101 | The host, runtime or build does not support flashing. Use the public flash-enabled 1.3.1 Windows ZIP on native Windows x64. Source runs and disabled builds are not the public flashing package; use Linux if your host is unsupported. |
 | E102 | A required bundled component is missing. Obtain the complete matching installer package; keep its files together. Keep the log if it still fails. |
 | E103 | A native tool could not start. Follow the message: use an executable filesystem, supply the required libraries, or rebuild the matching tools. |
 | E104 | The image tools lack required compression or archive support. On Linux, if the bundled tools fail this check, the installer checks a complete pair of system `mksquashfs` and `unsquashfs` from `PATH` the same way and uses them; installing squashfs-tools with LZO support fixes it there. Otherwise use the complete matching package; report the error if it persists. |
@@ -404,14 +404,15 @@ the recovery area, and the Disc could fail to start.
 
 ## Upgrading to 1.3.0
 
-On diskOS 1.2.3 with stock firmware V2.57 or older, the signed 1.3.0 app update is available over Wi-Fi.
+On diskOS 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.1 app update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
-Fresh installs, V2.73 Discs and older versions use the installer.
+V2.73 Discs on 1.3.0 can use it too. Fresh installs and older versions use the installer.
 App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer; an app update does not carry them.
+The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
 With the default update settings, images built by the 1.3.0 installer reject app updates from before 1.3.0, including on V2.73.
 
-For a full flash, use the complete 1.3.0 installer and matching flash tools with your official
+For a full flash, use the complete 1.3.1 installer and matching flash tools with your official
 firmware. Back up the card and keep your saved stock image first. Follow the installation
 steps above; the installer checks that the kernel and recovery match the selected firmware.
 Settings and music are kept, downloaded app updates are cleared, and the included UI starts.
@@ -446,7 +447,7 @@ saved stock image first. The installer accepts only unmodified official V2.09, V
 V2.57 firmware. Before writing, it checks that the Disc's kernel and recovery match the selected
 firmware. The saved stock image remains available for restore.
 
-The 1.3.0 release image includes the diskOS release key by default.
+The 1.3.1 release image includes the diskOS release key by default.
 Update diskOS (Settings > Device, under Updates) checks for a newer signed release and updates only
 the diskOS app, not stock firmware or the whole flashed image. After a trial update, choose Keep or
 Go back; a broken update rolls back automatically. Allow diskOS Updates, in the same section, can
@@ -463,7 +464,7 @@ flash of an image with the updated hook.
 
 The installer can flash an older diskOS release, or your own build of the UI (`--ui PATH`), on top
 of supported stock firmware. The in-app update path is designed to accept only newer releases
-signed by the key in the image. A full flash with the complete 1.3.0 installer clears downloaded app updates and starts
+signed by the key in the image. A full flash with the complete 1.3.1 installer clears downloaded app updates and starts
 the UI included in that installer or supplied with `--ui`. Settings and music are kept.
 Older installers may retain a newer accepted app update, which can run at the next boot.
 
@@ -479,7 +480,7 @@ Choose how the image treats over-the-air updates when you build it:
 - `--ota-key PATH` bakes your own public key (PEM, ECDSA P-256). That image accepts only updates
   you sign with the matching private key. A private key is refused.
 - With neither option the installer uses `DISKOS_OTA_ROOTPUB` or a bundled key if one exists.
-  The 1.3.0 release package bundles the diskOS release key; a source checkout without a key
+  The 1.3.1 release package bundles the diskOS release key; a source checkout without a key
   builds without updates. `./diskos-installer doctor` and the confirmation before flashing both
   say which state the image will have.
 
@@ -491,7 +492,7 @@ when a new playlist is created. Keep a copy of important playlists before downgr
 
 - **Linux x86-64:** the onefile targets glibc 2.31 or newer (Debian 11 or Ubuntu 22.04 and newer).
 - **macOS, Apple Silicon:** use the self-contained release app on macOS 11.0 or newer; no separate runtime or tool installation.
-- **Windows 10/11 x64:** use the complete flash-enabled 1.3.0 release ZIP. It includes the runtime and native tools; only Disc driver setup asks for administrator approval. Source runs require a development opt-in to flash; use the release ZIP for normal installation.
+- **Windows 10/11 x64:** use the complete flash-enabled 1.3.1 release ZIP. It includes the runtime and native tools; only Disc driver setup asks for administrator approval. Source runs require a development opt-in to flash; use the release ZIP for normal installation.
 - **macOS, Intel:** build the native tools with `vendor/setup-macos.sh` (Xcode Command Line Tools required).
 
 **Image builds work on the default case-insensitive macOS filesystem.** The installer creates
