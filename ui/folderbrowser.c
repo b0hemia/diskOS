@@ -445,7 +445,6 @@ static void *fb_worker(void *arg){
 static const char *fb_basename(const char *p);
 static void fb_rebuild(void);
 static void fb_scan(void);
-static void fb_rescan(void);
 enum { FB_SCAN_NEW, FB_SCAN_REFRESH, FB_SCAN_RETRY };
 static void fb_start_scan(int mode);
 static void fb_send_play(const fb_entry_t *entry, int retry);
@@ -613,6 +612,10 @@ static void fb_retry_scan(lv_timer_t *t){
     if(g_fb_tries < FB_TRIES) g_fb_tries++;
     g_fb_error_shown = !g_fb_climb || g_fb_tries == FB_TRIES;   /* a remembered folder: silent at first */
     if(g_fb_error_shown) fb_rebuild();
+    if(g_fb_tries == FB_TRIES && g_fb_pending.name[0]){   /* a song must not start long after its tap */
+        ui_toast("Folder queue unavailable - try again");
+        folderbrowser_cancel_pending();
+    }
     lv_timer_set_period(t, g_fb_tries < FB_TRIES ? 200 : 2000);
 }
 
@@ -663,9 +666,17 @@ static void fb_poll_cb(lv_timer_t *t){
     if(!ready) return;
     if(!res.cancelled){
         sd_io_check_media();
-        if(res.media != sd_io_media_generation()){       /* another card since it was read */
+        if(res.media != sd_io_media_generation() || g_fb_sd_gen != sd_io_generation()){       /* another card since it was read */
             free(res.ent);
-            fb_rescan();
+            if(g_fb_pending.name[0]) ui_toast("Folder queue unavailable - try again");
+            folderbrowser_cancel_pending();
+            fb_mark_here();
+            free(g_ent);
+            g_ent = NULL;
+            g_nent = 0;
+            g_fb_playable = 0;
+            fb_retry_scan(t);
+            lv_timer_reset(t);
             return;
         }
     }
@@ -726,7 +737,11 @@ static void fb_start_scan(int mode){
     ipc_folder_cancel();
     g_fb_stock = g_fb_browsing = g_fb_slots = 0;
     g_fb_can_browse = g_fb_retry = 0;
-    folderbrowser_cancel_pending();
+    if(mode != FB_SCAN_RETRY || sd_gen != g_fb_sd_gen || epoch != g_fb_library_epoch){
+        if(mode == FB_SCAN_RETRY && g_fb_pending.name[0])
+            ui_toast("Folder queue unavailable - try again");
+        folderbrowser_cancel_pending();
+    }
     g_fb_sd_gen = sd_gen;
     g_fb_library_epoch = epoch;
     g_fb_peer = ipc_generation();
