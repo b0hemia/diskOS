@@ -390,11 +390,12 @@ static void tags_restore(const tag_fields *s, char *title,char *artist,char *alb
     *track = s->track; *disc = s->disc; g_tag_sort=s->sort;
 }
 
+#define SKIP_READ 4096                /* the longest gap skip_to reads through */
 /* Move a forward tag walk from file offset *at to `to`. A short gap is read through: a seek drops stdio's buffer, so
  * the next read would fetch the same block again. A long one (artwork) is seeked past, unread. *at < 0 = unknown.
  * 0 = done, -1 = short read, -2 = seek error (ferror won't catch it). */
 static int skip_to(FILE *f, off_t *at, off_t to){
-    if(*at < 0 || to < *at || to - *at > 4096){
+    if(*at < 0 || to < *at || to - *at > SKIP_READ){
         if(fseeko(f, to, SEEK_SET) != 0) return -2;
     } else while(*at < to){
         unsigned char junk[1024];
@@ -793,22 +794,39 @@ static void mp4_take(const unsigned char *key, const unsigned char *v, long vn,
     else if(!memcmp(key,"disk",4) && vn>=4){ int d = ((int)v[2]<<8)|v[3]; if(d>0) *disc  = d; }
 }
 
-/* Stream-walk the atoms in the file range [start,end) looking for a child of `type`, WITHOUT reading
- * any atom body: siblings (a multi-MB mdat or a long book's trak sample tables) are seek-skipped, so
- * this costs a handful of 8-byte header reads no matter how big the file is. On success set *cpay (the
- * child's PAYLOAD file offset) + *cpsz (payload size) and return 1. Handles 32-bit, 64-bit (size==1)
- * and to-end (size==0) atoms; guards every offset against overflow/rewind so a hostile size can't loop
+#define MP4_UDTA_MAX (4u*1024*1024)   /* largest udta loaded whole, and the budget of one atom walk (mp4_pass) */
+#define MP4_SEEKS 256                 /* seeks after which one mp4_find_child walk reads short bodies through */
+#define MP4_ITEM_MAX 1024             /* largest ilst item read whole; the fields keep under TAGLEN bytes of it */
+
+/* What passing an atom costs its walk: the header and the body skip_to reads through, or one buffer for a seek past a
+ * longer body. So MP4_UDTA_MAX bounds a walk's reads and its long seeks (1024), and as no atom costs more than its
+ * size, atoms that fit in a loadable udta never reach it. */
+static uint64_t mp4_pass(uint64_t sz, int hdr){
+    uint64_t body = sz - (uint64_t)hdr;
+    return (uint64_t)hdr + (body < SKIP_READ ? body : SKIP_READ);
+}
+
+/* Stream-walk the atoms in the file range [start,end) looking for a child of `type`: long siblings (a multi-MB mdat
+ * or a long book's trak sample tables) are seek-skipped, so this costs a handful of small reads no matter how big
+ * the file is; a walk that costs more than MP4_UDTA_MAX (mp4_pass) is given up as bad. Short bodies are seeked past
+ * too for the first MP4_SEEKS, then read through, so many of them do not cost a seek each: at most 5 MiB and 1280
+ * seeks. A passed body need not be readable: where reading it through fails, it is seeked past. On success set *cpay
+ * (the child's PAYLOAD file offset, where the stream is left) + *cpsz (payload size) and return 1. Handles 32-bit,
+ * 64-bit (size==1) and to-end (size==0) atoms; guards every offset against overflow/rewind so a hostile size can't loop
  * forever or rewind. fseek/ftell failures set rerr (ferror never catches those). */
 /* off_t (64-bit on musl for every arch) + fseeko/ftello so a book >=2GiB is walked correctly instead of
  * failing the whole tag/chapter read on a 32-bit `long` file offset. */
 static int mp4_find_child_checked(FILE *f, off_t start, off_t end, const char *type,
                           off_t *cpay, uint64_t *cpsz, int *rerr, int *bad){
-    if(fseeko(f, start, SEEK_SET) != 0){ if(rerr) *rerr = 1; return 0; }
-    for(;;){
-        off_t here = ftello(f);
-        if(here < 0){ if(rerr) *rerr = 1; return 0; }
-        if(here >= end) break;
+    off_t here = start, at = ftello(f);              /* at = the stream position */
+    uint64_t looked = 0;
+    unsigned seeks = 0;
+    while(here < end){
         if(end - here < 8){ if(bad) *bad = 1; break; }          /* no room for another header (end-here avoids here+8 overflow near the max) */
+        if(at != here && seeks < MP4_SEEKS){ seeks++; at = -1; }    /* unknown position: skip_to seeks */
+        int sk = skip_to(f, &at, here);
+        if(sk == -1){ clearerr(f); looked += SKIP_READ; at = -1; sk = skip_to(f, &at, here); }
+        if(sk){ if(rerr) *rerr = 1; return 0; }
         unsigned char h[16];
         if(fread(h,1,8,f) != 8){ if(bad && rerr) *rerr = 1; break; }                   /* clean EOF/short (ferror catches real IO) */
         uint64_t sz = be32(h); int hdr = 8;
@@ -821,8 +839,10 @@ static int mp4_find_child_checked(FILE *f, off_t start, off_t end, const char *t
         if(sz < (uint64_t)hdr){ if(bad) *bad = 1; break; }                    /* smaller than its own header */
         if(sz > (uint64_t)(end - here)){ if(bad) *bad = 1; break; }           /* overruns the parent */
         if(memcmp(h+4,type,4)==0){ *cpay = here + hdr; *cpsz = sz - (uint64_t)hdr; return 1; }
-        if(sz > (uint64_t)(INT64_MAX - here)) break;     /* next offset would overflow/rewind */
-        if(fseeko(f, here + (off_t)sz, SEEK_SET) != 0){ if(rerr) *rerr = 1; return 0; }
+        looked += mp4_pass(sz, hdr);
+        if(looked > MP4_UDTA_MAX){ if(bad) *bad = 1; break; }
+        at = here + hdr;
+        here += (off_t)sz;                               /* at most end */
     }
     return 0;
 }
@@ -836,7 +856,8 @@ static int mp4_find_child(FILE *f, off_t start, off_t end, const char *type,
 }
 
 /* Locate moov/udta: its payload's file offset + size. All the tags + chapters + cover live under udta; the
- * multi-MB sample tables (trak) are never read. Returns 1 with upay + usz, else 0. */
+ * multi-MB sample tables (trak) are never read. The size is bounded by the file only: a multi-MB cover makes it large.
+ * Returns 1 with upay + usz, else 0. */
 static int mp4_find_udta(FILE *f, off_t *upay, uint64_t *usz, int *rerr){
     if(fseeko(f, 0, SEEK_END) != 0){ if(rerr) *rerr = 1; return 0; }
     off_t fsz = ftello(f);
@@ -848,7 +869,6 @@ static int mp4_find_udta(FILE *f, off_t *upay, uint64_t *usz, int *rerr){
     off_t udta_pay; uint64_t udta_sz;
     if(!mp4_find_child(f, moov_pay, moov_end, "udta", &udta_pay, &udta_sz, rerr)) return 0;
     if(udta_sz == 0) return 0;                           /* genuinely no udta -> no tags (filename fallback is correct) */
-    if(udta_sz > 4u*1024*1024){ if(rerr) *rerr = 1; return 0; }  /* too big to load (e.g. a music m4a with multi-MB cover art) -> a READ failure, not "no tags": preserve the existing row instead of clobbering good title/artist/album with the filename fallback */
     *upay = udta_pay; *usz = udta_sz;
     return 1;
 }
@@ -859,6 +879,7 @@ static int mp4_find_udta(FILE *f, off_t *upay, uint64_t *usz, int *rerr){
 static int mp4_load_udta(FILE *f, unsigned char **out_buf, uint64_t *out_sz, int *rerr){
     off_t udta_pay; uint64_t udta_sz;
     if(!mp4_find_udta(f, &udta_pay, &udta_sz, rerr)) return 0;
+    if(udta_sz > MP4_UDTA_MAX){ if(rerr) *rerr = 1; return 0; }  /* too big to load (multi-MB cover art): a READ failure, not "no metadata" */
     unsigned char *buf = malloc((size_t)udta_sz);
     if(!buf){ if(rerr) *rerr = 1; return 0; }            /* OOM: a real read failure (don't clobber the row) */
     if(fseeko(f, udta_pay, SEEK_SET) != 0){ if(rerr) *rerr = 1; free(buf); return 0; }
@@ -876,8 +897,20 @@ static int mp4_item_used(const unsigned char *key){
     return 0;
 }
 
-/* udta -> meta -> ilst, walked in the file with mp4_child's bounds; only the items above are read. The udta size
- * rule in mp4_find_udta still applies. A read that fails part way leaves the fields untouched (see tag_fields). */
+/* The value of the `data` atom whose payload is at `data`, where the stream is (mp4_find_child), without a seek. */
+static int mp4_value(FILE *f, off_t data, unsigned char *v, size_t n){
+    off_t at = data;
+    int sk = skip_to(f, &at, data + 8);
+    if(sk == -1){                          /* its type and flags cannot be read: the value may be */
+        clearerr(f);
+        return ad_read_at(f, data + 8, v, n);
+    }
+    return sk == 0 && fread(v, 1, n, f) == n;
+}
+
+/* udta -> meta -> ilst, walked in the file with mp4_child's bounds; only the items above are read, so a udta of any size
+ * costs no memory. A used item counts whole against MP4_UDTA_MAX, any other as mp4_pass says.
+ * A read that fails part way leaves the fields untouched (see tag_fields). */
 static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
                      char *album_artist, int *track, int *disc, int *rerr){
     off_t up; uint64_t usz;
@@ -911,6 +944,7 @@ static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
         if((bad || err) && rerr)*rerr=1;
         if(found){
             off_t p = is, ie = is + (off_t)isz, at = ftello(f);   /* at = the stream position */
+            uint64_t looked = 0;
             while(ie - p >= 8){
                 unsigned char h[16];
                 int sk = skip_to(f, &at, p);
@@ -921,14 +955,26 @@ static void mp4_read(FILE *f, char *title,char *artist,char *album,char *genre,
                 else if(sz == 0) sz = (uint64_t)(ie - p);
                 if(sz < (uint64_t)hdr || sz > (uint64_t)(ie - p)){ ok=0; break; }
                 at = p + hdr;
+                looked += mp4_item_used(h+4) ? sz : mp4_pass(sz, hdr);
+                if(looked > MP4_UDTA_MAX){ ok=0; break; }
                 if(!memcmp(h+4,"soar",4) || !memcmp(h+4,"soaa",4) || !memcmp(h+4,"soal",4)){
                     off_t data; uint64_t size;
                     if(!mp4_find_child(f,p+hdr,p+(off_t)sz,"data",&data,&size,rerr) || size<8){ ok=0; break; }
                     if(size-8<LIBSORT_LEN){
                         unsigned char value[LIBSORT_LEN]; size_t n=(size_t)(size-8);
-                        if(!ad_read_at(f,data+8,value,n)){ ok=0; break; }
+                        if(!mp4_value(f,data,value,n)){ ok=0; break; }
                         mp4_take(h+4,value,(long)n,title,artist,album,genre,album_artist,track,disc,gnre);
                     }
+                    at=ftello(f);
+                    if(at<0){ ok=0; break; }
+                } else if(mp4_item_used(h+4) && sz - (uint64_t)hdr > MP4_ITEM_MAX){
+                    /* too long to be worth reading whole: find its value in the file and read what a field can keep */
+                    off_t data; uint64_t size; int err=0, bad=0;
+                    if(mp4_find_child_checked(f,p+hdr,p+(off_t)sz,"data",&data,&size,&err,&bad) && size>=8){
+                        unsigned char value[TAGLEN]; size_t n = size-8 < sizeof value ? (size_t)(size-8) : sizeof value;
+                        if(!mp4_value(f,data,value,n)){ ok=0; break; }
+                        mp4_take(h+4,value,(long)n,title,artist,album,genre,album_artist,track,disc,gnre);
+                    } else if(err || memcmp(h+4,"gnre",4)){ ok=0; break; }
                     at=ftello(f);
                     if(at<0){ ok=0; break; }
                 } else if(mp4_item_used(h+4)){

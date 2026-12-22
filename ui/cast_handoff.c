@@ -40,7 +40,7 @@ static void unlock_try(ho *h, const ho_sink *k){
 static void finish(ho *h, const ho_sink *k, ho_msg m){
     k->revoke(k->ctx); k->release(k->ctx);
     if(h->lock.sent == 1 || h->unlock_due){ h->unlock_tries = 0; unlock_try(h, k); }   /* every exit restores Local, after any remote STOP */
-    memset(&h->lock, 0, sizeof h->lock); h->lock_phase = 0;
+    memset(&h->lock, 0, sizeof h->lock); h->lock_phase = 0; h->lock_marked = 0;
     if(h->facade){ k->set_cast(k->ctx, NULL); h->facade = 0; }
     h->engaged = h->pause_sent = h->user_stop = 0;
     h->state = HO_LOCAL;
@@ -81,9 +81,12 @@ static void on_local(ho *h, uint32_t now, const ho_local *l, const ho_sink *k){
         if(!drained) return;
         if(k->local_lock){   /* PCM is closed: now the interlock, confirmed by its own closed-PCM hold; it gets a fresh pause window */
             if(!h->lock_phase){ h->lock_phase = 1; h->deadline = now + HO_PAUSE_MS; }
+            int queued = h->lock.sent == 1;
             int locked = ho_drain_step(&h->lock, now, l->playing, l->pcm_quiet, k->local_lock, k->ctx);
             if(locked < 0){ teardown(h, now, k, HO_MSG_BUSY, 0, 1, "interlock not confirmed"); return; }
+            if(!queued && h->lock.sent == 1){ h->lock_seq = h->mode_seq; h->lock_marked = h->mode_gen == h->gen; }   /* the count at the queueing tick */
             if(!locked) return;
+            if(h->mode_proof && !(h->lock_marked && h->mode_gen == h->gen && h->mode_now == 2 && h->mode_seq > h->lock_seq)) return;   /* V2.73: wait for the player's own report */
         }
         if(k->serve_load(k->ctx, h->attempt, h->path, h->pos) < 0){ teardown(h, now, k, HO_MSG_FAILED, 0, 1, "load failed"); return; }
         h->engaged = 1; enter(h, HO_LOCAL_PAUSED, now, HO_LOAD_MS);
@@ -94,7 +97,7 @@ static void on_select(ho *h, uint32_t now, const ho_event *ev, const ho_sink *k)
     const ho_local *l = ev->local;
     if(h->state != HO_LOCAL) return;   /* double select / select while busy: ignored */
     if(!l || !l->have_track || !l->sd_ok || !l->path || !l->path[0]){ k->message(k->ctx, HO_MSG_UNAVAILABLE); return; }
-    memset(&h->drain, 0, sizeof h->drain); memset(&h->lock, 0, sizeof h->lock); h->lock_phase = 0;   /* a pending unlock is kept: it is still owed */
+    memset(&h->drain, 0, sizeof h->drain); memset(&h->lock, 0, sizeof h->lock); h->lock_phase = 0; h->lock_marked = 0; h->lock_seq = 0;   /* a pending unlock is kept: it is still owed */
     h->attempt++; h->was_playing = l->playing != 0; h->gen = l->generation; h->src = l->source_mode; h->token = l->token; h->pos = l->position_ms; h->dur = l->duration_ms;
     snprintf(h->path, sizeof h->path, "%s", l->path);
     snprintf(h->title, sizeof h->title, "%s", l->title ? l->title : "");
@@ -137,6 +140,10 @@ ho_key_act ho_key_route(ho *h, int interlock_on){
     default: return HO_KEY_PASS;   /* LOCAL, PREPARING: local intent; REMOTE_READY re-checks the Disc state */
     }
 }
+void ho_note_mode(ho *h, int proof, unsigned gen, int mode, uint64_t seq){
+    h->mode_proof = proof != 0; h->mode_gen = gen; h->mode_now = mode; h->mode_seq = seq;
+}
+void ho_owe_unlock(ho *h, uint32_t now){ h->unlock_due = 1; h->unlock_tries = 0; h->unlock_next = now; }
 void ho_unlock_retry(ho *h, uint32_t now, const ho_sink *k){
     h->clock = now;
     if(!h->unlock_due || h->state != HO_LOCAL || (int32_t)(now - h->unlock_next) < 0) return;

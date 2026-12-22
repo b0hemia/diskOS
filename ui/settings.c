@@ -373,7 +373,7 @@ static void radio_switch_paint(const radio_row_t *r, lv_obj_t *sw){
     if(pending || r->shown()) lv_obj_add_state(sw, LV_STATE_CHECKED); else lv_obj_remove_state(sw, LV_STATE_CHECKED);
     if(pending) lv_obj_add_state(sw, LV_STATE_DISABLED); else lv_obj_remove_state(sw, LV_STATE_DISABLED);
 }
-static void apply_workmode(int v){ (void)v; modes_open(); }  /* opens SCR_WORKMODE (source-mode picker) */
+static void apply_workmode(int v){ (void)v; if(fw_source_switch_held()){ ui_toast("Not on this firmware"); return; } modes_open(); }  /* opens SCR_WORKMODE (source-mode picker) */
 static void apply_eq_custom(int v){ (void)v; screen_show(SCR_EQ); }  /* opens Custom EQ */
 static void apply_qsconfig(int v){ (void)v; screen_show(SCR_QSCONFIG); }  /* opens Quick Settings tile picker */
 
@@ -863,10 +863,11 @@ static void fmt_slider(const setting_t *s, int v, char *buf, int n){
  * but says so and is not editable - otherwise the menu would show a choice that silently does nothing. */
 static int setting_unavailable(const setting_t *s){
     if(s->type == ST_ACTION && !strcmp(s->label, "Shut down")) return !power_supported();   /* an action row: no cfg key */
+    if(s->type == ST_ACTION && s->apply == apply_workmode) return fw_source_switch_held();   /* V2.73: the picker refuses every tap */
     return s->cfg_key && ((!strcmp(s->cfg_key, "audio_gain") && fw_gain_tag() == NULL)
                        || (!strcmp(s->cfg_key, "artist_class") && !fw_artist_class_settable())
                        || (!strcmp(s->cfg_key, "folder_jump") && !fw_folder_jump_settable())
-                       || (!strcmp(s->cfg_key, "bt_codec") && fw_os_ver() != 257)
+                       || (!strcmp(s->cfg_key, "bt_codec") && !fw_bt_codec_settable())
                        || (!strcmp(s->cfg_key, "ota_allow") && !ota_supported(&OTA_DEV))
                        || (!strcmp(s->cfg_key, "ota_auto") && !ota_supported(&OTA_DEV))
                        || ((!strcmp(s->cfg_key, "idle_off_idx") || !strcmp(s->cfg_key, "charge_protect")

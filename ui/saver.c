@@ -11,6 +11,7 @@
 #include "custom_saver_overlay.h"
 #include "custom_saver_db.h"
 #include "custom_saver_apply.h"
+#include "folderbrowser.h"
 #include <fcntl.h>
 #include <time.h>
 #include <math.h>
@@ -979,6 +980,7 @@ void saver_leave(void)
 void saver_dark(void)
 {
     g_vrandom_on_wake = 1;
+    folderbrowser_save();    /* a dark panel may be followed by a power-off */
     custom_preview_dark();   /* the settings Preview (slice 17d) stops the same way, and rebuilds on the first lit draw */
     if(!cu_on()) return;
     cu_stop(&g_cu);

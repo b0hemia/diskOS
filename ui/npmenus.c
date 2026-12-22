@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 diskOS contributors */
 #include "indic.h"
 #include "screens.h"
+#include "fwcaps.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "theme_engine.h"
@@ -406,8 +407,10 @@ static void nphub_populate(void){
     if(rx){
         lv_obj_t *row = menu_row(g_hub_list, "Return to Local", hub_local_cb, NULL);
         lv_obj_set_width(row, 240);
-        row = menu_row(g_hub_list, "Source", hub_source_cb, NULL);
-        lv_obj_set_width(row, 240);
+        if(!fw_source_switch_held()){   /* V2.73: the picker refuses every tap, so no entry */
+            row = menu_row(g_hub_list, "Source", hub_source_cb, NULL);
+            lv_obj_set_width(row, 240);
+        }
         screen_nphub_rebuilt(1, 0, "");
         return;
     }

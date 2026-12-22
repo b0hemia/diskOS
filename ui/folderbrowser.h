@@ -9,5 +9,7 @@
  * to play that track. See folderbrowser.c for the honest limitation on
  * whole-folder queue playback. */
 void folderbrowser_create(lv_obj_t *root);   /* build the screen once (from screens_init) */
-void folderbrowser_open(void);               /* reset to the SD root + show SCR_FOLDER */
+void folderbrowser_open(void);               /* show SCR_FOLDER at the folder and position it was left at */
+void folderbrowser_poll_sync(int lit);       /* every main-loop pass: no retry of a failed listing behind a dark panel */
+void folderbrowser_save(void);               /* leaving or dark: store that place if it changed (off the UI thread) */
 #endif

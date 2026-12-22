@@ -19,6 +19,8 @@
 #include <string.h>
 #include <strings.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -34,6 +36,8 @@
  *     .flac / .wav, the set diskOS indexes - see scanner.c is_audio). Tap a
  *     folder to descend; the header back-chevron ascends one level and, at the
  *     SD root, leaves the screen.
+ *   - The folder and list position are kept across visits and restarts (FB_PLACE_PATH, written when the screen is
+ *     left or the panel goes dark, only if changed). Going up shows the folder just left.
  *   - Use the stock browser order and slot IDs for a complete ordinary music
  *     folder. A tap can wait for the stock browse before starting playback.
  *   - SACD .iso images the library has IS_ISO rows for, and .cue sheets, are listed too. Tapping one plays that
@@ -52,6 +56,15 @@
 #define FB_STOCK_TOTAL_MS 5000
 #define FB_ROW_H         46
 #define FB_ROW_GAP       6
+#define FB_ROW_PITCH     (FB_ROW_H + FB_ROW_GAP)
+#define FB_LIST_H        272
+#ifndef FB_PLACE_PATH
+#define FB_PLACE_PATH    "/usr/data/diskos-folder"
+#endif
+#ifndef FB_PLACE_DIR
+#define FB_PLACE_DIR     "/usr/data"
+#endif
+#define FB_PLACE_MAGIC   "diskos-folder 1"
 
 #define FB_K_AUDIO 0
 #define FB_K_ISO   1     /* SACD image the library has IS_ISO rows for: opens its tracks */
@@ -99,16 +112,97 @@ static int fb_cmp(const void *a, const void *b){
 
 static void fb_fill_stop(void){ row_pool_clear(&g_rows); }
 
+/* The row that places the list when g_dir is shown: by name, by index if that name is gone. off = list top minus the
+ * row's top, px. No name: the top of the list. */
+typedef struct {
+    char name[FB_NAMELEN];
+    int  index, off;
+} fb_mark_t;
+typedef struct {
+    char      path[FB_MAXPATH];
+    fb_mark_t mark;
+} fb_place_t;
+static fb_mark_t g_fb_mark;
+static int  g_fb_rows_y;              /* top of row 0 (below Play All) */
+static int  g_fb_home_y;              /* where the last rebuild left the list: elsewhere, the user moved it */
+static int  g_fb_mark_y;              /* the scroll offset g_fb_mark stands for */
+static int  g_fb_climb;               /* g_dir may be gone: list its nearest existing parent instead */
+static fb_place_t g_fb_want;          /* path set: g_dir only stands in for this place (no card, or the folder is missing).
+                                       * It is stored and tried again; the user moving on from the stand-in drops it */
+static int  g_fb_loaded;              /* the stored place was read (first open) */
+static fb_place_t g_fb_saved = {.path = FB_ROOT};   /* what the file holds or is about to; [g_fb_mu] */
+static int  g_fb_save_due;                          /* [g_fb_mu] */
+
+static void fb_parent(char *dir){
+    char *slash = strrchr(dir, '/');
+    if(slash && (size_t)(slash - dir) >= strlen(FB_ROOT)) *slash = 0;
+    else strcpy(dir, FB_ROOT);
+}
+
+/* Inside the card root, with no empty, "." or ".." component. */
+static int fb_path_ok(const char *p){
+    if(strlen(p) >= FB_MAXPATH || strncmp(p, FB_ROOT, strlen(FB_ROOT))) return 0;
+    for(p += strlen(FB_ROOT); *p; ){
+        if(*p++ != '/') return 0;
+        size_t n = strcspn(p, "/");
+        if(!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        p += n;
+    }
+    return 1;
+}
+
+/* File: magic, index, off, path and name, each ended by a NUL. 0 = absent or not usable: the root is shown. */
+static int fb_place_read(fb_place_t *out){
+    char buf[64 + FB_MAXPATH + FB_NAMELEN], tail;
+    FILE *f = fopen(FB_PLACE_PATH, "r");
+    if(!f) return 0;
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if(!n || n == sizeof buf || buf[n - 1]) return 0;
+    const char *path = buf + strlen(buf) + 1;
+    if(path >= buf + n) return 0;
+    const char *name = path + strlen(path) + 1;
+    if(name >= buf + n || name + strlen(name) + 1 != buf + n) return 0;
+    fb_place_t p = {0};
+    if(sscanf(buf, FB_PLACE_MAGIC " %d %d%c", &p.mark.index, &p.mark.off, &tail) != 2 || !fb_path_ok(path) ||
+       strlen(name) >= sizeof p.mark.name || p.mark.index < 0 || p.mark.index >= FB_MAX_ENTRIES ||
+       p.mark.off < -FB_LIST_H || p.mark.off > FB_LIST_H) return 0;
+    strcpy(p.path, path);
+    strcpy(p.mark.name, name);
+    *out = p;
+    return 1;
+}
+
+/* Worker thread. Temp + fsync + rename + directory fsync: a power cut leaves the old place or the new one. */
+static int fb_place_write(const fb_place_t *p){
+    const char *tmp = FB_PLACE_PATH ".tmp";
+    FILE *f = fopen(tmp, "w");
+    if(!f) return 0;
+    int ok = fprintf(f, FB_PLACE_MAGIC " %d %d%c%s%c%s%c", p->mark.index, p->mark.off, 0, p->path, 0, p->mark.name, 0) > 0;
+    if(ok) ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if(fclose(f) != 0) ok = 0;
+    if(!ok || rename(tmp, FB_PLACE_PATH) != 0){ unlink(tmp); return 0; }
+    int d = open(FB_PLACE_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if(d >= 0){ fsync(d); close(d); }
+    return 1;
+}
+
 /* Single worker, latest request wins; the UI timer owns all widgets. */
 typedef struct {
     fb_entry_t *ent;
     int nent, cap, opened, cancelled, mixed, playable;
+    int failed;          /* the card gave an error: not opened, or only read in part */
+    uint64_t media;      /* sd_io_media_generation of the card it was read from */
+    int up;              /* levels above the requested folder that this lists */
     unsigned gen;
 } fb_result_t;
 static pthread_mutex_t g_fb_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_fb_gen;
 static int g_fb_running, g_fb_requested, g_fb_ready, g_fb_waiting;
+static int g_fb_req_climb;            /* g_fb_climb of the request; [g_fb_mu] */
 static int g_fb_error_shown;
+#define FB_TRIES 5                    /* scans refused or cut off in a row before the message, or the part read, shows */
+static int g_fb_tries;
 static char g_fb_path[FB_MAXPATH];
 static fb_result_t g_fb_res;
 static lv_timer_t *g_fb_poll;
@@ -148,6 +242,41 @@ static int fb_find(const fb_entry_t *ent, int nent, const fb_entry_t *key){
     return -1;
 }
 
+/* Remember what is at the top of the shown list. Without rows the mark still says where they go. */
+static void fb_mark_here(void){
+    if(!g_rows.capacity) return;
+    int y = lv_obj_get_scroll_y(g_list);
+    if(y < 0) y = 0;
+    if(y == g_fb_mark_y) return;          /* not moved: the mark stays, also one this list is too short to reach */
+    g_fb_mark_y = y;
+    g_fb_want.path[0] = 0;
+    memset(&g_fb_mark, 0, sizeof g_fb_mark);
+    if(y <= 0) return;
+    int i = (y - g_fb_rows_y) / FB_ROW_PITCH;
+    if(i < 0) i = 0;
+    if(i >= g_nent) i = g_nent - 1;
+    memcpy(g_fb_mark.name, fb_display_entry(i)->name, sizeof g_fb_mark.name);
+    g_fb_mark.index = i;
+    g_fb_mark.off = y - g_fb_rows_y - i * FB_ROW_PITCH;
+}
+/* The scroll offset that puts the mark back in the order shown now. */
+static int fb_mark_y(void){
+    if(!g_fb_mark.name[0]) return 0;
+    fb_entry_t key = {.is_dir = 1};
+    memcpy(key.name, g_fb_mark.name, sizeof key.name);
+    int i = fb_find(g_ent, g_nent, &key);
+    if(i < 0){ key.is_dir = 0; i = fb_find(g_ent, g_nent, &key); }
+    if(i >= 0 && g_fb_stock){
+        int row = 0;
+        while(row < g_nent && g_fb_order[row] != i) row++;
+        i = row;
+    }
+    if(i < 0) i = g_fb_mark.index;
+    if(i >= g_nent) i = g_nent - 1;
+    int y = g_fb_rows_y + i * FB_ROW_PITCH + g_fb_mark.off;
+    return y > 0 ? y : 0;
+}
+
 static void fb_backing_match(void *ctx, const char *name, const mdb_cue_backing_t *backing){
     fb_result_t *res = ctx;
     fb_entry_t key = {0};
@@ -167,10 +296,7 @@ static int fb_indexed_cue(const char *path){
 static void fb_scan_leased(const char *dir, fb_result_t *res){
     DIR *d = opendir(dir);
     if(!d){
-        if(fb_current(res->gen)){
-            d = opendir(dir); res->opened = d != NULL;
-            if(d) closedir(d);
-        }
+        res->failed = errno != ENOENT && errno != ENOTDIR;   /* only these say that the folder is gone */
         return;
     }
     struct dirent *e;
@@ -182,6 +308,7 @@ static void fb_scan_leased(const char *dir, fb_result_t *res){
      * it (exfat does) and fall back to lstat only on DT_UNKNOWN, so the extra pass adds no stat()
      * cost on the normal path. */
     for(int pass = 0; pass < 2; pass++){
+        e = NULL;
         for(errno = 0; fb_current(res->gen) && (e = readdir(d)); errno = 0){
             const char *nm = e->d_name;
             if(nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue;  /* skip . and .. */
@@ -234,19 +361,15 @@ static void fb_scan_leased(const char *dir, fb_result_t *res){
             res->nent++;
             if (!is_dir && kind != FB_K_CUE) res->playable = 1;
         }
+        if(!e && errno) res->failed = 1;
         if(pass == 0) rewinddir(d);
     }
     closedir(d);
     res->opened = 1;
-    if(res->nent == 0 && fb_current(res->gen)){
-        d = opendir(dir);
-        res->opened = d != NULL;
-        if(d) closedir(d);
-    }
     if(!fb_current(res->gen)){ res->cancelled = 1; return; }
     if(res->nent > 1) qsort(res->ent, res->nent, sizeof res->ent[0], fb_cmp);
     /* A sheet by itself is playable only if it resolves to indexed tracks. */
-    if (!res->playable && fw_os_ver() == 257) {
+    if (!res->playable && fw_folder_play_all_supported()) {
         for (int i = 0; !res->playable && i < res->nent && fb_current(res->gen); ++i) {
             if (res->ent[i].kind != FB_K_CUE) continue;
             char sheet[FB_MAXPATH], backing[1][FB_MAXPATH];
@@ -272,25 +395,47 @@ static void *fb_worker(void *arg){
         char dir[FB_MAXPATH];
         fb_result_t res = {0};
         pthread_mutex_lock(&g_fb_mu);
-        if(!g_fb_requested){
-            g_fb_running = 0;
+        if(!g_fb_requested || g_fb_ready){           /* no scan to do: store the place, then end */
+            if(!g_fb_save_due){
+                g_fb_running = 0;
+                pthread_mutex_unlock(&g_fb_mu);
+                return NULL;
+            }
+            fb_place_t place = g_fb_saved;
+            g_fb_save_due = 0;
             pthread_mutex_unlock(&g_fb_mu);
-            return NULL;
+            if(!fb_place_write(&place)){
+                pthread_mutex_lock(&g_fb_mu);
+                if(!g_fb_save_due) g_fb_saved.path[0] = 0;   /* unknown: the next visit writes again */
+                pthread_mutex_unlock(&g_fb_mu);
+            }
+            continue;
         }
         res.gen = g_fb_gen;
+        int climb = g_fb_req_climb;
         snprintf(dir, sizeof dir, "%s", g_fb_path);
         pthread_mutex_unlock(&g_fb_mu);
         if(sd_io_begin()){
+            sd_io_check_media();
+            res.media = sd_io_media_generation();
             fb_scan_leased(dir, &res);
+            while(climb && !res.opened && !res.cancelled && !res.failed && strcmp(dir, FB_ROOT) && fb_current(res.gen)){
+                fb_parent(dir);
+                res.up++;
+                fb_scan_leased(dir, &res);
+            }
+            /* With the card gone every folder looks missing or empty: believe that only if it is still there. */
+            if(sd_io_begin()) sd_io_end();
+            else res.cancelled = 1;
+            if(!res.opened && !strcmp(dir, FB_ROOT)) res.cancelled = 1;
             sd_io_end();
-        }
+        } else res.cancelled = 1;
         pthread_mutex_lock(&g_fb_mu);
         if(res.gen == g_fb_gen && g_fb_requested){
             g_fb_res = res;
             g_fb_ready = 1;
-            g_fb_running = 0;
             pthread_mutex_unlock(&g_fb_mu);
-            return NULL;
+            continue;
         }
         pthread_mutex_unlock(&g_fb_mu);
         free(res.ent);
@@ -300,6 +445,9 @@ static void *fb_worker(void *arg){
 static const char *fb_basename(const char *p);
 static void fb_rebuild(void);
 static void fb_scan(void);
+static void fb_rescan(void);
+enum { FB_SCAN_NEW, FB_SCAN_REFRESH, FB_SCAN_RETRY };
+static void fb_start_scan(int mode);
 static void fb_send_play(const fb_entry_t *entry, int retry);
 
 typedef struct {
@@ -317,13 +465,31 @@ void folderbrowser_cancel_pending(void){
     g_fb_pending.name[0] = 0;
 }
 
+/* g_dir is about to stand in for the place it names now. */
+static void fb_keep(void){
+    strcpy(g_fb_want.path, g_dir);
+    g_fb_want.mark = g_fb_mark;
+}
+/* No card to list a remembered folder from: show the root, as an empty slot always does, and keep the folder. */
+static void fb_park(void){
+    if(!strcmp(g_dir, FB_ROOT)) return;
+    fb_keep();
+    strcpy(g_dir, FB_ROOT);
+}
+static void fb_unpark(void){
+    if(!g_fb_want.path[0]) return;
+    strcpy(g_dir, g_fb_want.path);
+    g_fb_mark = g_fb_want.mark;
+    g_fb_want.path[0] = 0;
+    g_fb_climb = 1;
+}
+
 static int fb_stock_context(void){
     return sd_io_generation() == g_fb_sd_gen && ipc_library_epoch() == g_fb_library_epoch &&
            ipc_generation() == g_fb_peer && !scanner_active();
 }
 static int fb_stock_begin(void){
-    int version = fw_os_ver();
-    if(version != 228 && version != 240 && version != 257) return 0;
+    if(!fw_folder_list_supported()) return 0;
     if(playback_source() != PB_SRC_LOCAL || !ui_local_playback_allowed()) return 0;
     g_fb_offset = -1;
     g_fb_total = 0;
@@ -333,6 +499,7 @@ static int fb_stock_begin(void){
         g_fb_order[g_fb_order_count] = g_fb_order_count;
         ++g_fb_order_count;
     }
+    ipc_folder_always_replies(fw_folder_list_always_replies());
     g_fb_peer = ipc_generation();
     if (fb_stock_context() && !ipc_folder_prefix_pending() &&
         ipc_folder_request(g_dir, 0, g_fb_peer)) g_fb_offset = 0;
@@ -423,7 +590,7 @@ static void fb_stock_poll(lv_timer_t *t){
     g_fb_slots = g_fb_order_count == g_nent;
     if (!g_fb_slots || touch_scroll_target() == g_list ||
         lv_obj_is_scrolling(g_list) ||
-        lv_obj_get_scroll_y(g_list) != 0 ||
+        lv_obj_get_scroll_y(g_list) != g_fb_home_y ||
         (g_play_all_row && lv_obj_has_state(g_play_all_row, LV_STATE_PRESSED))) {
         fb_finish(t);
         return;
@@ -439,6 +606,23 @@ static void fb_stock_poll(lv_timer_t *t){
     fb_finish(t);
 }
 
+/* The listing failed: try it again from the poll. */
+static void fb_retry_scan(lv_timer_t *t){
+    g_opened = 0;
+    g_fb_waiting = 1;
+    if(g_fb_tries < FB_TRIES) g_fb_tries++;
+    g_fb_error_shown = !g_fb_climb || g_fb_tries == FB_TRIES;   /* a remembered folder: silent at first */
+    if(g_fb_error_shown) fb_rebuild();
+    lv_timer_set_period(t, g_fb_tries < FB_TRIES ? 200 : 2000);
+}
+
+/* The retry stops while the panel is dark and runs once on the wake. A listing under way goes on: a tap may wait for it. */
+void folderbrowser_poll_sync(int lit){
+    if(!g_fb_poll) return;
+    if(!lit && g_fb_waiting) lv_timer_pause(g_fb_poll);
+    else if(lv_timer_get_paused(g_fb_poll)){ lv_timer_ready(g_fb_poll); lv_timer_resume(g_fb_poll); }
+}
+
 static void fb_poll_cb(lv_timer_t *t){
     /* Admission alone misses a pulled card, so a visible poll also asks for a lease: a result
      * is only taken while the medium stayed local, and a card that returns needs a fresh scan. */
@@ -449,6 +633,7 @@ static void fb_poll_cb(lv_timer_t *t){
         if(g_fb_browsing) ipc_folder_cancel();
         g_fb_browsing = g_fb_stock = g_fb_slots = 0;
         folderbrowser_cancel_pending();
+        fb_mark_here();
         pthread_mutex_lock(&g_fb_mu);
         if(g_fb_requested){ g_fb_gen++; g_fb_requested = 0; }
         free(g_fb_res.ent); memset(&g_fb_res, 0, sizeof g_fb_res); g_fb_ready = 0;
@@ -459,13 +644,14 @@ static void fb_poll_cb(lv_timer_t *t){
         if(visible && !g_fb_error_shown){
             fb_fill_stop();
             free(g_ent); g_ent = NULL; g_nent = 0; g_opened = 0;
+            if(g_fb_climb) fb_park();
             fb_rebuild(); g_fb_error_shown = 1;
         }
-        g_fb_waiting = 1;
+        g_fb_waiting = 1; g_fb_tries = 0;
         lv_timer_set_period(t, 200);
         return;
     }
-    if(g_fb_waiting){ fb_scan(); return; }
+    if(g_fb_waiting){ fb_unpark(); fb_start_scan(g_fb_tries ? FB_SCAN_RETRY : FB_SCAN_NEW); return; }
     if(g_fb_browsing){ fb_stock_poll(t); return; }
     fb_result_t res = {0}; int ready = 0;
     pthread_mutex_lock(&g_fb_mu);
@@ -475,16 +661,32 @@ static void fb_poll_cb(lv_timer_t *t){
     }
     pthread_mutex_unlock(&g_fb_mu);
     if(!ready) return;
+    if(!res.cancelled){
+        sd_io_check_media();
+        if(res.media != sd_io_media_generation()){       /* another card since it was read */
+            free(res.ent);
+            fb_rescan();
+            return;
+        }
+    }
+    /* A folder the card can never read to its end shows the part that was read. */
+    if(res.failed && (!res.opened || g_fb_tries < FB_TRIES)) res.cancelled = 1;
     if (res.cancelled && g_ent) {
         free(res.ent);
         fb_finish(t);
         return;
     }
     if(res.cancelled){
-        free(res.ent); g_opened = 0; fb_rebuild(); g_fb_waiting = 1; g_fb_error_shown = 1;
-        lv_timer_set_period(t, 200);
+        free(res.ent);
+        fb_retry_scan(t);
         return;
     }
+    if(res.up){
+        fb_keep();
+        for(int i = 0; i < res.up; i++) fb_parent(g_dir);
+        memset(&g_fb_mark, 0, sizeof g_fb_mark);
+    }
+    g_fb_climb = 0;
     int same_rows = g_ent && res.opened && g_nent == res.nent && g_fb_playable == res.playable;
     for (int i = 0; same_rows && i < g_nent; ++i) {
         same_rows = g_ent[i].is_dir == res.ent[i].is_dir &&
@@ -512,11 +714,15 @@ static void fb_poll_cb(lv_timer_t *t){
     fb_finish(t);
 }
 
-static void fb_start_scan(int refresh){
+static void fb_start_scan(int mode){
+    int refresh = mode == FB_SCAN_REFRESH;
+    sd_io_check_media();    /* a new card must not first show up in the worker: sd_gen would be out of date at once */
     uint64_t sd_gen = sd_io_generation();
     uint64_t epoch = ipc_library_epoch();
     int keep_rows = refresh && g_ent && !g_fb_stock &&
                     sd_gen == g_fb_sd_gen && epoch == g_fb_library_epoch;
+    if(refresh) fb_mark_here();
+    if(mode != FB_SCAN_RETRY) g_fb_tries = 0;
     ipc_folder_cancel();
     g_fb_stock = g_fb_browsing = g_fb_slots = 0;
     g_fb_can_browse = g_fb_retry = 0;
@@ -532,13 +738,14 @@ static void fb_start_scan(int refresh){
         g_nent = 0;
         g_fb_playable = 0;
         g_play_all_row = NULL;
-        if (g_list) lv_obj_clean(g_list);
+        if (g_list && mode != FB_SCAN_RETRY) lv_obj_clean(g_list);   /* a message stays up while it is tried again */
     }
     if(g_title) theme_title_text(g_title, strcmp(g_dir, FB_ROOT) == 0 ? tr("Files") : fb_basename(g_dir));
     pthread_mutex_lock(&g_fb_mu);
     g_fb_gen++;
     free(g_fb_res.ent); memset(&g_fb_res, 0, sizeof g_fb_res); g_fb_ready = 0;
     snprintf(g_fb_path, sizeof g_fb_path, "%s", g_dir);
+    g_fb_req_climb = g_fb_climb;
     g_fb_requested = 1;
     int start = !g_fb_running;
     if(start) g_fb_running = 1;
@@ -554,16 +761,21 @@ static void fb_start_scan(int refresh){
             pthread_mutex_lock(&g_fb_mu);
             g_fb_running = 0; g_fb_requested = 0;
             pthread_mutex_unlock(&g_fb_mu);
-            if (!keep_rows) {
-                g_opened = 0;
-                fb_rebuild();
+            if(!keep_rows){
+                fb_retry_scan(g_fb_poll);
+                return;
             }
             lv_timer_del(g_fb_poll); g_fb_poll = NULL;
         }
     }
 }
 static void fb_scan(void){
-    fb_start_scan(0);
+    fb_start_scan(FB_SCAN_NEW);
+}
+/* List g_dir again and keep the user's position in it. */
+static void fb_rescan(void){
+    fb_mark_here();
+    fb_scan();
 }
 static const char *fb_basename(const char *p){
     const char *s = strrchr(p, '/');
@@ -657,12 +869,16 @@ static void fb_rebuild(void){
         return;
     }
 
-    int header = g_fb_playable && fw_os_ver() == 257;
+    int header = g_fb_playable && fw_folder_play_all_supported();
     if (header) fb_add_play_all();
+    g_fb_rows_y = header * FB_ROW_PITCH;
     lv_obj_scroll_to_y(g_list,0,LV_ANIM_OFF);
     if(!row_pool_start(&g_rows,g_list,g_nent,FB_ROW_H,FB_ROW_GAP,
-                       header * (FB_ROW_H + FB_ROW_GAP),11,header,0,1,fb_bind))
+                       g_fb_rows_y,11,header,0,1,fb_bind))
         ui_toast("Out of memory");
+    int y = fb_mark_y();
+    if(y) lv_obj_scroll_to_y(g_list,y,LV_ANIM_OFF);   /* bounded by the list's end */
+    g_fb_home_y = g_fb_mark_y = lv_obj_get_scroll_y(g_list);
 }
 
 static void fb_descend(const char *name){
@@ -670,20 +886,22 @@ static void fb_descend(const char *name){
     int n = snprintf(next, sizeof next, "%s/%s", g_dir, name);
     if(n <= 0 || n >= (int)sizeof next){ ui_toast("Path too long"); return; }
     snprintf(g_dir, sizeof g_dir, "%s", next);
+    g_fb_want.path[0] = 0;
+    memset(&g_fb_mark, 0, sizeof g_fb_mark);
+    g_fb_climb = 0;
     fb_scan();
 }
 
-/* Go up one level. At the SD root, leave the screen (the header chevron is the
+/* Go up one level, to the folder just left (mid-list). At the SD root, leave the screen (the header chevron is the
  * screen's back affordance there). We only ever descend from FB_ROOT, so the
  * parent is always a valid ancestor >= FB_ROOT. */
 static void fb_ascend(void){
     if(strcmp(g_dir, FB_ROOT) == 0){ screen_back(); return; }
-    char *slash = strrchr(g_dir, '/');
-    if(!slash || slash == g_dir || (size_t)(slash - g_dir) < strlen(FB_ROOT)){
-        snprintf(g_dir, sizeof g_dir, "%s", FB_ROOT);
-    } else {
-        *slash = 0;
-    }
+    g_fb_want.path[0] = 0;
+    g_fb_mark = (fb_mark_t){.off = -(FB_LIST_H - FB_ROW_H) / 2};
+    snprintf(g_fb_mark.name, sizeof g_fb_mark.name, "%s", fb_basename(g_dir));
+    fb_parent(g_dir);
+    g_fb_climb = 1;
     fb_scan();
 }
 
@@ -695,9 +913,10 @@ static int fb_slots_current(void){
 static void fb_wait_play(const fb_entry_t *entry, int refresh){
     char name[FB_NAMELEN];
     memcpy(name, entry->name, sizeof name);
-    if (refresh) fb_scan();
+    if (refresh) fb_rescan();
     if (!g_fb_poll) {
-        ui_toast("Folder queue unavailable - try again");
+        if (fw_folder_play_all_held()) ui_toast("Folder Play All is not available on this firmware");   /* held: no retry is armed, so promise none */
+        else ui_toast("Folder queue unavailable - try again");
         return;
     }
     memcpy(g_fb_pending.name, name, sizeof name);
@@ -713,7 +932,7 @@ static void fb_play_entry(const fb_entry_t *entry, int retry){
     if(entry->backing.id < 0){
         int id = mdb_song_id_by_path(full);
         if(id <= 0){
-            if(id == 0 && !g_fb_poll) fb_start_scan(1);
+            if(id == 0 && !g_fb_poll) fb_start_scan(FB_SCAN_REFRESH);
             ui_toast("Library busy - try again");
             return;
         }
@@ -738,15 +957,16 @@ static void fb_play_entry(const fb_entry_t *entry, int retry){
         }
     }
 
-    int version = fw_os_ver();
-    g_fb_retry = g_fb_can_browse && (version == 228 || version == 240 || version == 257);
+    g_fb_retry = g_fb_can_browse && fw_folder_list_supported();
     int started = entry->backing.id > 0
         ? ui_play_backing_track(full, &entry->backing, g_fb_library_epoch)
         : ui_play_song_by_path(full);
     if(started){
         screen_show(SCR_NOWPLAYING);
-        if(playback_source() == PB_SRC_LOCAL && entry->backing.id <= 0)
-            ui_toast("Folder queue unavailable - try again");
+        if(playback_source() == PB_SRC_LOCAL && entry->backing.id <= 0){
+            if(fw_folder_play_all_held()) ui_toast("Folder Play All is not available on this firmware");   /* held: no retry is armed, so promise none */
+            else ui_toast("Folder queue unavailable - try again");
+        }
     }
 }
 
@@ -809,7 +1029,7 @@ static void fb_send_play(const fb_entry_t *entry, int retry){
     if(!fb_play_context_current(&ctx)){
         if(!retry) g_fb_retry = g_fb_can_browse;
         sd_io_end();
-        if(sd_io_generation() != ctx.media) fb_scan();
+        if(sd_io_generation() != ctx.media) fb_rescan();
         ui_toast("Library busy - try again");
         return;
     }
@@ -861,7 +1081,7 @@ void folderbrowser_create(lv_obj_t *root){
     g_list = lv_obj_create(root);
     lv_obj_remove_style_all(g_list);
     lv_obj_set_pos(g_list, 41, 72);   /* its 268 px rows (5 px in) land centred on the screen */
-    lv_obj_set_size(g_list, 290, 272);
+    lv_obj_set_size(g_list, 290, FB_LIST_H);
     lv_obj_set_style_pad_bottom(g_list, 44, 0);   /* last row scrolls clear of the round bottom bezel */
     lv_obj_set_style_bg_opa(g_list, LV_OPA_TRANSP, 0);
     lv_obj_set_flex_flow(g_list, LV_FLEX_FLOW_COLUMN);
@@ -875,7 +1095,47 @@ void folderbrowser_create(lv_obj_t *root){
 }
 
 void folderbrowser_open(void){
-    snprintf(g_dir, sizeof g_dir, "%s", FB_ROOT);   /* always (re)enter at the SD root */
+    if(!g_fb_loaded){
+        g_fb_loaded = 1;
+        fb_place_t place;
+        if(fb_place_read(&place)){
+            strcpy(g_dir, place.path);
+            g_fb_mark = place.mark;
+            pthread_mutex_lock(&g_fb_mu);
+            g_fb_saved = place;
+            pthread_mutex_unlock(&g_fb_mu);
+        }
+    }
+    fb_mark_here();
+    fb_unpark();
+    g_fb_climb = 1;
     fb_scan();
     screen_show(SCR_FOLDER);
+}
+
+/* The screen is left or the panel goes dark: hand a changed place to the worker, so no flash write runs here. */
+void folderbrowser_save(void){
+    if(!g_fb_loaded) return;
+    fb_mark_here();
+    int wanted = g_fb_want.path[0] != 0;
+    const char *dir = wanted ? g_fb_want.path : g_dir;
+    const fb_mark_t *mark = wanted ? &g_fb_want.mark : &g_fb_mark;
+    pthread_mutex_lock(&g_fb_mu);
+    if(strcmp(g_fb_saved.path, dir) || strcmp(g_fb_saved.mark.name, mark->name) ||
+       g_fb_saved.mark.index != mark->index || g_fb_saved.mark.off != mark->off){
+        strcpy(g_fb_saved.path, dir);
+        g_fb_saved.mark = *mark;
+        g_fb_save_due = 1;
+    }
+    int start = g_fb_save_due && !g_fb_running;   /* also one left due by a thread that did not start */
+    if(start) g_fb_running = 1;
+    pthread_mutex_unlock(&g_fb_mu);
+    pthread_t th;
+    if(!start) return;
+    if(pthread_create(&th, NULL, fb_worker, NULL) == 0) pthread_detach(th);
+    else {
+        pthread_mutex_lock(&g_fb_mu);
+        g_fb_running = 0;                   /* still due: the next worker, or the next call here, writes it */
+        pthread_mutex_unlock(&g_fb_mu);
+    }
 }

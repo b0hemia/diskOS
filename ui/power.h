@@ -18,6 +18,12 @@
 #include <limits.h>
 #include <stdint.h>
 
+/* Stock player's "resumed at boot" marker: left behind, the next boot treats it as a crash and drops MEMORY_PLAY. */
+#ifndef POWER_RESUME_FLAG
+#define POWER_RESUME_DIR  "/usr/data/fiio"
+#define POWER_RESUME_FLAG POWER_RESUME_DIR "/memory_playing_flag"
+#endif
+
 /* ---- option tables and frames (pure) ---- */
 #define POWER_IDLE_N 7
 int  power_idle_secs(int idx);                      /* option index -> seconds (0 = off), -1 if out of range */
@@ -212,7 +218,8 @@ int  power_shutdown_request_with(const power_ops_t *o, int screen_lit);
  * per player generation with the real SD quiesce, `sync` child and beam end. Never on aa03 value 0002 (charge-off mode, ipc.h). */
 void power_poll_player_poweroff(void);
 int  power_shutdown_announced_with(const power_ops_t *o, int screen_lit, unsigned gen);   /* + the closing animation when it started */
-int  power_key_ui_supported(void);   /* V2.57, or V2.40 with POWER_KEY_UI_ON_V240: the charge-off dialog and the lit shutdown */
+int  power_key_ui_supported(void);   /* V2.57, or V2.40 with POWER_KEY_UI_ON_V240: charge-off mode and its dialog */
+int  power_off_lit_supported(void);  /* the same firmware and V2.73: a dark panel is lit for the player's own power-off */
 /* Main loop, every pass, right after power_poll_player_poweroff and before input, the sleep timer and power_tick: enter
  * charge-off mode on a new aa03 0002 (dialog, idle hold, queued beam starts and Return to Disc dropped, beams end, the card
  * per the switch), leave it when the player restarts. A generation the power-off poll has not processed yet waits for the

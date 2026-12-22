@@ -18,7 +18,7 @@ from host_test_support import function
 source = (app / "main.c").read_text()
 source = source[source.index("/* SD operations share"):source.index("static int book_session_active(void);")]
 a = source.index("static int storage_player_guarded(void){")
-b = source.index("static int source_send(", a)
+b = source.index("/* V2.73: one stock 06d5 work-mode command", a)
 source = source[:a] + "static int storage_player_guarded(void){ return test_guarded; }\n" + source[b:]
 source = source.replace("static int rmguard_dir_ok(const char *dir);", "")
 # Receiver entry is not a storage-test subject. Keep the storage functions real,
@@ -32,7 +32,10 @@ static int receiver_switch(receiver_source target){
     assert(0 && "storage tests must not enter a receiver session");
     return -1;
 }
-''' + source[b:]
+''' + source[b:] + "\nstatic void (*const wm_keep)(void) __attribute__((unused)) = wm_tick;   /* the main loop owns wm_tick, not storage_tick */\n" \
+    "int ipc_send_automatic(const char *f, unsigned g){ (void)f; (void)g; assert(0 && \"storage tests send no receiver switch\"); return -1; }\n" \
+    "void ipc_workmode_expect(int v, unsigned g, unsigned n){ (void)v; (void)g; (void)n; }\n" \
+    "static void *const rx_wm_keep[] __attribute__((unused)) = { (void *)receiver_wm_send, (void *)receiver_wm_acked, (void *)receiver_wm_done };   /* used by the receiver entry block cut out above */\n"
 
 def run_harness(exe, timeout):
     """Run a compiled harness; its LAST stdout line must be HARNESS COMPLETE, so an early return 0 fails."""
@@ -85,6 +88,16 @@ static void art_cancel(void){}
 void modes_output_reset(void){}   /* output routing is not under test here */
 void ipc_sd_close_hold(int on){ (void)on; }
 static int fw_os_ver(void){ return 257; }   /* source_send() refuses unverified firmware */
+static int fw_source_switchable(void){ return 1; }
+int ipc_workmode_replies(int v, unsigned g, unsigned *c){ (void)v; (void)g; *c = 0; return 0; }   /* 06d5 acks: V2.73 only, not under test */
+int ipc_spdif_report(unsigned *g, unsigned *q){ (void)g; (void)q; return -1; }
+void modes_output_observe(int s, unsigned gen){ (void)s; (void)gen; }
+int ipc_confirmed_snapshot(unsigned *g){ *g = 1; return 1; }
+int ipc_send_cmd_for_generation(const char *f, unsigned g){ (void)f; (void)g; return 0; }
+int ipc_output_bt(void){ return 0; }
+static char g_route_mac[32];
+static void route_loss_reset(void){}
+static void route_state_remove(void){}
 static void route_loss_invalidate_seek(void){}
 void bt_boot_off_cancel(void){}   /* No boot-Off observer in the storage slice. */
 int modes_output_busy(void){ return 0; }

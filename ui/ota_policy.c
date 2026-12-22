@@ -14,29 +14,46 @@ static int boot_valid(const char b[37]){
     }
     return b[36] == 0;
 }
-static int record_valid(const ota_policy_record_t *r, uint64_t *seconds){
-    if(r->state[0] != '1' || (r->state[1] != 'F' && r->state[1] != 'R') ||
-       r->state[2] || !boot_valid(r->boot)) return 0;
+#define DAY_S       86400u
+#define BOOT_QUIET_S  300u          /* no automatic lookup this early in a boot */
+#define UNDATED_S    3600u          /* uptime a new boot needs when the calendar cannot tell */
+#define CLOCK_SET_S 1704067200u     /* 2024: an earlier calendar clock is not set (as main.c ui_clock_text_ago) */
+#define ELAPSED_MAX 999999999u      /* what the record's two number fields hold */
+#define WALL_MAX    UINT32_MAX       /* 2106 */
+static int number(const char *s, size_t cap, uint64_t *out){
     uint64_t n = 0;
-    for(size_t i = 0; i < sizeof r->elapsed; i++){
-        unsigned char c = r->elapsed[i];
-        if(!c){ if(!i) return 0; *seconds = n; return 1; }
-        if(c < '0' || c > '9' || (i && r->elapsed[0] == '0') ||
-           n > (UINT64_MAX - (c - '0')) / 10) return 0;
+    for(size_t i = 0; i < cap; i++){
+        unsigned char c = s[i];
+        if(!c){ if(!i) return 0; *out = n; return 1; }
+        if(c < '0' || c > '9' || (i && s[0] == '0')) return 0;
         n = n * 10 + (c - '0');
     }
     return 0;
+}
+static int record_valid(const ota_policy_record_t *r, uint64_t *seconds, uint64_t *wall){
+    *wall = 0;
+    return r->state[0] == '1' && (r->state[1] == 'F' || r->state[1] == 'R') &&
+        !r->state[2] && boot_valid(r->boot) &&
+        number(r->elapsed, sizeof r->elapsed, seconds) &&
+        (!r->wall[0] || number(r->wall, sizeof r->wall, wall));
 }
 static int usable(ota_policy_t *p){
     return p && !p->blocked && p->io.load && p->io.save && p->io.clock;
 }
 static int snapshot(ota_policy_t *p, ota_policy_record_t *r, uint64_t *now){
     memset(r, 0, sizeof *r);
-    return p->io.clock(p->io.ctx, r->boot, now) == 0 && boot_valid(r->boot);
+    return p->io.clock(p->io.ctx, r->boot, now) == 0 && boot_valid(r->boot) && *now <= ELAPSED_MAX;
 }
-static int persist(ota_policy_t *p, ota_policy_record_t *r, uint64_t now, char state){
+/* Calendar time, or 0 while the clock is not set or cannot be read. */
+static uint64_t calendar(ota_policy_t *p){
+    uint64_t t;
+    if(!p->io.wall || p->io.wall(p->io.ctx, &t) != 0 || t < CLOCK_SET_S || t > WALL_MAX) return 0;
+    return t;
+}
+static int persist(ota_policy_t *p, ota_policy_record_t *r, uint64_t now, uint64_t wall, char state){
     r->state[0] = '1'; r->state[1] = state; r->state[2] = 0;
-    snprintf(r->elapsed, sizeof r->elapsed, "%" PRIu64, now);
+    snprintf(r->elapsed, sizeof r->elapsed, "%u", (unsigned)now);
+    if(wall) snprintf(r->wall, sizeof r->wall, "%" PRIu32, (uint32_t)wall);
     if(p->io.save(p->io.ctx, r) != 0){ p->blocked = 1; return 0; }
     return 1;
 }
@@ -47,24 +64,37 @@ void ota_policy_init(ota_policy_t *p, const ota_policy_io_t *io){
 int ota_policy_enable(ota_policy_t *p){
     if(!usable(p)) return 0;
     ota_policy_record_t old = {0}, next;
-    uint64_t now, since;
+    uint64_t now, since, last;
     int rc = p->io.load(p->io.ctx, &old);
-    if(rc == 1) return record_valid(&old, &since);
+    if(rc == 1) return record_valid(&old, &since, &last);
     if(rc != 0 || !snapshot(p, &next, &now)) return 0;
-    return persist(p, &next, now, 'F');
+    return persist(p, &next, now, 0, 'F');
+}
+/* The saved record belongs to an earlier boot. With no attempt yet, or an undated one (saved by 1.3.0, or while the
+ * clock was not set), a set clock allows one check at once, which starts dating. After a dated attempt the calendar
+ * decides only if it puts that attempt before this boot began (1 s for rounding): a clock that is not set, went back,
+ * or restarts from a saved time does not. Then uptime alone decides, which a wrong clock cannot shorten and which
+ * later restarts do not add up. */
+static int new_boot_due(uint64_t last, uint64_t wall, uint64_t up, int attempted){
+    if(up >= DAY_S) return 1;
+    if((!attempted || !last) && wall) return 1;
+    if(last && wall >= last && wall - last + 1 >= up) return wall - last >= DAY_S;
+    return up >= UNDATED_S;
 }
 static int reserve(ota_policy_t *p, int enabled, int manual){
     if(!enabled || !usable(p)) return 0;
     ota_policy_record_t old = {0}, next;
-    uint64_t now, since;
-    if(p->io.load(p->io.ctx, &old) != 1 || !record_valid(&old, &since) ||
+    uint64_t now, since, last;
+    if(p->io.load(p->io.ctx, &old) != 1 || !record_valid(&old, &since, &last) ||
        !snapshot(p, &next, &now)) return 0;
+    uint64_t wall = calendar(p);
     if(!manual){
+        if(now < BOOT_QUIET_S) return 0;
         if(!strcmp(old.boot, next.boot)){
-            if(now < since || (old.state[1] == 'R' && now - since < 86400)) return 0;
-        } else if(now < 86400) return 0;
+            if(now < since || (old.state[1] == 'R' && now - since < DAY_S)) return 0;
+        } else if(!new_boot_due(last, wall, now, old.state[1] == 'R')) return 0;
     }
-    return persist(p, &next, now, 'R');
+    return persist(p, &next, now, wall, 'R');
 }
 int ota_policy_reserve(ota_policy_t *p, int enabled){ return reserve(p, enabled, 0); }
 int ota_policy_note_manual(ota_policy_t *p, int enabled){ return reserve(p, enabled, 1); }
@@ -90,15 +120,15 @@ static int device_load(void *ctx, ota_policy_record_t *out){
     size_t n = fread(&r, 1, sizeof r, f);
     int extra = fgetc(f), bad = ferror(f);
     if(fclose(f) != 0) bad = 1;
-    uint64_t seconds;
-    if(bad || n != sizeof r || extra != EOF || !record_valid(&r, &seconds)) return -1;
+    uint64_t seconds, wall;
+    if(bad || n != sizeof r || extra != EOF || !record_valid(&r, &seconds, &wall)) return -1;
     *out = r;
     return 1;
 }
 static int device_save(void *ctx, const ota_policy_record_t *r){
     (void)ctx;
-    uint64_t seconds;
-    if(!record_valid(r, &seconds)) return -1;
+    uint64_t seconds, wall;
+    if(!record_valid(r, &seconds, &wall)) return -1;
     FILE *f = fopen(POLICY_PATH ".tmp", "wb");
     if(!f) return -1;
     int ok = fwrite(r, 1, sizeof *r, f) == sizeof *r;
@@ -131,6 +161,14 @@ static int device_clock(void *ctx, char boot[37], uint64_t *seconds){
     memcpy(boot, b, 37); *seconds = (uint64_t)t.tv_sec;
     return 0;
 }
+/* Loaded from the RTC at startup (main.c hwclock -s), later corrected by the player's ntpd or by hand. */
+static int device_wall(void *ctx, uint64_t *seconds){
+    (void)ctx;
+    struct timespec t;
+    if(clock_gettime(CLOCK_REALTIME, &t) != 0 || t.tv_sec < 0) return -1;
+    *seconds = (uint64_t)t.tv_sec;
+    return 0;
+}
 ota_policy_io_t ota_policy_device_io(void){
-    return (ota_policy_io_t){NULL, device_load, device_save, device_clock};
+    return (ota_policy_io_t){NULL, device_load, device_save, device_clock, device_wall};
 }

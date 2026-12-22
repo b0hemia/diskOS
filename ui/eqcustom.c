@@ -45,7 +45,8 @@ static int g_peq_pending, g_peq_slot, g_drag_slot = -1;
 static unsigned g_peq_gen;
 static uint32_t g_peq_started;
 static void peq_poll(lv_timer_t *t);
-static int g_peq_flat;   /* the pending edit is Flat: 0675 zeroes gains and master; the Disc keeps each band's Q */
+static int g_peq_flat;   /* the pending edit is Flat: 0675 zeroes gains and master. Never check Q: the player sets 0.71 in memory (P257@0x45ee30,
+                          * P273@0x46f720) but the row saved on a V2.57 Disc read back 0.7 (2026-10-26) */
 
 /* U257@4717bc..4717d4 -> 48b680; 41a4e8 serializes a one-element array,
  * 48b700..48b724 formats tag + length + count(1) + JSON. P257@4ef774 ->

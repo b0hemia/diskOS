@@ -1123,7 +1123,7 @@ int ui_receiver_exit_needs_confirm(void){
     if(!receiver_available()) return 0;
     if(e.valid && e.mode == 10) return 1;
     if(!g_rxsw.owned || g_rxsw.target != RECEIVER_SOURCE_AIRPLAY ||
-       g_rxsw.step < 2) return 0;
+       g_rxsw.step < (fw_receiver_one_step() ? 1 : 2)) return 0;   /* the source frame is out */
     /* A queued AirPlay start remains possible until fresh evidence says
      * otherwise. Pending/failed UI state alone proves no departure. */
     return !e.valid || e.mode < 0 ||
@@ -1132,6 +1132,10 @@ int ui_receiver_exit_needs_confirm(void){
 }
 
 static int play_recent(void);
+/* V2.73 receiver entry/return: the Audio Source 06d5 send and ack accounting (defined with wm_*). */
+static int receiver_wm_send(int w, unsigned gen);
+static int receiver_wm_acked(int w, unsigned gen);
+static void receiver_wm_done(void);
 static const char *receiver_blocked(receiver_source target){
     unsigned gen;
     if(!receiver_available()) return N_("Not available on this firmware");
@@ -1146,7 +1150,8 @@ static const char *receiver_blocked(receiver_source target){
     if(modes_output_busy() || play_recent()) return N_("Player is busy - try again");
     int actual = ui_detect_source_mode(); /* USB can survive a UI-only restart. */
     if(g_source_mode == 1 || g_source_mode == 3 || actual == 1 || actual == 3) return N_("Return to Local first");
-    if(g_route_mac[0] || modes_output_route() != OUT_INTERNAL) return N_("Switch to Internal DAC first");
+    if(g_route_mac[0] || modes_output_route() != OUT_INTERNAL ||
+       (fw_receiver_one_step() && ipc_output_bt() == 1)) return N_("Switch to Internal DAC first");
     if(target == RECEIVER_SOURCE_AIRPLAY && wifi_connectivity() != 1) return N_("Connect to Wi-Fi first (Settings > Network)");
     return NULL;
 }
@@ -1167,9 +1172,11 @@ static void receiver_recover(void){
 static int receiver_switch(receiver_source target){
     if(g_rxsw.active){ ui_toast("Switching..."); return -1; }
     if(g_rxsw.owned && target != RECEIVER_SOURCE_LOCAL){ ui_toast("Return to Local first"); return -1; }
+    if(fw_receiver_one_step() && ui_source_switch_pending()){ ui_toast("Switching..."); return -1; }   /* an Audio Source 06d5 is waiting for its ack */
     const char *why = receiver_blocked(target);
     if(why){ ui_toast(why); return -1; }
     if(!receiver_expect(target)) return -1;
+    if(fw_receiver_one_step()) receiver_wm_done();   /* a timed-out Audio Source request may not publish its source any more; its ack stays counted */
     bt_boot_off_cancel();
     receiver_snapshot r; receiver_get_snapshot(&r);
     g_rxsw.owned = g_rxsw.active = 1; g_rxsw.failed = g_rxsw.step = 0;
@@ -1199,9 +1206,14 @@ static void receiver_entry_tick(void){
     }
     if(lv_tick_elaps(g_rxsw.started) >= 6000 || r.generation != g_rxsw.gen ||
        r.phase == RECEIVER_UNCERTAIN){ receiver_recover(); return; }
-    int count = g_rxsw.target == RECEIVER_SOURCE_AIRPLAY ? 2 : 3;
+    int one_step = fw_receiver_one_step();
+    int wv = g_rxsw.target == RECEIVER_SOURCE_AIRPLAY ? 5 : 0;   /* 06d5 work mode: 5 AirPlay, 0 Local */
+    int count = one_step ? 1 : g_rxsw.target == RECEIVER_SOURCE_AIRPLAY ? 2 : 3;
     if(g_rxsw.step == count){
-        if(r.phase == RECEIVER_SELECTED && r.source == g_rxsw.target){
+        /* One step: the a6d5 ack is needed, and ipc.c takes it as the source report too (a607 comes only on a change). */
+        if(r.phase == RECEIVER_SELECTED && r.source == g_rxsw.target &&
+           (!one_step || receiver_wm_acked(wv, g_rxsw.gen))){
+            if(one_step) receiver_wm_done();
             g_rxsw.active = 0;
             if(r.source == RECEIVER_SOURCE_LOCAL){
                 g_source_mode = 0; g_playing = 0; g_rxsw.owned = 0;
@@ -1224,6 +1236,16 @@ static void receiver_entry_tick(void){
                                     modes_receiver_quiet(), receiver_local_teardown, NULL);
         if(drained < 0){ receiver_recover(); return; }
         if(!drained) return;
+    }
+    if(one_step){
+        ipc_source_evidence before;
+        ipc_source_snapshot(&before);
+        int rc = receiver_wm_send(wv, r.generation);
+        if(rc == IPC_SEND_DEFERRED) return;
+        if(rc != 0){ receiver_recover(); return; }
+        if(g_rxsw.target == RECEIVER_SOURCE_AIRPLAY) g_rxsw.sent_sequence = before.sequence;
+        g_rxsw.step = 1;
+        return;
     }
     static const char *entry[] = { "0666000C0006", "0657000C000A" };
     static const char *local[] = { "0666000C0006", "0642000C0000", "0657000C0008" };
@@ -1280,9 +1302,11 @@ int sd_write_begin(void){
     return 1;
 }
 void sd_write_end(void){ atomic_fetch_sub(&g_sd_writers, 1); }
-int ui_source_switch_failed(void){ return g_sd_phase == SD_UNKNOWN || g_sd_hold || g_rxsw.failed; }
+/* V2.73 06d5 wait: see wm_prepare / wm_tick */
+static struct { int want, mode, resume, active, failed, sent_ok, last; unsigned gen, need, sent[7], sent_gen, spdif_seq; uint32_t deadline; } g_wm;
+int ui_source_switch_failed(void){ return g_sd_phase == SD_UNKNOWN || g_sd_hold || g_rxsw.failed || g_wm.failed; }
 int ui_source_switch_pending(void){
-    return g_rxsw.active || g_sd_phase == SD_DRAIN || g_sd_phase == SD_WAIT_HOST || g_sd_phase == SD_WAIT_LOCAL;
+    return g_rxsw.active || g_wm.active || g_sd_phase == SD_DRAIN || g_sd_phase == SD_WAIT_HOST || g_sd_phase == SD_WAIT_LOCAL;
 }
 /* State is recorded BEFORE sending a request, so a UI restart cannot forget a
  * queued export. E/H/R distinguish an unobserved export from a confirmed one. */
@@ -1325,14 +1349,97 @@ static int storage_player_guarded(void){
     closedir(d);
     return found > 0 && ok;
 }
-/* V2.73 held (refused here and at the three matching gates): stock's 06d5 defers the mode apply to the end of its
- * sequence, standalone 0657 runs a state helper first, 0666 changes the DSD/ISO open-mode (IPC.md:83, :84, :116). */
+/* V2.73: one stock 06d5 work-mode command per source change (IPC.md:116, P273@0x5342b8; table P273@0x72d318). It runs
+ * the 0666 6 pre-stop, the 0642 core and 0657 itself, so no legacy frame is sent. Values: 0 Local, 1 UAC, 3 BT sink,
+ * 4 USB storage (0642 1 + 0657 8); the player acks with a6d5 <value> (UAC: only once a USB host is ready). */
+static int source_wm_value(int mode){
+    static const signed char t[4] = { 0, 1, 3, 4 };
+    return mode >= 0 && mode < 4 ? t[mode] : -1;
+}
+/* Each accepted request starts clean: no wait, no old failure. */
+static void wm_clear(void){ g_wm.active = g_wm.failed = g_wm.resume = 0; g_wm.want = -1; }
+/* Never forgive a missing reply. Count even the untracked Storage return.
+ * A later request with debt needs all replies or independent source evidence. */
+static int wm_prepare(int w, unsigned gen){
+    unsigned n;
+    if(w == 3 && (access("/tmp/bt_disabling", F_OK) == 0 || access("/tmp/bt_enabling", F_OK) == 0)) return 0;
+    if(!ipc_workmode_replies(w, gen, &n)) return 0;
+    if(g_wm.failed && g_wm.gen == gen && g_wm.want == w && n < g_wm.need){
+        if(w == 0) ipc_send_cmd_for_generation("02020008", gen);
+        return 0;
+    }
+    if(!g_wm.sent_ok || g_wm.sent_gen != gen) memset(g_wm.sent, 0, sizeof g_wm.sent);
+    if(g_wm.sent[w] < n) g_wm.sent[w] = n;
+    return 1;
+}
+static void wm_sent(int w, unsigned gen){
+    wm_clear();
+    g_wm.sent_ok = 1; g_wm.sent_gen = gen; g_wm.last = w;
+    if(w == 1 || w == 4) return;   /* gadget owns settlement */
+    g_wm.want = w; g_wm.gen = gen; g_wm.need = ++g_wm.sent[w];
+}
+/* The player reported SPDIF on/off after a source change (V2.73 a824): mirror it, never a guess. */
+static void wm_spdif(void){
+    unsigned gen, seq;
+    int v = g_wm.sent_ok ? ipc_spdif_report(&gen, &seq) : -1;
+    if(v < 0 || seq == g_wm.spdif_seq || gen != g_wm.sent_gen || modes_output_busy()) return;
+    modes_output_observe(v, gen);
+    g_wm.spdif_seq = seq;
+}
+static void wm_fail(void){
+    g_wm.active = 0; g_wm.failed = 1; g_wm.resume = 0; g_source_mode = -1;   /* no Local selection on an unconfirmed switch */
+    ui_toast("Couldn't switch mode");
+}
+/* Only a timely acknowledgement may resume playback. A fresh mode
+ * observation can recover the selection after failure, never pay down debt. */
+static void wm_tick(void){
+    wm_spdif();
+    if(g_wm.want < 0 || (!g_wm.active && !g_wm.failed)) return;
+    unsigned n = 0;
+    int state = ipc_workmode_replies(g_wm.want, g_wm.gen, &n);
+    if(!state){
+        if(g_wm.active) wm_fail();
+        g_wm.want = -1;
+        return;
+    }
+    int expired = g_wm.failed || (int32_t)(lv_tick_get() - g_wm.deadline) >= 0;
+    if(expired) g_wm.resume = 0;
+    if(n < g_wm.need && !(expired && state == 2)){
+        if(expired && g_wm.active){
+            wm_fail();
+            if(g_wm.want == 0) ipc_send_cmd_for_generation("02020008", g_wm.gen);
+        }
+        return;
+    }
+    if(g_source_mode == -1) g_source_mode = g_wm.mode;
+    if(g_wm.mode == 0 && g_wm.resume){
+        unsigned gen, seq;
+        if(ipc_spdif_report(&gen, &seq) == 0 && gen == g_wm.gen && seq == g_wm.spdif_seq)
+            ipc_send_cmd_for_generation("0201000C0000", gen);
+    }
+    wm_clear();
+}
 static int source_send(int mode){
     int v = fw_os_ver();
 #ifdef DISKOS_TEST_OUTPUTS
     if(mode < 0 || mode > 3) return -1;
 #endif
-    if(v != 209 && v != 228 && v != 240 && v != 257) return -1;
+    if(!fw_source_switchable()) return -1;
+    if(v == 273){
+        int w = source_wm_value(mode);
+        unsigned gen;
+        char f[16];
+        if(w < 0 || !ipc_confirmed_snapshot(&gen)) return -1;
+        if(mode != 0 && g_route_mac[0]) return -1;
+        if(!wm_prepare(w, gen)) return -1;
+        route_loss_invalidate_seek();
+        snprintf(f, sizeof f, "06d5000C%04X", (unsigned)w & 0xFFFFu);
+        if(ipc_send_cmd_for_generation(f, gen) != 0) return -1;
+        if(mode != 0) bt_boot_off_cancel();
+        wm_sent(w, gen);
+        if(g_route_mac[0]){ route_loss_reset(); g_route_mac[0] = 0; route_state_remove(); }   /* the headphone route is gone */
+        return 0;   /* output mirrors follow the player's a824 (wm_spdif), not an assumed internal route */
+    }
     if(mode != 0) bt_boot_off_cancel();
     route_loss_invalidate_seek();
     if(ipc_send_cmd("0666000C0006") < 0) return -1;
@@ -1355,6 +1462,37 @@ static int source_send(int mode){
     }
     return -1;
 }
+/* The receiver's 06d5 (V2.73): same frame, debt check and ack count as source_send, but no g_wm wait state: the receiver
+ * tick owns the wait and also needs the source report. Returns 0 sent, IPC_SEND_DEFERRED to retry, else -1/refused. */
+static int g_rx_wm_owed;   /* the request just sent follows a lost ack of an earlier 06d5 with the same value */
+static int receiver_wm_send(int w, unsigned gen){
+    char f[16];
+    unsigned n = 0;
+    if(!wm_prepare(w, gen) || !ipc_workmode_replies(w, gen, &n)) return -1;
+    route_loss_invalidate_seek();
+    snprintf(f, sizeof f, "06d5000C%04X", (unsigned)w & 0xFFFFu);
+    /* A repeat of the last 06d5 (Return to Local after a lost ack): replies come in request order and either one means the same
+     * source, so the next ack settles it. After any other value an old ack proves nothing: every reply is needed. */
+    unsigned need = g_wm.sent_ok && g_wm.sent_gen == gen && g_wm.last == w ? n + 1 : g_wm.sent[w] + 1;
+    ipc_workmode_expect(w, gen, need);
+    int rc = ipc_send_automatic(f, gen);
+    if(rc == 0){ g_rx_wm_owed = g_wm.sent[w] > n; wm_sent(w, gen); g_wm.need = need; }
+    return rc;
+}
+/* Acked, or (only when an earlier ack was lost) the player's mode report that arrived after THIS send: ipc.c state 2.
+ * Without that debt the ack stays required; an old late ack never reaches need, so it cannot stand in for this one. */
+static int receiver_wm_acked(int w, unsigned gen){
+    unsigned n = 0;
+    if(g_wm.want != w || g_wm.gen != gen) return 0;
+    int st = ipc_workmode_replies(w, gen, &n);
+    return st && (n >= g_wm.need || (st == 2 && g_rx_wm_owed));
+}
+static void receiver_wm_done(void){ wm_clear(); }
+static int source_send_tracked(int mode){
+    if(source_send(mode) < 0) return -1;
+    if(fw_os_ver() == 273 && g_wm.want >= 0){ g_wm.active = 1; g_wm.mode = mode; g_wm.deadline = lv_tick_get() + 5000; }
+    return 0;
+}
 static void storage_unknown(const char *why){
     sd_io_hold(); atomic_store(&g_sd_writable, 0); g_sd_phase = SD_UNKNOWN;
     fprintf(stderr, "storage: %s; SD access remains held\n", why); fflush(stderr);
@@ -1375,8 +1513,7 @@ int ui_set_source_mode(int mode){
     }
     if(mode < 0 || mode > 3) return -1;
     if(atomic_load(&g_sd_quiesce)) return -1;
-    int v = fw_os_ver();
-    if(v != 209 && v != 228 && v != 240 && v != 257){   /* V2.73 held: see fwcaps.c */
+    if(!fw_source_switchable()){
         ui_toast("Source switching unavailable on this firmware"); return -1;
     }
     if(ui_source_switch_pending()){ ui_toast("Storage is switching"); return -1; }
@@ -1384,6 +1521,15 @@ int ui_set_source_mode(int mode){
     /* Every source change drives the player (and USB/card ownership with it), so none may happen before this
      * boot's launch verdict has qualified the player - a PENDING or negative verdict refuses it too. */
     if(atomic_load(&g_launch_verdict) != 1){ ui_toast("SD access is not ready yet"); return -1; }
+    if(fw_os_ver() == 273){
+        if(mode && (g_route_mac[0] || ipc_output_bt() == 1)){
+            ui_toast("Bluetooth output is active"); return -1;
+        }
+        unsigned gen;
+        if(!ipc_confirmed_snapshot(&gen) || !wm_prepare(source_wm_value(mode), gen)){
+            ui_toast("Player is busy - try again"); return -1;
+        }
+    }
     if(mode == 3){
         if(g_sd_phase == SD_HOST) return 0;
         if(scanner_active()){ ui_toast("Let the library scan finish first"); return -1; }
@@ -1394,6 +1540,7 @@ int ui_set_source_mode(int mode){
         if(pthread_mutex_timedlock(&g_sd_mode_mu, &ts) != 0){ ui_toast("SD card is busy - try again"); return -1; }
         if(!storage_mark('D', 3)){ pthread_mutex_unlock(&g_sd_mode_mu); ui_toast("Couldn't prepare USB storage"); return -1; }
         bt_boot_off_cancel();
+        wm_clear();
         sd_io_hold(); atomic_store(&g_sd_writable, 0); g_source_mode = 3;
         g_sd_phase = SD_DRAIN; g_sd_deadline = lv_tick_get() + 20000;
         art_cancel();
@@ -1404,12 +1551,18 @@ int ui_set_source_mode(int mode){
         if(!storage_mark('R', mode)){ ui_toast("Couldn't leave USB storage"); return -1; }
         g_sd_return_mode = mode; g_sd_phase = SD_WAIT_LOCAL;
         g_sd_deadline = lv_tick_get() + 20000;
+        wm_clear();
         if(source_send(mode) < 0){ storage_unknown("return request failed"); return -1; }
         return 0;
     }
-    int was_playing = g_playing;
+    int was_playing = g_playing && (fw_os_ver() != 273 || g_source_mode == 0);
     if(was_playing && ipc_send_cmd("0201000C0000") < 0){ ui_toast("Player is busy - try again"); return -1; }
-    if(source_send(mode) < 0){ ui_toast("Couldn't switch mode"); return -1; }
+    if(fw_os_ver() == 273 && (g_route_mac[0] || ipc_output_bt() == 1)) was_playing = 0;
+    if(source_send_tracked(mode) < 0){ ui_toast("Couldn't switch mode"); return -1; }
+    if(g_wm.active){   /* V2.73: the source is published (and Local resumed) by wm_tick once the player acks */
+        g_wm.resume = mode == 0 && was_playing; g_source_mode = -1;
+        return 0;
+    }
     g_source_mode = mode;
     if(mode == 0 && was_playing) ipc_send_cmd("0201000C0000");
     return 0;
@@ -2050,6 +2203,35 @@ static int startup_route_reconcile(void){
     g_startup_route_checked = 1;
     return 1;   /* route_analog logs the single recovery line */
 }
+/* V2.73 starts with SPDIF when stock saved it on, which leaves the headphones silent. V2.57's local init ends that; here ask
+ * (0824) and go back to the Internal DAC once per player. A UI that restarted under a loaded song, playing or paused (adopt), only
+ * shows it: 0657 8 would unload that song. Audio Source > Local then brings the headphones back.
+ * 1 = nothing left to do for this player, 0 = call again. */
+static int output_boot_done(unsigned gen, int adopt){
+    static unsigned at_gen = 0xFFFFFFFFu;
+    static int found, asks, tries;
+    static uint32_t asked_at;
+    unsigned g, seq;
+    if(at_gen != gen){ at_gen = gen; found = asks = tries = 0; }
+    int route = modes_output_route();
+    if(found ? route != OUT_SPDIF : route == OUT_USB || modes_output_spdif_chosen()) return 1;   /* off again, or the user chose it in this player */
+    if(ui_output_blocked()) return 0;
+    int v = ipc_spdif_report(&g, &seq);
+    if(v < 0 || g != gen){
+        if(asks && lv_tick_elaps(asked_at) < 1000) return 0;
+        if(asks++ >= 10) return 1;   /* no answer: leave the output alone */
+        asked_at = lv_tick_get();
+        ipc_send_probe("08240008");
+        return 0;
+    }
+    modes_output_observe(v, gen);
+    track_state_t st; ipc_get_state(&st);
+    if(!v || (adopt && (g_playing || st.have_track || st.path_unavailable))) return 1;
+    found = 1;
+    if(tries++ >= 3) return 1;   /* still SPDIF, and shown as SPDIF: Local in Audio Source tries again */
+    ui_set_output(0);
+    return 0;
+}
 static void localplayer_workmode_cb(lv_timer_t *t){
     if(fw_beam_interlock() && ui_cast_session_active()) return;
     /* These commands drive the player and its USB/card ownership, so they need the same admission as any
@@ -2061,14 +2243,21 @@ static void localplayer_workmode_cb(lv_timer_t *t){
     static uint32_t wait_start = 0;
     static unsigned age_gen = 0xFFFFFFFFu;
     static int player_old = 0;
+    static unsigned out_gen = 0xFFFFFFFFu;    /* generation whose saved SPDIF output has been dealt with (V2.73) */
+    int per_player = fw_needs_localplayer_init() || fw_output_boot_query();   /* else one startup check, then the timer goes */
     if(ui_get_source_mode() != 0) return;                     /* only while Local source */
     if(modes_output_busy()) return;                            /* an output switch owns 0666/0642/0657 right now */
     unsigned gen = ipc_generation();
     if(age_gen != gen){ age_gen = gen; player_old = !g_startup_route_checked && startup_player_old(); }
     if(!g_startup_route_checked && player_old && ipc_confirmed_snapshot(&gen) && !ui_player_settling() && !startup_playback_busy(gen)){
+        /* V2.73: ask for the live output first, or an older saved Bluetooth output is "recovered" over a paused song on SPDIF */
+        if(fw_output_boot_query() && !g_route_mac[0] && out_gen != gen){
+            if(!output_boot_done(gen, player_old)) return;
+            out_gen = gen;
+        }
         int startup = startup_route_reconcile();
         if(startup > 0) done_gen = gen;
-        if(startup > 0 && !fw_needs_localplayer_init()){
+        if(startup > 0 && !per_player){
             lv_timer_del(t); return;
         }
     }
@@ -2078,12 +2267,17 @@ static void localplayer_workmode_cb(lv_timer_t *t){
     uint32_t now = lv_tick_get();
     if(wait_gen != gen){ wait_gen = gen; wait_start = now; return; }   /* first response this gen -> start settle */
     if(now - wait_start < 9000) return;                        /* settle past the ~7s mode-control-thread window */
+    if(fw_output_boot_query() && out_gen != gen && !g_route_mac[0]){   /* before the idle wait: a song started early must be heard */
+        if(!output_boot_done(gen, player_old)) return;
+        out_gen = gen;
+    }
     if(!g_startup_route_checked && startup_playback_busy(gen)) return;
     int startup = startup_route_reconcile();
     if(startup < 0) return;
-    if(g_route_mac[0]){ done_gen = gen; if(!fw_needs_localplayer_init()) lv_timer_del(t); return; }
-    if(!fw_needs_localplayer_init()){ lv_timer_del(t); return; }
+    if(g_route_mac[0]){ done_gen = gen; if(!per_player) lv_timer_del(t); return; }
+    if(!per_player){ lv_timer_del(t); return; }
     if(startup > 0){ done_gen = gen; return; }
+    if(!fw_needs_localplayer_init()){ done_gen = gen; return; }
     if(g_play_sent_gen == gen){                                /* a play was started this generation (the play path sends its own preamble while stopped): g_playing is only inferred, so never risk 0666 mid-stream */
         done_gen = gen;
         fprintf(stderr,"v2.40 workmode: local-init skipped, play already sent (gen %u)\n", gen); fflush(stderr);
@@ -2205,15 +2399,14 @@ int ui_view_playing(void){ const pb_snapshot *f = playback_effective(); return f
 /* Admission for an output-route switch (modes.c): NULL = go, else the toast reason. 0666 re-inits the output, so never
  * during a start-up, a book, another source, a BT route or the post-restart settle. */
 const char *ui_output_blocked(void){
-    int v = fw_os_ver();
-    if(v != 209 && v != 228 && v != 240 && v != 257)   /* V2.73 held: see fwcaps.c */
-        return N_("Source switching unavailable on this firmware");
+    if(!fw_output_switchable()) return N_("Source switching unavailable on this firmware");
     if(!ui_local_playback_allowed()) return N_("SD card is not ready");
     if(ui_get_source_mode() != 0) return N_("Return to local playback first");
     if(g_route_mac[0]) return N_("Bluetooth output is active");
     if(ui_player_settling()) return N_("Player is starting - try again");
     if(play_recent()) return N_("Player is busy - try again");
     if(book_session_active()) return N_("Stop the audiobook first");
+    if(fw_os_ver() == 273 && ui_source_switch_pending()) return N_("Switching...");   /* no 0666/0657 behind a running 06d5 */
     return NULL;
 }
 
@@ -2463,8 +2656,9 @@ int ui_play_folder_track(const char *dir, int id)
 
 int ui_play_folder_all(const char *dir)
 {
-    if (fw_os_ver() != 257 || !ipc_folder_dir_valid(dir)) {
-        ui_toast("Folder queue unavailable - try again");
+    if (!fw_folder_play_all_supported() || !ipc_folder_dir_valid(dir)) {
+        if (fw_folder_play_all_held()) ui_toast("Folder Play All is not available on this firmware");   /* held: nothing retries */
+        else ui_toast("Folder queue unavailable - try again");
         return 0;
     }
     return ui_play_list_ex(4, dir, 1, -2);
@@ -5197,8 +5391,27 @@ static cb *ho_cb(void){   /* lazy: the SD root is a runtime constant; follows g_
     return &g_cb;
 }
 static int ho_x_teardown(void *c){ return modes_local_teardown(((ho *)c)->gen); }
-static int ho_x_lock(void *c){ return modes_beam_lock(((ho *)c)->gen); }   /* beam interlock, V2.57 only: see fw_beam_interlock */
-static int ho_x_unlock(void *c){ (void)c; return modes_beam_unlock(); }
+static int ho_x_lock(void *c){ return modes_beam_lock(((ho *)c)->gen); }   /* beam interlock (V2.57, V2.73): see fw_beam_interlock */
+static int beam_unlock_admitted(void){
+    if(!ui_local_playback_allowed() || ui_receiver_in_use() ||
+       modes_output_busy() || AP_PROOF_BUSY()) return 0;
+#ifdef DISKOS_TEST_OUTPUTS
+    if(modes_output_route() == OUT_USB) return 0;
+#endif
+    return 1;
+}
+/* Every beam unlock, the first one at the exit and each retry. V2.73: 0657 8 unloads a song, so it goes out only while the Disc is idle on
+ * Local with every PCM closed; a Local start or source change queued since the lock has already released it: nothing left to send. */
+static int beam_unlock(void){
+    if(fw_beam_lock_report()){
+        ipc_source_evidence e; ipc_source_snapshot(&e);
+        if(e.lock_released){ modes_beam_lock_forget(); return 0; }
+        if(!beam_unlock_admitted() || ui_source_switch_pending() || ui_is_playing() || ui_detect_source_mode() != 0 ||
+           !modes_receiver_quiet()) return IPC_SEND_DEFERRED;
+    }
+    return modes_beam_unlock();
+}
+static int ho_x_unlock(void *c){ (void)c; return beam_unlock(); }
 static int ho_x_pause(void *c){ (void)c; return ipc_send_cmd("0201000C0000"); }   /* a toggle: the machine sends it once, only while playing */
 static int ho_x_load(void *c, uint32_t a, const char *p, long ms){   /* c = &g_ho: the machine kept the validated track metadata */
     const ho *h = (const ho *)c;
@@ -5577,6 +5790,13 @@ static void cast_return_tick(const track_state_t *st){
 }
 int ui_cast_phase(void){ if(g_sender_pending || aps_sender_active(&g_sender)) return g_sender.phase == APSS_RUNNING && ho_get(&g_ho) == HO_CASTING ? 2 : 1; return g_pickreq.pend ? 1 : ho_get(&g_ho) == HO_LOCAL ? 0 : ho_get(&g_ho) == HO_CASTING ? 2 : 1; }
 static void ho_tick(const track_state_t *st, int playing);
+/* Once per loop: the player's last a607 report for the machine's V2.73 lock proof (cast_handoff.h ho_note_mode). A mode 2 that was
+ * there when the lock was queued is not its answer. */
+static void ho_note_a607(void){
+    ipc_source_evidence e; ipc_source_snapshot(&e);
+    ho_note_mode(&g_ho, fw_beam_lock_report(), e.generation,
+                 !e.valid || (e.mode == 2 && e.sequence <= e.lock_sequence) ? -1 : e.mode, e.sequence);
+}
 /* 16b: theme reload re-execs the UI, which drops the session without a media STOP. Ask the normal user-stop path to end it and pump the machine
  * (the same ho_tick the main loop runs) until it is LOCAL, for at most CAST_RELOAD_MS (the machine's own STOP wait is HO_STOP_MS = 4 s); then exec regardless. */
 #define CAST_RELOAD_MS 3000u
@@ -5755,7 +5975,7 @@ static int sender_keys(void){
     attempt = current; last_source = source;
     if(g_key_fd < 0 && (!tried || (int32_t)(lv_tick_get() - retry_at) >= 0)){
         tried = 1; retry_at = lv_tick_get() + 5000u;
-        if(fw_os_ver() == 257){
+        if(fw_beam_volume_keys()){
             for(int i = 0; i < 8 && g_key_fd < 0; i++){
                 char path[80], name[32]; snprintf(path, sizeof path, "/sys/class/input/event%d/device/name", i);
                 FILE *f = fopen(path, "r"); if(!f) continue;
@@ -5919,11 +6139,7 @@ static int sender_dispatch(const track_state_t *st, int playing){
 
 /* A refused or deferred interlock release (cast_handoff.h) is retried here while the machine is LOCAL. */
 static void beam_unlock_retry(void){
-    if(!ui_local_playback_allowed() || ui_receiver_in_use() ||
-       modes_output_busy() || AP_PROOF_BUSY()) return;
-#ifdef DISKOS_TEST_OUTPUTS
-    if(modes_output_route() == OUT_USB) return;
-#endif
+    if(!beam_unlock_admitted()) return;
     const ho_sink k = { &g_ho, ho_x_pause, ho_x_load, ho_x_play, ho_x_stop, ho_x_revoke, ho_x_release, ho_x_cast, ho_x_msg, ho_x_teardown,
                         fw_beam_interlock() ? ho_x_lock : NULL, fw_beam_interlock() ? ho_x_unlock : NULL };
     ho_unlock_retry(&g_ho, lv_tick_get(), &k);
@@ -6154,8 +6370,9 @@ int main(int argc, char **argv){
     ap_proof_init();
 #endif
     aps_config sender_cfg = { SYS_DEV_PATHS.sd_root, sender_pause, modes_local_teardown, sender_say, sender_notice,
-                              fw_beam_interlock() ? modes_beam_lock : NULL, fw_beam_interlock() ? modes_beam_unlock : NULL };
+                              fw_beam_interlock() ? modes_beam_lock : NULL, fw_beam_interlock() ? beam_unlock : NULL };
     aps_sender_init(&g_sender, &g_ho, &sender_cfg);
+    if(fw_beam_lock_report() && modes_beam_lock_owed()) ho_owe_unlock(&g_ho, lv_tick_get());   /* V2.73: the last UI died with the beam lock on */
     home_set_settings_click_cb(go_settings);
     library_set_song_click_cb(on_song_play);   /* tap a song -> play it */
     search_set_song_click_cb(on_search_play);   /* search result -> play in all-songs scope (no stale drill ctx) */
@@ -6300,8 +6517,8 @@ int main(int argc, char **argv){
         pk.seen = ui_backlight_written(); pk.player_off = 0;
     }
     if(startup_deferred){ ui_backlight(0); bl_state = 2; g_screen_off = 1; }
-    /* V2.57: the player's own screen frames (aa23) drive the state; aa03 = it is powering off (0000) or entered
-     * charge-off mode (0002, see ipc.c) - never inject until the player restarts. The cursors start at 0 like the ipc
+    /* V2.57: the player's own screen frames (aa23) drive the state, V2.73 the same; aa03 = it is powering off (0000) or,
+     * V2.57 only, entered charge-off mode (0002, see ipc.c) - never inject until the player restarts. The cursors start at 0 like the ipc
      * counters, so frames that arrived during startup are handled on the first pass, not skipped. */
     unsigned scr_seq_seen = 0, aa03_seq_seen = 0, screen_gen_seen = 0, inject_for = 0, inject_gen = 0;
     int poweroff_inhibit = 0, inject_pending = 0; uint32_t inject_due = 0;
@@ -6372,6 +6589,7 @@ int main(int argc, char **argv){
         power_poll_player_poweroff();   /* value 0000: the player's own power-off */
         int chargeoff_entered = power_chargeoff_poll() == PW_CHG_ENTER;   /* value 0002: charge-off mode and its dialog */
         receiver_entry_tick();
+        wm_tick();
         (void)ipc_fit_edit(playback_source() == PB_SRC_LOCAL ? 0 : -1,
                            g_route_mac[0] != 0, 0);
         if(!g_sd_quiesce && !g_sd_hold) audio_restore_tick();
@@ -6430,6 +6648,7 @@ int main(int argc, char **argv){
         g_playing = playing;   /* publish for ui_route_bt/ui_route_analog (raw st.state is unreliable) */
         st.state = playing ? 2 : 1;
         playback_update(&st, ipc_display_title(&st), playing);   /* effective view (slice 15 moves the consumers onto it) */
+        ho_note_a607();
         beam_unlock_retry();
         if(!sender_dispatch(&st, playing) && !AP_PROOF_OWNED(&st, playing)) ho_tick(&st, playing);   /* Cast handoff: one early return while nothing is casting; the AirPlay proof build may own the loop instead */
         track_state_t vs; playback_display_state(&vs, &st);   /* 15a: what Now Playing / Home / saver draw (a copy of st while LOCAL) */
@@ -6853,6 +7072,7 @@ int main(int argc, char **argv){
         uint64_t wait_origin=ui_wake_now();
         uint32_t now=lv_tick_get();
         wait=ui_deadline_min(UINT32_MAX,now,power_next_deadline());
+        if(g_wm.active)wait=ui_deadline_min(wait,now,g_wm.deadline);
         if(power_close_polling()) wait=ui_deadline_min(wait,now,now+100);
         /* Legacy brightness is an independent physical input with no verified
          * universal event path. Preserve its 250-ms observation deadline. */
@@ -6916,6 +7136,7 @@ int main(int argc, char **argv){
         {void saver_poll_sync(int);saver_poll_sync(bl_state!=2);}
         {void ui_receiver_poll_sync(void);ui_receiver_poll_sync();}
         {void upnext_fill_sync(int);upnext_fill_sync(bl_state!=2);}
+        {void folderbrowser_poll_sync(int);folderbrowser_poll_sync(bl_state!=2);}
         if(g_t_book){
             /* A playing orphaned book still needs adoption after UI restart;
              * ordinary music has no audiobook checkpoint work. */

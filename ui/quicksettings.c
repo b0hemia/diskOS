@@ -209,7 +209,7 @@ static void tile_short_cb(lv_event_t *e){
         case QT_EQ:        eq_toggle(); break;
         case QT_SEARCH:    screen_show(SCR_SEARCH); break;
         case QT_RESCAN:    ui_rescan_library(); break;
-        case QT_MODE:      modes_open(); break;
+        case QT_MODE:      if(!fw_source_switch_held()) modes_open(); else ui_toast("Not on this firmware"); break;
         case QT_BEAM:      cast_ui_open(); break;   /* the picker explains a missing Wi-Fi itself; nothing is sent to the player */
         case QT_SCREENOFF: ui_request_sleep(); screen_show(SCR_SAVER); break;
         case QT_SHUFFLE: {

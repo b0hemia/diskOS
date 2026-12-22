@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <string.h>
 #include <glob.h>
 
@@ -89,6 +90,7 @@ static const out_seq_t OUT_SEQ[3] = {
 static void modes_ui_refresh(void);
 static int g_out_route = OUT_INTERNAL;
 static unsigned g_out_gen = 0;
+static unsigned g_spdif_chosen = 0xFFFFFFFFu;   /* the player generation in which a switch made here selected SPDIF */
 static struct { int target, was_playing, full, from, key_pending, key_probed; unsigned gen, key_report; uint32_t key_tick; uint64_t playback_token; char path[TRACK_PATH_MAX]; long pos; uint32_t t0, quiet0; ho_drain drain; lv_timer_t *tm; } g_osw;
 static int g_rec = 0; static unsigned g_rec_gen = 0; static uint32_t g_rec_quiet0; static ho_drain g_rec_drain; static lv_timer_t *g_rec_tm = NULL;
 
@@ -134,6 +136,19 @@ void modes_output_reset(void){
 #endif
     out_set_state(OUT_INTERNAL);
 }
+void modes_output_observe(int spdif, unsigned gen){
+#ifdef DISKOS_TEST_OUTPUTS
+    if(g_dw.tm) return;
+#endif
+    if(g_out_route == OUT_USB) return;   /* the USB DAC route is not reported by a824 */
+    if(gen != ipc_generation()) return;
+    g_out_route = spdif ? OUT_SPDIF : OUT_INTERNAL;
+    g_out_gen = gen;
+    if(cfg_get_int("spdif", 0) != spdif) cfg_set_int("spdif", spdif);
+    (void)modes_output_route();   /* invalidate if reattached during the settings write */
+}
+/* 1 = SPDIF was selected here in this player; 0 also when the route is only known from a report (stock's saved choice) */
+int modes_output_spdif_chosen(void){ return modes_output_route() == OUT_SPDIF && g_spdif_chosen == ipc_generation(); }
 int modes_output_busy(void){
 #ifdef DISKOS_TEST_OUTPUTS
     if(dw_busy()) return 1;
@@ -180,10 +195,38 @@ static int out_pcm_probe(int require_closed){
 static int out_pcm_quiet(void){ return out_pcm_probe(0); }
 int modes_receiver_quiet(void){ return out_pcm_probe(1); }
 int modes_local_teardown(unsigned generation){ return ipc_send_automatic("0657000C0008", generation); }
+#ifndef BEAM_LOCK_MARK
+#define BEAM_LOCK_MARK "/tmp/.diskos_beam_lock"
+#endif
+/* 1 = created now, 0 = already there (an older unlock is still owed), -1 = no marker */
+static int beam_mark_set(void){
+    int fd = open(BEAM_LOCK_MARK, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if(fd >= 0){ close(fd); return 1; }
+    return modes_beam_lock_owed() ? 0 : -1;
+}
 /* Beam interlock (not the receiver path: modes_local_teardown stays the one shared Local reselect). V2.57: with the player
  * paused 0657000C0002 closes every playback PCM and the stock key 250 then does nothing (device-verified 2026-11-11). */
-int modes_beam_lock(unsigned generation){ return ipc_send_automatic("0657000C0002", generation); }
-int modes_beam_unlock(void){ return ipc_send_automatic("0657000C0008", ipc_generation()); }
+int modes_beam_lock(unsigned generation){
+    if(fw_os_ver() == 273 && ui_source_switch_pending()) return IPC_SEND_DEFERRED;   /* V2.73: 0657 defers behind a running 06d5; the lock waits for its ack (the machine's window bounds it) */
+    int made = 0;
+    if(fw_beam_lock_report() && (made = beam_mark_set()) < 0) return -1;   /* marker first: dying after the send must not lose the unlock */
+    int rc = ipc_send_automatic("0657000C0002", generation);
+    if(rc != 0 && made) modes_beam_lock_forget();
+    return rc;
+}
+int modes_beam_unlock(void){
+    int rc = ipc_send_automatic("0657000C0008", ipc_generation());
+    if(rc == 0 && fw_beam_lock_report()) modes_beam_lock_forget();
+    return rc;
+}
+/* V2.73: a UI that dies with the lock on leaves the player in NO_WORK_MODE (its play key and button are dead). tmpfs marker, gone
+ * after a reboot: set before the lock is queued, removed when the unlock is queued; the next start owes the unlock (main.c). */
+int modes_beam_lock_owed(void){
+    int fd = open(BEAM_LOCK_MARK, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if(fd < 0) return 0;
+    close(fd); return 1;
+}
+void modes_beam_lock_forget(void){ (void)unlink(BEAM_LOCK_MARK); }
 /* 0 = whole sequence sent; -1 = the 0666 was refused (nothing changed); -2 = the route moved but the tail failed */
 /* User sends (a failure is the user's "Player didn't respond", pinned in test_startup_readiness), each one only while the
  * player is still the switch's generation: a reconnect inside the settle sleep gets none of the tail. */
@@ -222,7 +265,9 @@ static int out_paused_track(unsigned gen, const char *path){
 }
 /* stock's Local reselect (0657 8) closes that PCM without starting it; the same send the receiver and Cast drains use */
 static int out_drain_local(void *generation){
-    return modes_local_teardown(*(unsigned *)generation);
+    unsigned gen = *(unsigned *)generation;
+    if(fw_output_boot_query()) return ipc_send_cmd_for_generation(OUT_WORKMODE, gen);   /* V2.73: never to a player that replaced it */
+    return modes_local_teardown(gen);
 }
 /* recovery-pending: retry the full internal sequence until it lands on the same live player connection */
 static int out_key_settled(int allow_playing){
@@ -270,8 +315,10 @@ static void out_recover_tick(lv_timer_t *t){
         if(drained <= 0) return;
     } else if(!ho_quiet_step(&g_rec_quiet0, lv_tick_get(), playing, quiet, OUT_QUIET_MS)) return;
     if(ipc_send_automatic(OUT_SEQ[OUT_INTERNAL].route, g_rec_gen) != 0) return;
-    if(OUT_SEQ[OUT_INTERNAL].settle_us) usleep(OUT_SEQ[OUT_INTERNAL].settle_us);
-    if(ipc_send_automatic(OUT_SEQ[OUT_INTERNAL].gadget, g_rec_gen) != 0) return;
+    if(!fw_output_boot_query()){
+        if(OUT_SEQ[OUT_INTERNAL].settle_us) usleep(OUT_SEQ[OUT_INTERNAL].settle_us);
+        if(ipc_send_automatic(OUT_SEQ[OUT_INTERNAL].gadget, g_rec_gen) != 0) return;
+    }
     if(ipc_send_automatic(OUT_WORKMODE, g_rec_gen) == 0){
         out_rec_clear(); out_set_state(OUT_INTERNAL);
         ui_toast("Internal DAC restored"); modes_ui_refresh();
@@ -700,10 +747,11 @@ static int out_run(void){
     if(rc == -1){ out_set_state(modes_output_route()); ui_toast("Couldn't switch output"); out_resume(0); modes_ui_refresh(); return -1; }
     if(rc == 0){
         out_set_state(target);
+        if(target == OUT_SPDIF) g_spdif_chosen = g_osw.gen;
         out_resume(1); modes_ui_refresh(); return 0;
     }
     /* the route moved but the tail failed: back to the internal DAC; never end without 0657 8 landing */
-    if(out_seq_send(OUT_INTERNAL, 1) == 0){
+    if(out_seq_send(OUT_INTERNAL, !fw_output_boot_query()) == 0){
         out_set_state(OUT_INTERNAL);
         ui_toast("Output switch failed - internal DAC restored");
         if(g_osw.from == OUT_INTERNAL) out_resume(1);
@@ -812,7 +860,8 @@ static int out_switch(int target, int via_mode){
     memset(&g_osw, 0, sizeof g_osw);
     g_osw.from = modes_output_route();
     g_osw.target = target; g_osw.was_playing = was_playing;
-    g_osw.full = via_mode || target == OUT_USB || modes_output_route() == OUT_USB;   /* Settings toggle = stock's 2-frame form, except to/from USB */
+    g_osw.full = !fw_output_boot_query() &&   /* V2.73: always the stock 2-frame form */
+                 (via_mode || target == OUT_USB || modes_output_route() == OUT_USB);   /* Settings toggle = stock's 2-frame form, except to/from USB */
     g_osw.gen = gen; g_osw.pos = st.have_track ? st.position_ms : 0;
     g_osw.playback_token = st.playback_token;
     snprintf(g_osw.path, sizeof g_osw.path, "%s", st.have_track ? st.path : "");
@@ -916,6 +965,7 @@ static void row_cb(lv_event_t *e){
      * state-machine is asynchronous). NB we do NOT early-return on "same mode" - re-issuing must
      * always be allowed so Local works as a recover even if our cached mode is stale. */
     if(g_last_switch && lv_tick_elaps(g_last_switch) < 3000){ ui_toast("Switching..."); return; }
+    if(fw_os_ver() == 273 && fw_beam_interlock() && ui_cast_session_active()){ ui_toast("Stop beaming to change this"); return; }   /* V2.73: no 06d5 while the beam lock is on */
     if(m == SOURCE_USB_AUDIO){   /* USB Audio: an output route of the Local source, not a source mode */
         if(modes_output_mode_switch(OUT_USB) == 0){
             g_last_switch = lv_tick_get();
@@ -934,7 +984,8 @@ static void row_cb(lv_event_t *e){
 #ifdef DISKOS_TEST_OUTPUTS
        modes_output_busy() ||
 #endif
-       modes_output_route() != OUT_INTERNAL)){
+       modes_output_route() != OUT_INTERNAL) &&
+       (fw_os_ver() != 273 || ui_get_source_mode() == 0)){   /* V2.73: 06d5 keeps SPDIF, so another source returns to Local first */
         if(modes_output_mode_switch(OUT_INTERNAL) == 0){
             g_last_switch = lv_tick_get();
             g_pending_mode = 0; mark_pending(mode_row(0));

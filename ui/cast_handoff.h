@@ -62,7 +62,7 @@ typedef struct {
     int  (*local_teardown)(void *ctx);             /* guarded reselect: 0 queued, -1 failed, IPC_SEND_DEFERRED pending */
     /* Optional beam interlock (NULL = off: firmware where it is not verified). local_lock puts the player in NO_WORK_MODE
      * (NO_WORK_MODE) so the stock play/pause key cannot start the Disc; local_unlock restores Local (the Local reselect). Both
-     * return like local_teardown. The machine sends the lock once PCM is proven closed, confirms it by a fresh closed-PCM hold,
+     * return like local_teardown; an unlock not admitted now is DEFERRED and stays owed. The machine sends the lock once PCM is proven closed, confirms it by a fresh closed-PCM hold (V2.73: and ho_note_mode),
      * keeps it through CASTING and STOPPING and sends the unlock on every exit (finish()), retrying while LOCAL. */
     int  (*local_lock)(void *ctx);
     int  (*local_unlock)(void *ctx);
@@ -81,6 +81,7 @@ typedef struct {
     int was_playing, pause_sent, engaged, facade, user_stop, src;   /* engaged: LOAD sent, the receiver may hold our media */
     ho_drain drain, lock;                          /* drain: Local reselect; lock: the interlock send + its closed-PCM hold */
     int lock_phase, unlock_due, unlock_tries; uint32_t unlock_next, clock;   /* clock = the last tick the machine saw */
+    int mode_proof, mode_now, lock_marked; unsigned mode_gen; uint64_t mode_seq, lock_seq;   /* ho_note_mode: the player's last a607; lock_seq = its count when the lock was queued */
     ho_msg after;                                  /* message once a STOPPING ends */
     unsigned gen; uint64_t token; long pos, dur;
     char path[TRACK_PATH_MAX], title[256], artist[160], album[160], dest[48];
@@ -102,6 +103,15 @@ typedef enum {
 /* interlock_on: the caller's firmware switch (fwcaps). Only HO_KEY_HELD mutates the machine. */
 ho_key_act ho_key_route(ho *h, int interlock_on);
 int      ho_interlocked(const ho *h);                                   /* the lock frame was sent and has not been released */
+/* V2.73 lock proof. Once per loop the caller feeds the player's last a607 mode report (gen = its player generation, mode = -1 when
+ * none, seq = the count of accepted reports). proof = 0 (V2.57, interlock off): ignored. With proof, the lock counts as confirmed
+ * only when, besides the closed-PCM hold, a report of mode 2 arrived after the lock was queued, in the same generation (the player
+ * reports a mode only on a change, so an older mode-2 report is never evidence; the caller passes -1 for a mode-2 report that arrived
+ * before the lock was dispatched, because this machine's own count is from the start of the loop). Not confirmed inside the window = the
+ * usual teardown. A report never settles an owed unlock: it may be older than the lock. */
+void     ho_note_mode(ho *h, int proof, unsigned gen, int mode, uint64_t seq);
+/* A previous run died with the lock on: owe the unlock (sent by ho_unlock_retry, same retry and admission as any unlock). */
+void     ho_owe_unlock(ho *h, uint32_t now);
 void     ho_unlock_retry(ho *h, uint32_t now, const ho_sink *k);        /* LOCAL only: resend a refused unlock */
 void     ho_step(ho *h, uint32_t now, const ho_event *ev, const ho_sink *k);   /* ev may be NULL: time only */
 /* The quiet-confirmation technique shared with the output switch (modes.c): *since = 0 while playing or not proven quiet, else

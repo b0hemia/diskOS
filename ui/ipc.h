@@ -157,6 +157,8 @@ typedef struct {
 } ipc_folder_page;
 int ipc_folder_prefix_pending(void);
 int ipc_folder_dir_valid(const char *dir);
+/* on = the player answers every 0624 (V2.73), so as many empty a408 as outstanding requests settle them all */
+void ipc_folder_always_replies(int on);
 int ipc_folder_request(const char *dir, int offset, unsigned generation);
 int ipc_folder_take(ipc_folder_page *page);   /* 1 ready, 0 waiting, -1 unavailable */
 void ipc_folder_cancel(void);
@@ -180,6 +182,9 @@ int  ipc_take_send_error(void);        /* 1 (and clears) if a recent send failed
 void ipc_health_check(void);           /* ~30s: detect player-restart queue recreation (fstat identity) */
 int  ipc_take_reconnected(void);       /* 1 (and clears) after a recovery reattach -> caller resyncs */
 unsigned ipc_rx_frames(void);          /* count of /ui frames received from the player (>0 => player up) */
+int  ipc_workmode_replies(int value, unsigned generation, unsigned *count);   /* a6d5 count. 0 unavailable, 1 valid, 2 also has fresh matching input mode */
+void ipc_workmode_expect(int value, unsigned generation, unsigned need);   /* V2.73 receiver 06d5 (5 or 0): its ack number `need` (counted per value) is source evidence */
+int  ipc_spdif_report(unsigned *generation, unsigned *seq);   /* V2.73 a824: SPDIF 1/0 of the current generation, -1 none; *seq advances per report */
 int  ipc_player_mode(void);            /* last a607 player mode this gen: -1=none, 8=LOCALPLAYER (v2.40 oracle) */
 /* Source evidence is independent of local metadata/work_mode strings. Copy under one
  * recovery lock; valid is false while a player reattach is pending. Sequence counts
@@ -190,6 +195,8 @@ typedef struct {
     uint64_t arm_id, arm_sequence;
     uint64_t adopt_id; /* observation arm that adopted an already selected AirPlay source, else 0 */
     int mode, valid;
+    uint64_t lock_sequence;  /* V2.73: sequence when the beam lock (0657 2) was last queued; only a later report can be about it */
+    int lock_released;       /* V2.73: another 0657/06d5 was queued after the lock (or, with no lock sent, in this process) */
 } ipc_source_evidence;
 void ipc_source_snapshot(ipc_source_evidence *out); /* any thread; no controller callbacks */
 /* Main thread requests/cancels; only RX drains and publishes the arm boundary. */

@@ -859,7 +859,19 @@ static int checked_verify(void *ctx, int result){
     return checked_owner() && checked_valid(ctx) == 1 && ipc_battery_stop_holds() == 1 &&
            sd_close_verify(&g_real_close.mount, g_real_close.mount_fd, result);
 }
-static int checked_reboot(void){ reboot(RB_AUTOBOOT); return -1; }
+/* Restart only. The stock player creates POWER_RESUME_FLAG when it resumes at boot and removes it in its own power-off
+ * routine; a Restart reboots without that routine, so the next boot would read the flag as a crash and drop the resume
+ * row. Removed once the restart is committed, and made durable with a directory fsync (/usr/data is UBIFS; reboot(2)
+ * does not flush it). Runs under the ipc locks: one unlink and one fsync of a single directory, no sync(). A missing
+ * file is normal and any failure is ignored: the restart goes on. */
+static void restart_clear_resume_flag(void){
+    if(unlink(POWER_RESUME_FLAG) != 0) return;
+    int fd = open(POWER_RESUME_DIR, O_RDONLY | O_DIRECTORY);
+    if(fd < 0) return;
+    (void)fsync(fd);
+    close(fd);
+}
+static int checked_reboot(void){ restart_clear_resume_flag(); reboot(RB_AUTOBOOT); return -1; }
 static int checked_commit_ready(void){
     return checked_owner() && sd_close_verify(&g_real_close.mount, g_real_close.mount_fd, g_close.result) &&
            pw_elapsed() < POWER_SYNC_MS;
@@ -1042,7 +1054,7 @@ void power_poll_player_poweroff(void){
     /* Stock always shows its power-off screen lit (the player lights its own LCD in 0x4e6f0c when it was off). A dark
      * diskOS panel is lit for the closing animation here, where diskOS did not ask for the power-off (power key, cable
      * out in charge-off mode); a sequence diskOS started (sleep timer, idle, battery) is only joined (r 0) and stays dark. */
-    int lit = ui_screen_backlight_on(), wake = !lit && power_key_ui_supported();
+    int lit = ui_screen_backlight_on(), wake = !lit && power_off_lit_supported();
     int r = power_shutdown_announced_with(&o, lit || wake, gen);
     if(r < 0) return;   /* incomplete ops: retry next pass */
     if(r == 1 && wake) g_shutdown_wake = 1;
@@ -1051,8 +1063,12 @@ void power_poll_player_poweroff(void){
     seen_gen = gen; seen_n = n; have = 1;
 }
 
-/* V2.73 held: the aa03 0002 charge-off notice is gone and the key-handler tail changed (IPC.md:101-104). */
+/* V2.73: no charge-off mode, so no dialog. The key-hold branch is gone (P273@0x5269ac calls the power-off at 0x5261b0
+ * directly); on USB power that routine ends in `reboot -f` (0x5264c8) and the stock charge screen runs before any UI. */
 int power_key_ui_supported(void){ int v = fw_os_ver(); return v == 257 || (POWER_KEY_UI_ON_V240 && v == 240); }
+/* V2.73 on: the power-off routine lights its own sleeping LCD after the aa03 0000 frame, then sleeps 3 s, as V2.57 does
+ * (P273@0x5262fc-0x52633c, 0x526514-0x526568 = P257@0x4e6fd4-0x4e7004, 0x4e70b0-0x4e7104). */
+int power_off_lit_supported(void){ return power_key_ui_supported() || fw_os_ver() == 273; }
 
 /* Charge-off mode (power.h). The dialog sits on lv_layer_sys, above every top-layer overlay created later (volume, toasts,
  * the battery dialog, a keyboard), over a scrim that takes every touch (LVGL searches the system layer first;

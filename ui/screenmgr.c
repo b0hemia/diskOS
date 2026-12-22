@@ -183,7 +183,7 @@ static void screen_leave(int from, int to)
         !custom_area(to) && to != SCR_SAVER) custom_ov_draft_discard();
     if (to != SCR_SAVER) saver_custom = 0;
     else if (from != SCR_SAVER) saver_custom = custom_area(from);
-    if (from == SCR_FOLDER && to != from) folderbrowser_cancel_pending();
+    if (from == SCR_FOLDER && to != from) { folderbrowser_cancel_pending(); folderbrowser_save(); }
     if (from == SCR_SETTING_DETAIL && to != from) settings_theme_leave();
     if (from == SCR_CUSTOM_PREVIEW && to != from) custom_preview_leave();   /* every way off the Preview: STOP */
     if (from == SCR_CUSTOM_PICKER && to != from) custom_picker_leave();   /* every way off the image list: timer and scan end */

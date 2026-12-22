@@ -29,18 +29,15 @@ static const struct { int ver; const char *tag; } GAIN_MAP[] = {
 /* V2.73 (MAIN_OS_VER=273) is decided per capability from docs/reports/fw273/IPC.md and the V2.73 mq_player
  * (P273@x): a capability is on only where its stock handler is unchanged, or changed with no effect diskOS sees.
  * Each predicate below names its V2.73 decision. Held back outside this file (gates stay V2.57-only or older):
- *   Bluetooth codec (bt.c ui_bt_codec_set, main.c route_bt, settings.c bt_codec row): 06b3 body changed, BT stack
- *     rebuilt (IPC.md:94).
- *   stock folder listing and folder Play All (folderbrowser.c fb_stock_begin / fb_play_entry / cue header, main.c
- *     ui_play_folder_all): 0624 now asynchronous, a408 format UNVERIFIED (IPC.md:86); a202 dir_pos (IPC.md:82).
- *   power-key UI (power.c power_key_ui_supported): aa03 0002 charge-off notice gone (IPC.md:101-104).
- *   key relay (main.c sender_keys) and BT auto-next (main.c ipc_bt_autonext_poll): player key and BT paths
- *     changed (IPC.md:94, :102-103).
- *   source and output switching (main.c source_send / ui_source_switch / ui_output_blocked / USB reissue): 06d5 defers
- *     the mode apply, standalone 0657 runs a state helper first, 0666 changes DSD/ISO open-mode; audible effect
- *     unverified (IPC.md:83-84, :116).
- *   USB audio out and its host-role restore (modes.c out_usb_capable, modes_usb_notice): new USB output path
- *     (IPC.md:171). */
+ *   Bluetooth codec connect-time frame (main.c route_bt): V2.73 never sends 06b3 at connect; stock owns the saved
+ *     choice and its negotiation. The Settings row and its 06b3 send are ON (fw_bt_codec_settable, below).
+ *   charge-off dialog (power.c power_key_ui_supported): V2.73 has no charge-off mode to show. A hold on USB power is the
+ *     normal power-off (aa03 0000), then the player reboots into the stock charge screen (P273@0x5261f4, 0x5263cc-0x5264c8).
+ *   BT auto-next (main.c ipc_bt_autonext_poll): BT path changed (IPC.md:94, :102-103). The volume-key reader is ON
+ *     (fw_beam_volume_keys, below); the play/pause interlock is on too (fw_beam_interlock, with a607 proof).
+ *   USB audio out, its host-role restore and the Storage return that needs it (modes.c out_usb_capable, modes_usb_notice,
+ *     main.c storage_tick USB reissue): the USB host thread was rewritten (P273@0x524964 vs P257@0x4e5af4, IPC.md:171).
+ * Output routes (Internal DAC / SPDIF) are ON (fw_output_switchable, below); sources use 06d5 (main.c source_send). */
 
 static int parse_os_ver(void){
     FILE *f = fopen("/etc/product_version/version.in", "r");
@@ -90,9 +87,12 @@ int fw_needs_localplayer_init(void){ int v = fw_os_ver(); return v == 240 || v =
 int fw_needs_direct_sd_mount(void){  int v = fw_os_ver(); return v == 240 || v == 257; }
 
 /* V2.57 uses stock single-control edits; older players retain write-and-select.
- * V2.73 held: 0675/0678/0689 changed, PEQ filter types now validated (IPC.md:91); filterType:0 survival UNVERIFIED. */
-int fw_custom_peq_writable(void){ int v = fw_os_ver(); return v == 209 || v == 228 || v == 240 || v == 257; }
-int fw_peq_band_edit(void){ return fw_os_ver() == 257; }
+ * V2.73 on, same frames: band worker P273@0x46f0fc = P257@0x45e9e4 plus a stored filterType (0..6 ok, above 6 -> 0 = peak,
+ * P273@0x46f264-0x46f27c, 0x46f578). Stock's UI still sends 0678 count 1 + one-band JSON and 0675 value 0 (U273@0x49cd4c, 0x47ad00).
+ * Ranges, per-band reset, PEQ save by STYLE_PRESET (P273@0x46f2d0-0x46f374, 0x46f3c4), 0675 (P273@0x46f720) and 0630
+ * (P273@0x532260) are unchanged. musicdb.c refuses any row that is not filterType 0. */
+int fw_custom_peq_writable(void){ int v = fw_os_ver(); return v == 209 || v == 228 || v == 240 || v == 257 || v == 273; }
+int fw_peq_band_edit(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
 
 /* V2.57's player arbitrates the radios at boot: with both Wi-Fi and Bluetooth saved on it keeps Bluetooth, turns
  * Wi-Fi off and saves WIFI_STATUS=0 (P257@0x4ecf94..0x4ed030; absent from V2.40). diskOS waits for startup
@@ -101,8 +101,11 @@ int fw_peq_band_edit(void){ return fw_os_ver() == 257; }
 int fw_has_radio_boot_arbitration(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
 /* V2.73 on: 0100 keeps the type-6 MY_LOVE path (IPC.md:85); its new DLNA-mode branch hits every 0100 alike. */
 int fw_fav_play_by_love_id(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
-/* V2.73 held: the power-key handler tail was rewritten and aa23 now reaches /ui twice (IPC.md:102-103, :109). */
-int fw_power_key_driveable(void){ return fw_os_ver() == 257; }
+/* V2.73 on: key 265 toggles the same screen flag (P273@0x5269c4 = P257@0x4e7570), sleep sends aa23 0 then waits twice 120 ms
+ * (P273@0x5260a8-0x5260dc = P257@0x4e6e04-0x4e6e38), wake sends aa23 1 (P273@0x525d20 = P257@0x4e6a60), both to /ui on both
+ * versions; the extra aa29 after a wake is ignored. The frames also keep a boot lit that starts late: the stock charge
+ * screen (init.d/S22chargeanim) runs before the UI, so uptime can be hours then (main.c powerkey_defer_startup). */
+int fw_power_key_driveable(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
 /* 0648 = set ARTIST_CLASS_TYPE (Artist / Album Artist grouping) on every supported player: resolved tag -> dispatch
  * entry -> handler with tools/fw_tag_handler.py (V2.57 0x4f1ed0, V2.40 0x4e8c68, V2.28 0x4da3bc: all
  * player_handle_set_artist_class_type; V2.09 the same table slot, thunk 0x4127b0, RE_CATALOGUE). Unknown: never. */
@@ -126,7 +129,70 @@ const char *fw_gain_tag(void){
 
 /* V2.40/V2.57 report source changes to /ui. V2.09/V2.28 use the socket only
  * (P240 0x4e8078; P209 0x496f0c; P228 0x4d9b10). Backend presence is insufficient. */
-/* V2.73 held: 0201 has a new AirPlay (DACP) branch (IPC.md:87); receiver play/pause/next not checked. */
-int fw_airplay_receiver(void){ int v = fw_os_ver(); return v == 240 || v == 257; }
-/* V2.73 held: 0657 now defers during 06d5 and reorders its state helper (IPC.md:83); device-proven on V2.57 only. */
-int fw_beam_interlock(void){ return fw_os_ver() == 257; }
+/* V2.73 on: the receiver is entered and left with the one-step 06d5 work mode (5 = AirPlay, 0 = Local; P273@0x5342b8,
+ * IPC.md:116). 0201 gains an AirPlay (DACP) branch (P273@0x42e384 -> 0x42e574: toggle = play/pause, 1 = next, 2 = previous). */
+int fw_airplay_receiver(void){ int v = fw_os_ver(); return v == 240 || v == 257 || v == 273; }
+/* 1 = receiver entry and return use one 06d5 frame (V2.73); 0 = the legacy 0666/0642/0657 sequence (V2.40/V2.57). */
+int fw_receiver_one_step(void){ return fw_os_ver() == 273; }
+/* Beam interlock: 0657 wire 2 = NO_WORK_MODE, so the stock play/pause key is a no-op. V2.57 device-proven. V2.73 on (P273@0x72d334,
+ * P257@0x6e0b70): wire 2 maps to internal mode 0 on both, key dispatch returns for mode 0 on both (P273@0x42e320, P257@0x42a198),
+ * the handler keeps the boot mode (P273@0x5332f4). 0657 now defers during 06d5 and reorders its helper (IPC.md:83), so V2.73 also
+ * needs fw_beam_lock_report. Still a Disc check on V2.73. */
+int fw_beam_interlock(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
+/* V2.73 (P273@0x53326c-0x533298): the lock also needs the player's own a607 mode-2 report after the send; it is sent only on an
+ * internal mode change. V2.57 keeps the closed-PCM proof alone. */
+int fw_beam_lock_report(void){ return fw_os_ver() == 273 && fw_beam_interlock(); }
+
+/* Source switching (Local, USB DAC, Bluetooth receiving, USB storage). V2.73 uses the stock 06d5 work-mode command
+ * (IPC.md:116, P273@0x5342b8) instead of the legacy 0666/0642/0657 sequence; main.c source_send picks the frames. */
+int fw_source_switchable(void){
+    int v = fw_os_ver();
+    return v == 209 || v == 228 || v == 240 || v == 257 || v == 273;
+}
+
+/* Output route switching (0666 4 SPDIF / 6 Internal DAC, then 0657 8). V2.73 on (IPC.md:83-84): the stock toggle still sends
+ * exactly these two frames (U273@0x46caf8 = U257@0x464f0c) and the 0666 handler keeps its order (P273@0x53336c vs
+ * P257@0x4f1294: save volume, close, set output, DAC power, reopen, apply volume). The DSD mode it stores is 3, the value V2.73
+ * already sets at boot (P273@0x52d2dc), so a switch does not change how DSD or SACD ISO files open. Unknown firmware: never. */
+int fw_output_switchable(void){
+    int v = fw_os_ver();
+    return v == 209 || v == 228 || v == 240 || v == 257 || v == 273;
+}
+/* V2.73 only: a saved SPDIF output is restored at boot (P273@0x52d324-0x52d344); 0824 asks for it without changing anything
+ * (P273@0x533068, answer a824). V2.40/V2.57 clear it with the local init instead (fw_needs_localplayer_init). Route
+ * changes there use the stock two frames only (no 0642). */
+int fw_output_boot_query(void){ return fw_os_ver() == 273; }
+
+/* Source picker held on V2.73 only for a mode 06d5 cannot do; none today, so this is 0 everywhere. */
+int fw_source_switch_held(void){
+    return fw_os_ver() == 273 && !fw_source_switchable();
+}
+
+/* Stock folder listing (0624 -> a408) and the type-4 start of one listed file (0100 .. 0004 <dir>), folderbrowser.c.
+ * V2.73 on: 0624 keeps offset + path (P273@0x5324bc = P257@0x4f0488) but only queues a job (P273@0x42ec18 -> 0x486030);
+ * callback P273@0x42453c sends the same a408 total + JSON (builder P273@0x50b6a0 = P257@0x4d8b68: same 8 keys, id = offset
+ * + 1 + row, 4096-byte cap). Slots: LIST_SONG POS_ID = slot + 1, directories skipped (P273@0x43e814), looked up as index
+ * + 1 (P273@0x42ca08), and stock's own tap sends the same frame (U273@0x459a98-0x459ab4 = U257@0x453040-0x45305c). */
+int fw_folder_list_supported(void){ int v = fw_os_ver(); return v == 228 || v == 240 || v == 257 || v == 273; }
+/* Folder Play All (0101 .. 0004 <dir>). V2.73 on: type 4 reaches P273@0x42c578 with play-all set, takes the first entry
+ * that is not a directory (0x42c680-0x42c6ac) and expands .cue sheets in the loader (P273@0x47db60); an empty or failed
+ * listing returns before the queue is touched. Path limit 511 bytes after cleaning (0x42c5e0); diskOS sends up to 379. */
+int fw_folder_play_all_supported(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
+/* V2.73 only (P273@0x42453c, 0x42ed5c): a failed listing (30 s deadline, open error, over the 1 MiB budget) is answered
+ * too, as a408 with total 0 and no JSON. V2.57 may send nothing, so an empty reply proves nothing there. */
+int fw_folder_list_always_replies(void){ return fw_os_ver() == 273; }
+
+/* Folder Play All held on V2.73 only while it is not supported there; it is, so this is 0 everywhere. */
+int fw_folder_play_all_held(void){ return fw_os_ver() == 273 && !fw_folder_play_all_supported(); }
+
+/* Bluetooth codec choice (Settings row + 06b3000C000V sender). V2.73 on (IPC.md:94): the stock UI still sends payload-free
+ * 06b3 values 0..4 (U273@0x45cb78-0x45cbfc, same case order as U257@0x455c08-0x455c8c) and the player handler keeps the
+ * same value -> codec mapping (0 sbc, 1 aac, 2 ldac/mobile, 3 ldac/standard, 4 ldac/high), a6d4 reply and tail
+ * (P273@0x532974 vs P257@0x4f0980); only its callee close_player_internal P273@0x47a7b0 changed. The handler closes
+ * playback first on both versions. Unknown firmware: never. */
+int fw_bt_codec_settable(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
+/* Physical volume keys steer the Cast / AirPlay receiver while beaming (main.c sender_keys). V2.73 on (P273@0x52d580, SYSTEM.md:12): same
+ * x2000_key device and the same 20-entry key-code table 250..269 with the same populated codes
+ * (P273@0x727730/0x727780 vs P257@0x6db9b0/0x6dba00); the kernel input driver is unchanged (SYSTEM.md:79-80). The
+ * play/pause interlock is a separate capability (fw_beam_interlock). Unknown firmware: never. */
+int fw_beam_volume_keys(void){ int v = fw_os_ver(); return v == 257 || v == 273; }

@@ -298,7 +298,7 @@ int ui_bt_codec_frame(const char *mac, char *out, int cap){
     return bt_codec_frame_value(mac, 0, out, cap);
 }
 int ui_bt_codec_set(int value){
-    if(fw_os_ver() != 257 || value < 0 || value >= BT_CODEC_N) return -1;
+    if(!fw_bt_codec_settable() || value < 0 || value >= BT_CODEC_N) return -1;
     char frame[16]; snprintf(frame, sizeof frame, "06b3000C%04X", (unsigned)value);
     return ipc_send_cmd(frame);
 }

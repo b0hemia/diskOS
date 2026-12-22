@@ -471,7 +471,7 @@ static struct {
     uint64_t return_arm;
 } g_local_publication;
 enum { OTA_BAD = -2, OTA_OTHER, OTA_UNSPECIFIED, OTA_LOCAL };
-static uint64_t g_ota_rx_floor; /* RX only: queue observed empty at or after this time */
+static uint64_t g_ota_rx_floor; /* RX only (rx_receive writes under g_recov_mu for ipc_send_automatic): queue observed empty at or after this time */
 static int g_ota_candidate_mode; /* RX thread, from this A2 alone */
 static struct { /* g_recov_mu */
     int valid, loaded, mode, wire_local;
@@ -949,6 +949,93 @@ static int all_hex(const char*s,int n){
         if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F'))) return 0; }
     return 1;
 }
+/* Output mux mirror (g_out_mux / g_fit_mux / revision) after a frame or report put the player on mux `next` (-1 unknown).
+ * Under g_tx_mu. */
+static void mux_mirror_locked(int next, unsigned generation){
+    int previous = g_out_mux_gen == generation ? g_fit_mux : -1;
+    if(next < 0 || (next != previous && !(previous < 0 && next == 6))){
+        g_mux_revision++;
+        g_fit_pending = -1;
+        fit_cancel_read_locked();
+    }
+    g_fit_mux = next;
+    g_out_mux_gen = generation;
+    g_out_mux = next < 0 ? -1 : next == 2;
+}
+/* a6d5 = the player's ack of a 06d5 with the requested value (P273@0x5344c4; UAC: P273@0x524e6c). Counted per value for
+ * the current player generation only: reset at every reattach, never counted while a recovery is pending. [g_recov_mu] */
+static unsigned g_wm_replies[7];
+static uint64_t g_wm_after;   /* last 06d5 send, for RX freshness only */
+static int g_wm_seen;         /* fresh input mode, independent of the ack count */
+static struct { int value; unsigned need; } g_wm_expect;   /* the receiver's 06d5: ack number `need` of value; 0 = none */
+static uint64_t g_lock_sequence;     /* [g_recov_mu] g_source_sequence when 0657 2 was queued */
+static _Atomic int g_lock_released;  /* a 0657/06d5 other than the lock was queued after it */
+static void mode_report_locked(int mode, int fresh);
+void ipc_workmode_expect(int value, unsigned generation, unsigned need){
+    pthread_mutex_lock(&g_recov_mu);
+    g_wm_expect.value = value;
+    g_wm_expect.need = generation == g_generation && !g_rx_reopen ? need : 0;
+    pthread_mutex_unlock(&g_recov_mu);
+}
+static void ipc_note_a6d5(const char *buf, int n){
+    if(n != 12 || memcmp(buf, "a6d5000C", 8) || !all_hex(buf + 8, 4)) return;
+    char h[5] = {buf[8], buf[9], buf[10], buf[11], 0};   /* the receive buffer is reused and never terminated */
+    int v = (int)strtol(h, NULL, 16);
+    if(v < 0 || v > 6) return;
+    pthread_mutex_lock(&g_recov_mu);
+    if(!g_rx_reopen){
+        g_wm_replies[v]++;
+        /* 06d5 applies the mode, then acks, on one thread and one queue (P273@0x534484, 0x5344c4), and its a607 is sent only on a
+         * change (P273@0x533274): the ack of this request is the source report. One with a lower count belongs to an older request. */
+        if(g_wm_expect.need && v == g_wm_expect.value && g_wm_replies[v] >= g_wm_expect.need){
+            g_wm_expect.need = 0;
+            mode_report_locked(v == 5 ? 10 : 8, 1);
+        }
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+}
+/* 2 also has matching source evidence. This never counts as a reply. */
+int ipc_workmode_replies(int value, unsigned generation, unsigned *count){
+    int ok = 0;
+    pthread_mutex_lock(&g_recov_mu);
+    if(value >= 0 && value <= 6 && generation == g_generation && !g_rx_reopen){
+        *count = g_wm_replies[value];
+        ok = ((value == 0 && g_wm_seen == 8) || (value == 3 && g_wm_seen == 6) || (value == 5 && g_wm_seen == 10)) ? 2 : 1;
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+    return ok;
+}
+/* a824 = V2.73's report of the SPDIF choice after an output change: 1 = SPDIF (mux 4), 0 = not (mux 6); P273@0x5333d4-0x5333f0
+ * sends (mux == 4). Generation scoped; V2.73 only (g_dlna_guard). Mirrors the mux unless it is BT or USB DAC. [g_recov_mu]
+ * Armed 1 = after a 06d5; 2 = by the 0824 query alone: 0 then only means "not SPDIF", so the mux mirror stays as it is. */
+static unsigned g_a824_seq, g_a824_gen; static int g_a824_val = -1, g_a824_armed;
+static void ipc_note_a824(const char *buf, int n){
+    if(!g_dlna_guard || n != 12 || memcmp(buf, "a824000C", 8) || !all_hex(buf + 8, 4)) return;
+    char h[5] = {buf[8], buf[9], buf[10], buf[11], 0};
+    int v = (int)strtol(h, NULL, 16);
+    if(v != 0 && v != 1) return;
+    pthread_mutex_lock(&g_recov_mu);
+    if(!g_rx_reopen){
+        pthread_mutex_lock(&g_tx_mu);
+        int cur = g_out_mux_gen == g_generation ? g_fit_mux : -1;
+        if(g_a824_armed && cur != 2 && cur != 3){
+            g_a824_val = v; g_a824_gen = g_generation; g_a824_seq++;
+            if(g_a824_armed == 1) mux_mirror_locked(v ? 4 : 6, g_generation);
+        }
+        pthread_mutex_unlock(&g_tx_mu);
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+}
+/* Latest a824 of the current generation: SPDIF 0/1, or -1 (none / recovery pending). *seq advances per report. */
+int ipc_spdif_report(unsigned *generation, unsigned *seq){
+    int v = -1;
+    pthread_mutex_lock(&g_recov_mu);
+    pthread_mutex_lock(&g_tx_mu);
+    if(!g_rx_reopen && g_a824_val >= 0 && g_a824_gen == g_generation){ v = g_a824_val; *generation = g_a824_gen; *seq = g_a824_seq; }
+    pthread_mutex_unlock(&g_tx_mu);
+    pthread_mutex_unlock(&g_recov_mu);
+    return v;
+}
 
 /* a408 has no request token. Keep unresolved requests by player queue,
  * directory and offset so a lost reply only blocks reuse of its own key. */
@@ -968,6 +1055,8 @@ static struct {
 } g_folder;   /* g_recov_mu */
 static folder_key_t g_folder_unresolved[FOLDER_UNRESOLVED_MAX];   /* g_recov_mu */
 static int g_folder_unresolved_count;
+static int g_folder_always_replies;   /* g_recov_mu; V2.73: see ipc_folder_always_replies */
+static int g_folder_empty;   /* g_recov_mu; empty replies of this generation that no outstanding request could claim yet */
 
 static int folder_same_player(const folder_key_t *key){
     return g_tx_bound && key->player_dev == g_tx_bound_dev && key->player_ino == g_tx_bound_ino;
@@ -975,6 +1064,7 @@ static int folder_same_player(const folder_key_t *key){
 
 static void folder_reattach(unsigned generation){
     g_folder.delivered = 0;
+    g_folder_empty = 0;
     g_folder.generation = generation;
     if(g_folder.state == FOLDER_WAIT) g_folder.state = FOLDER_DRAIN;
     if(g_folder.state == FOLDER_READY ||
@@ -1080,15 +1170,36 @@ static int folder_page_decode(const char *buf, int n, const char *dir, int offse
     return 1;
 }
 
+/* A failed or past-the-end listing: total 0 without JSON, or an empty array. It names no directory. */
+static int folder_empty_reply(const char *buf, int n){
+    return (n == 12 && !memcmp(buf + 4, "000C0000", 8)) ||
+           (n == 14 && !memcmp(buf + 4, "000E", 4) && all_hex(buf + 8, 4) && !memcmp(buf + 12, "[]", 2));
+}
+
+/* Every request gets one reply, so as many empty ones as requests still outstanding means that all of those failed. */
+static void folder_settle_empty(void){
+    int current = g_folder.state == FOLDER_WAIT || g_folder.state == FOLDER_DRAIN;
+    if(g_folder_empty < current + g_folder_unresolved_count) return;
+    if(current) g_folder.state = FOLDER_IDLE;
+    g_folder_unresolved_count = g_folder_empty = 0;
+}
+
 static void folder_on_reply(const char *buf, int n, int drain_only){
     pthread_mutex_lock(&g_recov_mu);
     if(!g_rx_reopen && g_folder.generation == g_generation){
+        if(!drain_only && g_folder_always_replies && g_tx_bound && folder_empty_reply(buf, n)){
+            g_folder_empty++;
+            folder_settle_empty();
+            pthread_mutex_unlock(&g_recov_mu);
+            return;
+        }
         if(folder_same_player(&g_folder.key) &&
            (g_folder.state == FOLDER_DRAIN ||
             (!drain_only && g_folder.state == FOLDER_WAIT))){
             int rc = folder_page_decode(buf, n, g_folder.key.dir, g_folder.key.offset, &g_folder.page);
             if (rc > 0) {
                 g_folder.state = g_folder.state == FOLDER_WAIT ? FOLDER_READY : FOLDER_IDLE;
+                folder_settle_empty();
                 pthread_mutex_unlock(&g_recov_mu);
                 return;
             }
@@ -1105,6 +1216,7 @@ static void folder_on_reply(const char *buf, int n, int drain_only){
             if(!folder_same_player(key) || folder_page_decode(buf, n, key->dir, key->offset, NULL) <= 0)
                 continue;
             *key = g_folder_unresolved[--g_folder_unresolved_count];
+            folder_settle_empty();
             break;
         }
     }
@@ -1236,6 +1348,7 @@ static struct {
 static uint64_t g_transport_wire_ms; static int g_transport_wire_have; /* [g_tx_mu] QUIET clock (see above) */
 static int g_play_seen; /* [g_tx_mu] a play/transport frame reached the wire or a play key was seen, ever in this process */
 static int g_battery_pause_pass; /* [g_tx_mu] one admitted pause after a failed drain */
+static int g_output_bound; /* [g_tx_mu] this 0666 / 0657 belongs to an output switch planned on one V2.73 player */
 static int a2_report_loaded(void){
     return g_a2_report.have_track && g_a2_report.player_confirmed && !g_a2_report.provisional;
 }
@@ -1274,6 +1387,33 @@ static void battery_stop_report_locked(uint64_t at){
 }
 static void conv_on_reply(const char*buf,int n);   /* still-image conversion (end of file) */
 static void conv_new_generation(unsigned generation);
+/* The player's external mode, from a607 or from the ack of the receiver's 06d5. Under g_recov_mu, no reattach pending. */
+static void mode_report_locked(int mode, int fresh){
+    if(mode==10 && adopt_ready_locked()){ adopt_begin_locked(); adopt_locked(); }
+    if(mode!=g_player_mode){
+        g_mode_change_sequence++;
+        if(g_player_mode >= 0 || mode != 8) memset(&g_ota_audio, 0, sizeof g_ota_audio);
+    }
+    g_player_mode_fresh = fresh;
+    g_ota_audio.wire_local = mode == 8 && g_player_mode_fresh;
+    if(g_wm_after) g_wm_seen = g_player_mode_fresh && g_ota_rx_floor > g_wm_after ? mode : 0;
+    if(mode==10 && (g_local_publication.state==LOCAL_OPEN ||
+        g_local_publication.state==LOCAL_RESERVED))
+        g_local_publication.state=LOCAL_BLOCKED;   /* wire AirPlay: no receiver frame is a Local frame */
+    if(mode==8 && (g_local_publication.state==LOCAL_RETURN_READY ||
+       (g_local_publication.state==LOCAL_BLOCKED && g_player_mode==10))){
+        g_local_publication.state=LOCAL_OPEN;
+        g_local_publication.return_arm=0;
+    }
+    if(receiver_owned_locked()){
+        if(g_receiver_selected && mode!=10){
+            g_receiver_arm=0; memset(&g_receiver_meta,0,sizeof g_receiver_meta);
+            memset(g_receiver_ids,0,sizeof g_receiver_ids); memset(g_receiver_fields,0,sizeof g_receiver_fields);
+            g_receiver_meta.generation=g_generation;
+        } else if(mode==10) g_receiver_selected=1;
+    }
+    g_player_mode=mode; g_source_sequence++;
+}
 static void parse_frame(const char*buf,int n){
     int startup_folder_stale = g_rx_startup_folder_prefix > 0;
     if(startup_folder_stale) g_rx_startup_folder_prefix--;
@@ -1403,6 +1543,12 @@ static void parse_frame(const char*buf,int n){
             if(g_ota_candidate_mode != OTA_UNSPECIFIED) g_ota_audio.mode = g_ota_candidate_mode;
             if(g_a2_candidate.have_track) g_ota_audio.loaded = 1;
             g_ota_audio.received = g_ota_rx_floor;
+            /* Only explicit LOCAL after the wait, never inherited metadata. */
+            if(g_wm_after && g_ota_rx_floor > g_wm_after){
+                if(g_ota_candidate_mode == OTA_OTHER && g_wm_seen == 8) g_wm_seen = 0;
+                if(g_ota_candidate_mode == OTA_LOCAL && g_ota_rx_floor > g_wm_after + 5000)
+                    g_wm_seen = !g_wm_seen || g_wm_seen == 8 ? 8 : -1;
+            }
         }
         if(complete && accepted && !pending && !g_rx_reopen && generation==g_generation){
             g_confirmed=1;
@@ -1458,6 +1604,10 @@ static void parse_frame(const char*buf,int n){
     } else if(buf[0]=='a'&&buf[1]=='7'&&buf[2]=='1'&&buf[3]=='0'){
         int cap=ipc_a710_cap(buf,n);
         if(cap>=0){ pthread_mutex_lock(&g_mu); g_player_max_vol=cap; pthread_mutex_unlock(&g_mu); }
+    } else if(!memcmp(buf, "a6d5", 4)){
+        if(!old_prefix && !startup_folder_stale) ipc_note_a6d5(buf, n);
+    } else if(!memcmp(buf, "a824", 4)){
+        if(!old_prefix && !startup_folder_stale) ipc_note_a824(buf, n);
 #ifdef DISKOS_TEST_OUTPUTS
     } else if(n == 12 && (!memcmp(buf, "a60a000C0212", 12) || !memcmp(buf, "a60a000C0213", 12))){
         atomic_fetch_add_explicit(&g_usb_notice, 1, memory_order_relaxed);
@@ -1472,32 +1622,9 @@ static void parse_frame(const char*buf,int n){
         int mode=(int)strtol(h,0,16);
         if(mode!=8) atomic_fetch_add_explicit(&g_nonlocal_seq, 1, memory_order_relaxed);   /* re-assert before a 0100 */
         pthread_mutex_lock(&g_recov_mu);
-        if(!g_rx_reopen){
-            if(mode==10 && adopt_ready_locked()){ adopt_begin_locked(); adopt_locked(); }
-            if(mode!=g_player_mode){
-                g_mode_change_sequence++;
-                if(g_player_mode >= 0 || mode != 8) memset(&g_ota_audio, 0, sizeof g_ota_audio);
-            }
-            g_player_mode_fresh = !old_prefix && !startup_folder_stale &&
-                (!g_folder_startup_unknown || g_generation != 0 || g_ota_rx_floor);
-            g_ota_audio.wire_local = mode == 8 && g_player_mode_fresh;
-            if(mode==10 && (g_local_publication.state==LOCAL_OPEN ||
-                g_local_publication.state==LOCAL_RESERVED))
-                g_local_publication.state=LOCAL_BLOCKED;   /* wire AirPlay: no receiver frame is a Local frame */
-            if(mode==8 && (g_local_publication.state==LOCAL_RETURN_READY ||
-               (g_local_publication.state==LOCAL_BLOCKED && g_player_mode==10))){
-                g_local_publication.state=LOCAL_OPEN;
-                g_local_publication.return_arm=0;
-            }
-            if(receiver_owned_locked()){
-                if(g_receiver_selected && mode!=10){
-                    g_receiver_arm=0; memset(&g_receiver_meta,0,sizeof g_receiver_meta);
-                    memset(g_receiver_ids,0,sizeof g_receiver_ids); memset(g_receiver_fields,0,sizeof g_receiver_fields);
-                    g_receiver_meta.generation=g_generation;
-                } else if(mode==10) g_receiver_selected=1;
-            }
-            g_player_mode=mode; g_source_sequence++;
-        }
+        if(!g_rx_reopen)
+            mode_report_locked(mode, !old_prefix && !startup_folder_stale &&
+                               (!g_folder_startup_unknown || g_generation != 0 || g_ota_rx_floor));
         pthread_mutex_unlock(&g_recov_mu);
     }
     /* NB: for playback the player emits a103/a2/a714 to /ui (a2=state/love/work_mode/track, a103=position,
@@ -1550,6 +1677,9 @@ static int rx_do_reopen(void){
     pthread_mutex_lock(&g_recov_mu);
     pthread_mutex_lock(&g_tx_mu);
     bind_player_locked(nw, peer, g_generation + 1u);
+    memset(g_wm_replies, 0, sizeof g_wm_replies);
+    g_wm_expect.need = 0;
+    g_wm_after = 0; g_wm_seen = 0; g_a824_val = -1; g_a824_armed = 0;
     int paired = g_tx_bound;
     pthread_mutex_unlock(&g_tx_mu);
     pthread_mutex_unlock(&g_recov_mu);
@@ -1568,7 +1698,7 @@ static int rx_do_reopen(void){
     pthread_mutex_lock(&g_recov_mu);
     g_rx_reopen = 0; g_rx_dev = d; g_rx_ino = io; g_rx_ready = 1; g_reconnected = 1;
     g_player_mode = -1; g_player_mode_fresh = 0;
-    g_source_sequence = g_mode_change_sequence = 0;
+    g_source_sequence = g_mode_change_sequence = g_lock_sequence = 0;
     g_arm_request = g_arm_ack = 0; g_obs_id = g_adopt_id = 0; screen_new_generation();
     charge_new_generation();
     unsigned generation=g_generation;
@@ -1602,7 +1732,9 @@ retry_pair:
 static ssize_t rx_receive(const struct timespec *deadline){
     uint64_t before = receiver_now_ms();
     struct mq_attr attr;
-    if(mq_getattr(g_rx, &attr) == 0 && !attr.mq_curmsgs) g_ota_rx_floor = before;
+    if(mq_getattr(g_rx, &attr) == 0 && !attr.mq_curmsgs){
+        pthread_mutex_lock(&g_recov_mu); g_ota_rx_floor = before; pthread_mutex_unlock(&g_recov_mu);
+    }
     return mq_timedreceive(g_rx, g_rxbuf, g_rxbufsz, NULL, deadline);
 }
 
@@ -1824,6 +1956,7 @@ void ipc_source_snapshot(ipc_source_evidence *out){
     out->mode_change_sequence=g_mode_change_sequence;
     out->arm_id=g_arm_ack; out->arm_sequence=g_arm_sequence; out->adopt_id=g_adopt_id;
     out->mode=g_player_mode; out->valid=g_rx_ready && !g_rx_reopen;
+    out->lock_sequence=g_lock_sequence; out->lock_released=atomic_load(&g_lock_released);
     pthread_mutex_unlock(&g_recov_mu);
 }
 uint64_t ipc_source_arm(unsigned generation){
@@ -2135,7 +2268,16 @@ static int ipc_send_wire_locked(const char*frame, int policy, unsigned generatio
         }
     }
     int check_peer = level || !strcmp(frame, "07140008") ||
-                     !strcmp(frame, "0666000C0002") || !strcmp(frame, "06d5000C0006");
+                     !strcmp(frame, "0666000C0002") || !strcmp(frame, "06d5000C0006") ||
+                     (g_output_bound && (!strncmp(frame, "0666", 4) || !strncmp(frame, "0657", 4)));
+    if(!strncmp(frame, "06d5", 4) ||
+       (g_dlna_guard && policy == SEND_USER && !strcmp(frame, "0201000C0000"))){
+        if(folder_peer_locked(generation) != 1){
+            if(g_rx_ready && generation == g_generation && !g_tx_bound) g_rx_reopen = 1;
+            return -1;
+        }
+        check_peer = 1;
+    }
 #ifdef DISKOS_TEST_OUTPUTS
     if(!strncmp(frame, "0642", 4) || !strncmp(frame, "0666", 4) ||
        !strncmp(frame, "0657", 4)){
@@ -2258,6 +2400,14 @@ static int transport_frame(const char *f){
     return !strncmp(f,"0100",4) || folder_first_frame(f) || !strncmp(f,"0102",4) ||
            !strncmp(f,"0103",4) || !strncmp(f,"0201",4);
 }
+/* V2.73 one-shot work mode "06d5000C<V>" (IPC.md:116): V 0..6, else -1. Output mux it leaves behind: 6 = BT output
+ * (0666 2), 2 = USB DAC output (3); the rest depend on stock's SPDIF choice, unknown until a824 reports it (-1). */
+static int work06d5_value(const char *frame){
+    if(strlen(frame) != 12 || memcmp(frame, "06d5000C", 8) || !all_hex(frame + 8, 4)) return -1;
+    int v = (int)strtol(frame + 8, NULL, 16);
+    return v <= 6 ? v : -1;
+}
+static int work06d5_mux(int v){ return v == 6 ? 2 : v == 2 ? 3 : -1; }
 static int ipc_send_locked(const char *frame, int policy, unsigned generation){
     int transport = transport_frame(frame);
     if((g_battery_stop_owned || g_checked_close_owned) && transport && !g_battery_pause_pass) return -1;
@@ -2266,8 +2416,10 @@ static int ipc_send_locked(const char *frame, int policy, unsigned generation){
     unsigned nonlocal = atomic_load_explicit(&g_nonlocal_seq, memory_order_relaxed);
     /* Restore before output mux, work/source mode or USB gadget changes, even
      * between polls. A failed restoration refuses the departure frame. */
-    int bt_work_mode = !strcmp(frame, "06d5000C0006");
-    int departure = bt_work_mode || !strncmp(frame, "0666", 4) ||
+    int w6 = work06d5_value(frame);
+    int work_mode = w6 >= 0;
+    int bt_work_mode = w6 == 6;
+    int departure = work_mode || !strncmp(frame, "0666", 4) ||
                     !strncmp(frame, "0657", 4) || !strncmp(frame, "0642", 4);
     if(g_checked_close_owned && (departure || !strncmp(frame, "0806", 4))) return -1;
     if(departure && bt_autonext_restore(policy, generation) != 0) return -1;
@@ -2277,32 +2429,31 @@ static int ipc_send_locked(const char *frame, int policy, unsigned generation){
         frame = "0647000C0001";
     }
     int rc = ipc_send_wire_locked(frame, policy, generation);
-    if(rc == 0 && g_dlna_guard && (bt_work_mode || !strncmp(frame, "0657", 4))){
+    if(rc == 0 && g_dlna_guard && (work_mode || !strncmp(frame, "0657", 4))){
         g_local_asserted.valid = (g_tx_dev || g_tx_ino) &&
-                                 (bt_work_mode || !strcmp(frame, "0657000C0008"));
+                                 (work_mode ? (w6 != 1 && w6 != 3 && w6 != 5) : !strcmp(frame, "0657000C0008"));
         g_local_asserted.gen = generation;
         g_local_asserted.seq = nonlocal;
+        atomic_store(&g_lock_released, strcmp(frame, "0657000C0002") != 0);   /* the player takes frames in order: this one ends the lock */
         g_local_asserted.dev = g_tx_dev;
         g_local_asserted.ino = g_tx_ino;
     }
-    if(rc == 0 && (bt_work_mode || !strncmp(frame, "0666", 4))){
+    if(rc == 0 && g_dlna_guard && !g_a824_armed && !strcmp(frame, "08240008")) g_a824_armed = 2;
+    if(rc == 0 && (work_mode || !strncmp(frame, "0666", 4))){
         int next = -1;
         if(bound_player_locked(generation)){
-            if(bt_work_mode)
-                next = 2;
+            if(work_mode)
+                next = work06d5_mux(w6);
             else if(strlen(frame) == 12 && !memcmp(frame, "0666000C", 8) && all_hex(frame + 8, 4))
                 next = (int)strtol(frame + 8, NULL, 16);
         }
 
-        int previous = g_out_mux_gen == generation ? g_fit_mux : -1;
-        if(next < 0 || (next != previous && !(previous < 0 && next == 6))){
-            g_mux_revision++;
-            g_fit_pending = -1;
-            fit_cancel_read_locked();
+        if(g_dlna_guard){
+            g_a824_val = -1;
+            g_a824_armed = work_mode && w6 != 2 && w6 != 6;
+            if(work_mode){ g_wm_after = receiver_now_ms(); g_wm_seen = 0; }
         }
-        g_fit_mux = next;
-        g_out_mux_gen = generation;
-        g_out_mux = next < 0 ? -1 : next == 2;
+        mux_mirror_locked(next, generation);
     }
     if(rc == 0 && !strncmp(frame, "0715", 4)){
         g_fit_pending = (int)strtol(frame + 8, NULL, 16);
@@ -2313,10 +2464,10 @@ static int ipc_send_locked(const char *frame, int policy, unsigned generation){
     if(rc == 0 && departure){
         /* The UI retains its old BT MAC across partial route failures. Once a
          * departure lands, require BT mux + Local work-mode before re-entry. */
-        if(bt_work_mode || !strncmp(frame, "0666", 4))
+        if(work_mode || !strncmp(frame, "0666", 4))
             g_bt_autonext.bt_mux = bt_work_mode || !strcmp(frame, "0666000C0002");
         g_bt_autonext.departed = !g_bt_autonext.bt_mux ||
-                                 (!bt_work_mode && strcmp(frame, "0657000C0008") != 0);
+                                 (!work_mode && strcmp(frame, "0657000C0008") != 0);
     }
     return rc;
 }
@@ -2366,6 +2517,12 @@ int ipc_folder_dir_valid(const char *dir){
     size_t len = dir ? strnlen(dir, IPC_FOLDER_DIR_MAX + 1) : 0;
     return len && len <= IPC_FOLDER_DIR_MAX && dir[0] == '/' && dir[len - 1] != '/' &&
            !strstr(dir, ".m3u") && !strstr(dir, ".M3U");
+}
+
+void ipc_folder_always_replies(int on){
+    pthread_mutex_lock(&g_recov_mu);
+    g_folder_always_replies = on;
+    pthread_mutex_unlock(&g_recov_mu);
 }
 
 int ipc_folder_request(const char *dir, int offset, unsigned generation){
@@ -2880,15 +3037,13 @@ static int ipc_send_user(const char *frame, const unsigned *expected,
         g_transport_seq++; /* cancel recovery even if the transport send fails */
     int pause=g_confirmed && !g_rx_reopen && g_a2_report.player_generation==g_generation &&
               g_a2_report.player_confirmed && !g_a2_report.provisional && g_a2_report.state==0;
-    int rc;
-    if(pass){
-        pthread_mutex_lock(&g_tx_mu);
-        g_battery_pause_pass=1;
-        rc = ipc_send_locked(frame, SEND_USER, g_generation);
-        g_battery_pause_pass=0;
-        pthread_mutex_unlock(&g_tx_mu);
-        if(rc == 0){ g_battery_stop.paused=1; g_battery_stop.pause_serial=g_a2_serial; }
-    } else rc = ipc_send_internal(frame, SEND_USER, g_generation);
+    pthread_mutex_lock(&g_tx_mu);
+    g_battery_pause_pass=pass;
+    g_output_bound=expected && g_dlna_guard;
+    int rc = ipc_send_locked(frame, SEND_USER, g_generation);
+    g_battery_pause_pass=g_output_bound=0;
+    pthread_mutex_unlock(&g_tx_mu);
+    if(pass && rc == 0){ g_battery_stop.paused=1; g_battery_stop.pause_serial=g_a2_serial; }
     if(rc == 0 && !strcmp(frame,"0201000C0000")){
         g_resume_toggle=pause ? 0 : g_transport_seq; g_resume_after_report=g_a2_serial;
     }
@@ -2899,6 +3054,8 @@ static int ipc_send_user(const char *frame, const unsigned *expected,
 int ipc_send_cmd(const char *frame){
     return ipc_send_user(frame, NULL, NULL);
 }
+/* Only while `generation` is attached. V2.73: a 0666 / 0657 sent here (the output switch) also needs the open /player to be the one
+ * RX is attached to. A replacement RX has not seen yet gets nothing: -1, and RX is asked to reattach. */
 int ipc_send_cmd_for_generation(const char *frame, unsigned generation){
     return ipc_send_user(frame, &generation, NULL);
 }
@@ -2943,6 +3100,7 @@ int ipc_fit_edit(int cap, int bt_intent, int new_edit){
     pthread_mutex_lock(&g_tx_mu);
 
     int bt = g_out_mux_gen == g_generation ? g_out_mux : -1;
+    if(g_a824_armed == 1 && bt < 0) cap = -1;   /* no level correction on an unknown source mux */
     if(generation != g_generation || route != g_mux_revision ||
        !g_rx_ready || g_rx_reopen || bt == 1 || (bt_intent && bt < 0) ||
        cap < 0){
@@ -3009,13 +3167,23 @@ int ipc_usb_peer_confirmed(unsigned generation){
     return ok;
 }
 #endif
+/* V2.73 beam lock: queue it only once RX saw /ui empty after the last transport or mode frame (the Local reselect before the lock), so no
+ * older report is still waiting to be read as its answer. RX looks again at least once a second. Under g_recov_mu. */
+static int lock_drained_locked(void){
+    pthread_mutex_lock(&g_tx_mu);
+    int ok = g_ota_rx_floor && (!g_transport_wire_have || g_ota_rx_floor > g_transport_wire_ms);
+    pthread_mutex_unlock(&g_tx_mu);
+    return ok;
+}
 int ipc_send_automatic(const char *frame, unsigned generation){
     pthread_mutex_lock(&g_recov_mu);
     int r=IPC_SEND_DEFERRED;
-    if(generation==g_generation && g_confirmed && !g_rx_reopen){
+    int lock=g_dlna_guard && !strcmp(frame,"0657000C0002");
+    if(generation==g_generation && g_confirmed && !g_rx_reopen && (!lock || lock_drained_locked())){
         r=ipc_send_internal(frame, SEND_AUTOMATIC, generation);
+        if(r==0 && lock) g_lock_sequence=g_source_sequence;
         /* Dispatch and cancellation serialize with RX; a reservation is not a send. */
-        if(r==0 && !strcmp(frame,"0657000C000A") &&
+        if(r==0 && (!strcmp(frame,"0657000C000A") || !strcmp(frame,"06d5000C0005")) &&
            g_receiver_generation==generation && g_receiver_arm){
             g_local_publication.state=LOCAL_BLOCKED;
             g_local_publication.return_arm=0;
