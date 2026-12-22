@@ -1333,9 +1333,11 @@ class AppFlows(unittest.TestCase):
         self.assertEqual(str(app.phase_lbl.cget("text")), "Writing diskOS to the Disc - about 20 minutes")
         self.assertIn("about 20 min left (estimate)", str(app.elapsed_lbl.cget("text")))
         self.assertTrue(str(app.elapsed_lbl.cget("text")).startswith("elapsed 0m0"))   # since the flash began
-        now = app._flash_start + 1000
+        # half a second past the whole second: (start + 1000) - start can come back a hair under 1000.0 in floating
+        # point (for a monotonic clock value in the millions), which int() would truncate to 999 s
+        now = app._flash_start + 1000.5
         self.assertEqual(app._timing_text(now), "elapsed 16m40s - about 4 min left (estimate)")
-        self.assertIn("longer than the usual 20 minutes; keep waiting", app._timing_text(app._flash_start + 1300))
+        self.assertIn("longer than the usual 20 minutes; keep waiting", app._timing_text(app._flash_start + 1300.5))
 
     def test_flashing_screen_says_do_not_unplug_and_blocks_close(self):
         app = self._make()
@@ -1687,22 +1689,29 @@ class AppFlows(unittest.TestCase):
             self.assertFalse(app._scrolling, name)
 
     def test_height_budget_at_125_percent_scrolls_instead_of_clipping(self):
-        app = self._make(scaling=120 / 72)
-        scrolled = []
-        for name in self._budget_states(app):
-            for _ in range(4):
-                self.root.update()
-            h = self.root.winfo_reqheight()
-            self.assertLessEqual(h, gui.MAX_WINDOW_H, (name, h))
-            inner, view = app.body.winfo_reqheight(), int(app._canvas.cget("height"))
-            if inner > view:                       # content taller than the window allows: it must scroll
-                self.assertTrue(app._scrolling, name)
-                self.assertEqual(app._vbar.winfo_manager(), "pack", name)
-                scrolled.append(name)
-            else:
-                self.assertFalse(app._scrolling, name)
-            self.assertEqual(app.foot.winfo_manager() == "pack", name in ("success", "error", "unknown result"))
-        self.assertTrue(scrolled, "at 125% at least one state should need the scrollbar")
+        """At 125% no state is clipped at the real limit; and with the limit lowered to 500 px (so that the answer does
+        not depend on how tall this machine's fonts render: the tallest real state is only a few px over 700) several
+        states must scroll, with the scrollbar shown and the window kept within the limit."""
+        for limit, must_scroll in ((gui.MAX_WINDOW_H, False), (500, True)):
+            with self.subTest(limit=limit), mock.patch.object(gui, "MAX_WINDOW_H", limit):
+                app = self._make(scaling=120 / 72)
+                scrolled = []
+                for name in self._budget_states(app):
+                    for _ in range(4):
+                        self.root.update()
+                    h = self.root.winfo_reqheight()
+                    self.assertLessEqual(h, limit, (name, h))
+                    inner, view = app.body.winfo_reqheight(), int(app._canvas.cget("height"))
+                    if inner > view:                       # content taller than the window allows: it must scroll
+                        self.assertTrue(app._scrolling, name)
+                        self.assertEqual(app._vbar.winfo_manager(), "pack", name)
+                        scrolled.append(name)
+                    else:
+                        self.assertFalse(app._scrolling, name)
+                    self.assertEqual(app.foot.winfo_manager() == "pack", name in ("success", "error", "unknown result"))
+                if must_scroll:
+                    self.assertGreaterEqual(len(scrolled), 2, "at 125% and a 500 px limit most states should need the scrollbar")
+                self.root.destroy()
 
     def test_height_budget_literal_tk_scaling_1_25(self):
         app = self._make(scaling=1.25)
