@@ -179,6 +179,7 @@ GATE_CODES = {
     0xDEAD0011: "the recovery partition does not hold a squashfs",
     0xDEAD0012: "a base component claims to be longer than its partition",
     0xDEAD0013: "the recovery system has unreadable pages",
+    0xDEAD0015: "the flash chip did not identify itself",
 }
 
 
@@ -284,6 +285,9 @@ def refusal_message(verdict, target_ver, confirmed=None):
                 % want.split(" ")[0])
     if verdict["result"] == 0xDEAD000A:
         return "Nothing was written. Unplug the Disc, turn it fully off, enter boot mode again and retry."
+    if verdict["result"] == 0xDEAD0015:
+        return ("Nothing was written. The Disc's flash chip did not identify itself. Unplug the Disc, turn it fully off, "
+                "enter boot mode again and retry.")
     if verdict["result"] == 0xDEAD000B and verdict.get("ecc_bad_page") is not None:
         part = page_region(verdict["ecc_bad_page"])[0]
         return ("Nothing was written: the %s has an unreadable page (page %d). Keep the log and get help; do not use "

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (c) 2026 diskOS contributors */
-/* my_write6.c - diskOS rootfs writer WITH an installed-base gate (X2000 Disc, GD5F2GM7 SPI-NAND, mask-ROM DRAM tool).
+/* my_write6.c - diskOS rootfs writer WITH an installed-base gate (X2000 Disc, SPI-NAND of nand_chip.h, mask-ROM DRAM tool).
  *
  * my_write5 + a gate that runs BEFORE the NAND is unlocked or erased, in the same usbboot session:
  *   1. the host's "flash plan" blob (BLOB) must be well-formed: magic, schema, size, reserved words zero, and its own
@@ -29,7 +29,8 @@
  *   default      production writer
  *   -DPROBE_ONLY reads + reports the base (no blob, no image); contains NO erase/program/unlock code or commands
  *   -DGATE_ONLY  full gate (blob + image + base), stops after the verdict; NO erase/program/unlock code or commands
- * The debug block at DBG keeps my_write5's layout (words 0..103) and adds the gate at words 128..199, 200..241. */
+ * The debug block at DBG keeps my_write5's layout (words 0..103) and adds the gate at words 128..199, 200..241, the
+ * flash chip at 122..125 and, in the production writer, the tries of a block that failed at 32, 33, 104..121. */
 typedef unsigned int u32; typedef unsigned char u8;
 #include "sha256_min.h"
 
@@ -227,6 +228,7 @@ static void cdt_init_read(void){
     cdt_write(6, CDT_LINK(0,2,0), (1u<<25)|CDT_XFER(1,0,1,0x0f), 0,1);   /* hw OIP poll */
     cdt_write(7, CDT_LINK(0,0,0), CDT_XFER(2,8,1,0x0b), 0,0);            /* READ_CACHE */
     cdt_write(8, 0,0,0,0); cdt_write(9, 0,0,0,0); cdt_write(10,0,0,0,0); cdt_write(11,0,0,0,0);   /* no write templates */
+    cdt_write(12,CDT_LINK(0,0,0), CDT_XFER(0,8,1,0x9f), 0,0);            /* RDID after 8 dummy clocks */
 }
 #ifndef NO_WRITE_CODE
 __attribute__((noinline)) static void cdt_init_write(void){
@@ -244,15 +246,45 @@ static int get_feature(u32 addr, u32 *out){ u32 v=0; cmd(CMD_GET_FEATURE,1,addr,
 static int read_page(u32 page,u32 col,u8*dst,u32 len){
     cmd(CMD_PARD,0,page,3,0,0,0); if(clr_end())return -2;
     cmd(CMD_FRCH,len,col,ADDRLEN,8,1,0); return rd((u32*)dst,len);}
+#define DBG   0xa0a00000u
+#ifndef HOST_SIM
+#define DBGP  ((volatile u32 *)DBG)
+#endif
+#include "nand_chip.h"
+/* the chip in the debug block, and for the pages whose status was accepted: */
+#define K_ID    122u        /* the last READ ID answer, first byte lowest */
+#define K_CHIP  123u        /* 0x100 | CHIP_*: whose rule was used; 0x200 = no usable ID, refused; 0 = not read */
+#define K_MAX   124u        /* XT26G02C: the highest status nibble, in how many pages << 8 */
+#define K_ODD   125u        /* XT26G02C: pages with a status nibble the datasheet does not describe (9..14) */
+/* The production writer: the status that decided the last operation and how waiting for it ended. */
+#ifndef NO_WRITE_CODE
+#define C0_NONE 0xFFFFFFFFu
+static u32 g_c0, g_wait;
+#define KEEP_C0(v)   (g_c0 = (v))
+#define KEEP_WAIT(r) (g_wait = (u32)((r) == -2))
+#else
+#define KEEP_C0(v)   ((void)0)
+#define KEEP_WAIT(r) ((void)0)
+#endif
 /* A data page read with its on-die ECC verdict: 0 clean, 1 corrected, -1 uncorrectable, -2 read failure.
- * C0 ECCS (bits 5:4) after PAGE_READ: 00 clean, 01/11 corrected, 10 uncorrectable (GD5F2GM7 datasheet). */
+ * What C0 says after PAGE_READ depends on the chip (nand_chip.h). ECC_REFUSED counts as corrected here, as it always did. */
 static int read_page_ecc(u32 page, u8 *dst){
-    u32 st;
+    u32 st, ecc;
+    KEEP_C0(C0_NONE);
     cmd(CMD_PARD,0,page,3,0,0,0); if(clr_end()) return -2;
     if(get_feature(ADDR_STATUS, &st)) return -2;
-    if(((st >> 4) & 3u) == 2u) return -1;
+    KEEP_C0(st);
+    ecc = ecc_verdict(st);
+    if(ecc == ECC_LOST) return -1;
+    if(g_chip == CHIP_XT26 && ecc != ECC_CLEAN){
+        volatile u32 *dbg = DBGP;
+        u32 n = (st >> 4) & 15u, top = dbg[K_MAX] & 255u;
+        if(n > top) dbg[K_MAX] = n;
+        if(n >= top) dbg[K_MAX] += 256u;
+        if(n > 8u) dbg[K_ODD]++;
+    }
     cmd(CMD_FRCH,2048,0,ADDRLEN,8,1,0); if(rd((u32*)dst,2048)) return -2;
-    return ((st >> 4) & 3u) ? 1 : 0;
+    return ecc != ECC_CLEAN;
 }
 #define PAGE_SZ 2048u
 #define MAXTRIES 6u
@@ -291,11 +323,9 @@ static int oob_verdict(u32 pb, int gate){
 }
 
 /* ---- the base gate -------------------------------------------------------------------------------------------- */
-#define DBG   0xa0a00000u
 #define BLOB  0xa0b00000u
 #define SRC   0xa1000000u
 #ifndef HOST_SIM
-#define DBGP  ((volatile u32 *)DBG)
 #define BLOBP ((const volatile u32 *)BLOB)
 #define SRCP  ((const u8 *)SRC)
 #define SRC_AT(off) ((const u8*)(SRC + (u32)(off)))   /* the image at byte offset off */
@@ -510,6 +540,17 @@ static int base_gate(volatile u32 *dbg){
      * datasheet - the exact value is recorded in dbg and qualified by the PROBE_ONLY run). Anything else means
      * something changed the NAND before us. */
     if(!power_on_state(a0, b0)) return (dbg[G_RESULT] = 0xDEAD000Au), 0;   /* power-cycle and retry */
+    /* which chip, before the first page whose status counts: two equal answers that say something, three times in the one
+     * form, then three times in the other. A chip that does not identify itself is refused: the wrong rule could pass a
+     * page the stock kernel cannot read. */
+    for(i = 0; i < 6u; i++){
+        a0 = chip_id(i < 3u ? 12u : 2u);
+        dbg[K_ID] = b0 = chip_id(i < 3u ? 12u : 2u);
+        if(a0 == b0 && a0 != 0xFFFFFFFFu && a0 != 0u) break;
+    }
+    if(i == 6u){ dbg[K_CHIP] = 0x200u; return (dbg[G_RESULT] = 0xDEAD0015u), 0; }     /* power-cycle and retry */
+    g_chip = chip_of(a0);
+    dbg[K_CHIP] = 0x100u | g_chip;
     /* 4. the base partitions */
     for(i = 0; i < 3u; i++){
         r = hash_partition(dbg, i, expect ? bl[8u + i * 9u] : 0u, expect, &corr);
@@ -541,43 +582,85 @@ __attribute__((noinline)) static int wait_ready(u32*stout){u32 st,g=0;
     do{if(++g>GUARD)return -1; cmd(CMD_GET_FEATURE,1,ADDR_STATUS,1,0,1,0); if(rd(&st,1))return -2;}while(st&ST_OIP);
     if(stout)*stout=st; return 0;}
 __attribute__((noinline)) static int block_erase(u32 page){u32 st; int r;
+    KEEP_C0(C0_NONE);
     cmd(CMD_WREN,0,0,0,0,0,0); if(clr_end())return -10;
     cmd(CMD_BERASE,0,page,3,0,0,0); if(clr_end())return -11;
-    r=wait_ready(&st); if(r)return -12;
+    r=wait_ready(&st); KEEP_WAIT(r); if(r)return -12;
+    KEEP_C0(st);
     if(st&ST_EFAIL)return -13;
     return 0;}
 __attribute__((noinline)) static int program_page(u32 page,u8*src){u32 st; int r;
+    KEEP_C0(C0_NONE);
     cmd(CMD_WREN,0,0,0,0,0,0); if(clr_end())return -20;
     cmd(CMD_PLOAD,2048,0,2,0,1,1); if(wr_bulk((u32*)src,2048))return -21;
     cmd(CMD_PEXEC,0,page,3,0,0,0); if(clr_end())return -22;
-    r=wait_ready(&st); if(r)return -23;
+    r=wait_ready(&st); KEEP_WAIT(r); if(r)return -23;
+    KEEP_C0(st);
     if(st&ST_PFAIL)return -24;
     return 0;}
 #define PART_END (START_BLOCK + NLOGBLOCKS + 64u)
 #define MAXBAD   64u
+/* The tries of the last block that needed more than one, for the log: they decide nothing. */
+#define A_NTRY     32u   /* tries recorded at A_TRY ... */
+#define A_TRYBLK   33u   /* ... for this block */
+#define A_TRY     104u   /* 104..121: per try {step << 28 | detail << 24 | page of the block} {C0 | TR_* flags}
+                          * {first wrong byte: its place << 16 | wanted << 8 | read} */
+#define TR_C0     (1u << 24)   /* C0 was read; it is the status that decided the try */
+#define TR_BYTES  (1u << 26)   /* verify: the bytes of that page were compared ... */
+#define TR_SAME   (1u << 27)   /* ... and all of them are right, whatever the status says */
+#define AS_RESET    1u
+#define AS_FEAT     2u
+#define AS_ERASE    3u
+#define AS_PROG     4u
+#define AS_VERIFY   5u
+static void keep_try(volatile u32 *dbg, u32 pb, u32 t, u32 what, u32 flags, u32 diff){
+    dbg[A_TRY + 3u*t] = what;
+    dbg[A_TRY + 3u*t + 1u] = (g_c0 & 0xFFu) | (g_c0 != C0_NONE ? TR_C0 : 0u) | flags;
+    dbg[A_TRY + 3u*t + 2u] = diff;
+    dbg[A_TRYBLK] = pb; dbg[A_NTRY] = t + 1u;
+}
+/* Every page of the block against its source. 0 when each has an accepted status and the right bytes, else detail << 24 |
+ * page: 1 not correctable, 2 read failure, 3 wrong bytes under an accepted status, 4 refused (not in this build). The
+ * bytes of a page with status 1 or 4 are compared too, for *flags and *diff only. */
+__attribute__((noinline)) static u32 verify_block(u32 page, const u8 *src, u32 *flags, u32 *diff){
+    u32 k, i;
+    int r;
+    u8 rb[2048] __attribute__((aligned(4)));
+    for(k=0;k<64u;k++){
+        r = read_page_ecc(page+k, rb);
+        if(r == -1){ cmd(CMD_FRCH,2048,0,ADDRLEN,8,1,0); if(rd((u32*)rb,2048)) return (ecc_verdict(g_c0) == ECC_REFUSED ? 4u : 1u) << 24 | k; }
+        else if(r < 0) return 2u << 24 | k;
+        for(i=0;i<PAGE_SZ && rb[i] == src[k*PAGE_SZ+i];i++);
+        if(r >= 0 && i == PAGE_SZ) continue;
+        *flags = TR_BYTES | (i == PAGE_SZ ? TR_SAME : 0u);
+        if(i < PAGE_SZ) *diff = (i << 16) | ((u32)src[k*PAGE_SZ+i] << 8) | rb[i];
+        return (r >= 0 ? 3u : ecc_verdict(g_c0) == ECC_REFUSED ? 4u : 1u) << 24 | k;
+    }
+    return 0;
+}
 static int is_bad(u32 pb, const u32 *bl, u32 n){ u32 i; for(i=0;i<n;i++){ if(bl[i]==pb) return 1; } return 0; }
 __attribute__((noinline)) static int write_block_verify(volatile u32 *dbg, u32 pb, const u8 *src, u32 *tries_out){
-    u32 t, k, i;
-    int er, pr;
-    u8 rb[2048] __attribute__((aligned(4)));
+    u32 t, k, what, flags, diff;
+    int r;
     u32 page = pb*64u;
     for(t=0;t<MAXTRIES;t++){
+        flags = diff = 0; KEEP_C0(C0_NONE);
         if(t>0){
-            if(nand_reset()!=0) continue;
-            if(set_features()!=0) continue;
+            what = AS_RESET << 28;
+            if(nand_reset()!=0) goto failed;
+            what = AS_FEAT << 28;
+            if(set_features()!=0) goto failed;
         }
         dbg[G_ERASING] = 1u;
-        er = block_erase(page);
-        if(er) continue;
-        pr = 0;
-        for(k=0;k<64u;k++){ pr = program_page(page+k, (u8*)(src + k*PAGE_SZ)); if(pr) break; }
-        if(pr) continue;
-        pr = 0;
-        for(k=0;k<64u && !pr;k++){
-            if(read_page_ecc(page+k, rb)<0){ pr = 1; break; }
-            for(i=0;i<PAGE_SZ;i++){ if(rb[i] != src[k*PAGE_SZ+i]){ pr = 1; break; } }
-        }
-        if(!pr){ *tries_out = t+1u; return 0; }
+        r = block_erase(page);
+        if(r){ what = AS_ERASE << 28 | (r == -12 && g_wait ? 5u : (u32)(-r - 10)) << 24; goto failed; }
+        for(k=0;k<64u;k++){ r = program_page(page+k, (u8*)(src + k*PAGE_SZ)); if(r) break; }
+        if(r){ what = AS_PROG << 28 | (r == -23 && g_wait ? 5u : (u32)(-r - 20)) << 24 | k; goto failed; }
+        what = verify_block(page, src, &flags, &diff);
+        if(!what){ *tries_out = t+1u; return 0; }
+        what |= AS_VERIFY << 28;
+failed:
+        keep_try(dbg, pb, t, what, flags, diff);
     }
     *tries_out = MAXTRIES;
     return -1;

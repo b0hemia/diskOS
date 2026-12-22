@@ -42,7 +42,7 @@ class BaseRefused(FlashError):
 # Identified by its exact SHA-256 - not by a code offset - so an older writer that would ignore the base plan can
 # never be started. Its descriptor (magic "DGWD") must also agree on protocol, variant and capacity.
 WRITER_NAME = "my_write6_dram.bin"
-WRITER_SHA256 = "a41b4f058cb29f1a46f7510a3292483a5b540cc03d8b9779249d39850a0bfb37"
+WRITER_SHA256 = "1933ec5d0b00136dfeb0e388d31dc3f5dd09792d59f862e5d20c00ac36ece3f9"
 PLAN_ADDR = "0xa0b00000"
 
 IMG_SIZE = 100663296
@@ -570,6 +570,11 @@ def _flash(image_path, target_ver, log_path, rep, launched, completed, exclusion
                              action=WAIT_THEN_RECOVER)
         d, verdict = res["debug"], res["verdict"]
         d["gate"] = verdict
+        extra = flashresult.chip_lines(raw) + flashresult.try_lines(raw)
+        for line in extra:
+            rep.log(line)
+        if extra:
+            _append_text(flash_log, extra)
         if res["kind"] == "E321":
             raise FlashError("the writer reported a refusal AFTER starting to erase - flash result UNKNOWN",
                              code="E321", action=WAIT_THEN_RECOVER)
@@ -608,9 +613,10 @@ def _flash(image_path, target_ver, log_path, rep, launched, completed, exclusion
             rep.log(line)
             _append_text(flash_log, [line])
         if res["kind"] == "E310":
+            block = flashresult.block_failure(raw) if completed[0] else ""
             e = FlashError(
                 f"flash result UNKNOWN or FAILED (device result [{fcode}] {name}, "
-                f"magic=0x{d['magic']:08X} done=0x{d['done']:08X})",
+                f"magic=0x{d['magic']:08X} done=0x{d['done']:08X}){'; ' + block if block else ''}",
                 code="E310", action=RECOVERABLE if completed[0] else WAIT_THEN_RECOVER)
             e.observed_verdict = verdict
             if completed[0]:

@@ -63,6 +63,10 @@ Other errors (the UNKNOWN instructions above always take priority):
 - F204 (NAND not at power-on state): unplug the Disc, turn it fully off, then
   hold Volume Down and connect USB to enter fresh mask-ROM before retrying.
   E320 with this NAND-state reason requires the same power-off action.
+- F213 (flash chip did not identify itself): nothing was written. Unplug the
+  Disc, turn it fully off, then hold Volume Down and connect USB to enter fresh
+  mask-ROM before retrying. If it repeats, keep the logs and get help.
+  Never bypass the gate.
 - F205/F206/F207/F208 (base pages/markers unreadable or no good blocks),
   F209/F210/F211 (kernel/recovery missing or component exceeds its partition):
   nothing was written and the Disc is unchanged. Retrying, power-cycling or

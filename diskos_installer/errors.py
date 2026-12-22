@@ -71,6 +71,7 @@ DEVICE_RESULT_CODES = {
     0xDEAD0011: ("F210", "REFUSED no squashfs in the recovery partition (nothing written)"),
     0xDEAD0012: ("F211", "REFUSED base component longer than its partition (nothing written)"),
     0xDEAD0013: ("F212", "REFUSED recovery system has unreadable pages (nothing written)"),
+    0xDEAD0015: ("F213", "REFUSED flash chip did not identify itself (nothing written)"),
 }
 
 # For a result that is UNKNOWN after the writer may have started: it may still be running on the Disc by itself.

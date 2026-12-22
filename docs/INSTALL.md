@@ -338,7 +338,7 @@ will not boot. Follow [RECOVERY.txt](../RECOVERY.txt), also included in the Wind
 | E304 | Flashing could not start; nothing was sent to the Disc. Fix the problem shown in the message before retrying. |
 | E310 | Verification failed or the writer returned an unknown result. If completion is uncertain, follow the 25-minute wait first; then restore the complete stock image. |
 | E311 | The writer reported the wrong capacity after flashing. Treat the image as incomplete; restore using a complete matching installer package. |
-| E320 | The firmware base gate refused before writing: nothing was written and the Disc is unchanged. Read the reason on the line before the error and follow the matching F201-F212 action in [RECOVERY.txt](../RECOVERY.txt). F204 requires a full power-off and fresh mask-ROM entry. F212 can offer a [confirmed retry](#unreadable-recovery-pages) after verification. Power-cycling does not repair unreadable pages. Keep the log; see issue #40. |
+| E320 | The firmware base gate refused before writing: nothing was written and the Disc is unchanged. Read the reason on the line before the error and follow the matching F201-F213 action in [RECOVERY.txt](../RECOVERY.txt). F204 and F213 require a full power-off and fresh mask-ROM entry. F212 can offer a [confirmed retry](#unreadable-recovery-pages) after verification. Power-cycling does not repair unreadable pages. Keep the log; see issue #40. |
 | F000 | The device result is unknown. Follow the 25-minute wait and recovery steps above. |
 | F101-F106 | The writer stopped with a flash-memory error. Return to mask-ROM mode and restore the complete stock image; keep the log if it fails again. |
 | F201-F211 | The writer refused before writing. Follow the specific code in [RECOVERY.txt](../RECOVERY.txt): firmware mismatch, damaged plan, NAND state, and unreadable partitions need different actions. Never bypass the gate. |
@@ -604,7 +604,7 @@ written even when the writer fails closed.
 | E304 | The flash could not be started on this computer; nothing was sent to the Disc |
 | E310 | The writer reported a failure or an unknown result; if completion is uncertain, wait at least 25 minutes as above before recovery |
 | E311 | Writer capacity reported after flashing does not match the image; treat the flash as failed |
-| E320 | The firmware-base gate refused before writing. Follow the specific F201-F212 action in [RECOVERY.txt](../RECOVERY.txt). A qualifying F212 survey may offer a [confirmed retry](#unreadable-recovery-pages). |
+| E320 | The firmware-base gate refused before writing. Follow the specific F201-F213 action in [RECOVERY.txt](../RECOVERY.txt). A qualifying F212 survey may offer a [confirmed retry](#unreadable-recovery-pages). |
 | E321 | The writer refused after it had started erasing; outcome unknown |
 | **F1xx** | Device writer aborted; return to mask-ROM and reflash or restore |
 
