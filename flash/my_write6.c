@@ -540,13 +540,13 @@ static int base_gate(volatile u32 *dbg){
      * datasheet - the exact value is recorded in dbg and qualified by the PROBE_ONLY run). Anything else means
      * something changed the NAND before us. */
     if(!power_on_state(a0, b0)) return (dbg[G_RESULT] = 0xDEAD000Au), 0;   /* power-cycle and retry */
-    /* which chip, before the first page whose status counts: two equal answers that say something, three times in the one
-     * form, then three times in the other. A chip that does not identify itself is refused: the wrong rule could pass a
-     * page the stock kernel cannot read. */
+    /* which chip, before the first page whose status counts: two answers with the same maker and device byte (what follows
+     * them is not part of the ID), three times in the one form, then three times in the other. A chip that does not
+     * identify itself is refused: the wrong rule could pass a page the stock kernel cannot read. */
     for(i = 0; i < 6u; i++){
         a0 = chip_id(i < 3u ? 12u : 2u);
         dbg[K_ID] = b0 = chip_id(i < 3u ? 12u : 2u);
-        if(a0 == b0 && a0 != 0xFFFFFFFFu && a0 != 0u) break;
+        if(((a0 ^ b0) & 0xFFFFu) == 0u && (a0 & 0xFFFFu) != 0xFFFFu && (a0 & 0xFFFFu) != 0u) break;
     }
     if(i == 6u){ dbg[K_CHIP] = 0x200u; return (dbg[G_RESULT] = 0xDEAD0015u), 0; }     /* power-cycle and retry */
     g_chip = chip_of(a0);

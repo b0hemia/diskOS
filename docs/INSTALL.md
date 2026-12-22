@@ -341,7 +341,7 @@ will not boot. Follow [RECOVERY.txt](../RECOVERY.txt), also included in the Wind
 | E320 | The firmware base gate refused before writing: nothing was written and the Disc is unchanged. Read the reason on the line before the error and follow the matching F201-F213 action in [RECOVERY.txt](../RECOVERY.txt). F204 and F213 require a full power-off and fresh mask-ROM entry. F212 can offer a [confirmed retry](#unreadable-recovery-pages) after verification. Power-cycling does not repair unreadable pages. Keep the log; see issue #40. |
 | F000 | The device result is unknown. Follow the 25-minute wait and recovery steps above. |
 | F101-F106 | The writer stopped with a flash-memory error. Return to mask-ROM mode and restore the complete stock image; keep the log if it fails again. |
-| F201-F211 | The writer refused before writing. Follow the specific code in [RECOVERY.txt](../RECOVERY.txt): firmware mismatch, damaged plan, NAND state, and unreadable partitions need different actions. Never bypass the gate. |
+| F201-F211, F213 | The writer refused before writing. Follow the specific code in [RECOVERY.txt](../RECOVERY.txt): firmware mismatch, damaged plan, NAND state, unreadable partitions, and a flash chip that does not identify itself need different actions. Never bypass the gate. |
 | F212 | Nothing was written. Only a qualifying set of unreadable recovery-rootfs pages can be [confirmed for retry](#unreadable-recovery-pages). |
 
 ### Restore stock on Windows

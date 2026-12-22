@@ -81,7 +81,7 @@ Every look in diskOS is a `.disktheme` file: one plain-text file that sets the c
   Beam button on Now Playing, the Options page or an optional Quick Settings tile.
   Playback controls, volume keys and the volume dial control the receiver. If Beam
   cannot start, the reason stays on screen with guidance for trying again.
-- AirPlay Receiving (V2.40 and V2.57) lets an iPhone or Mac play to the Disc; pick it as a source.
+- AirPlay Receiving (V2.40, V2.57 and V2.73) lets an iPhone or Mac play to the Disc; pick it as a source.
 - [Up Next](docs/TOUR.md#up-next) shows the player's queue and lets you jump to a displayed song,
   even when the queue has missing entries.
 - [Lyrics and Song Info](docs/TOUR.md#song-info-and-lyrics) show words and available file details.

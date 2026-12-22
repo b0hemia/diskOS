@@ -277,8 +277,8 @@ class FlashChip(unittest.TestCase):
 
     def test_no_usable_id_is_refused_before_the_unlock(self):
         """Neither form of READ ID gives two equal answers that say something: nothing is unlocked, erased or written."""
-        differ = '/'.join('0b1200%02x' % n for n in range(7))
-        differ2 = '/'.join('c8927f%02x' % n for n in range(7))
+        differ = '/'.join('0b%02x0012' % n for n in range(0x12, 0x19))
+        differ2 = '/'.join('c8%02x7f7f' % n for n in range(0x92, 0x99))
         for ids, ids2 in (('ffffffff', None), ('00000000', None), ('fail', None), (differ, differ2),
                           ('/'.join([XT26, GM7] * 4), '/'.join([GM7, XT26] * 4)), ('fail/ffffffff/00000000/fail/' + XT26 + '/fail', 'fail'),
                           ('ffffffff', '00000000')):
@@ -291,9 +291,21 @@ class FlashChip(unittest.TestCase):
                     self.assertEqual(self.text(), 'flash chip: ID unreadable or inconsistent; stopped before unlock')
                     self.assertEqual(flashresult.classify_readback(self.raw, NLOG)['kind'], 'E320')
 
+    def test_only_the_two_id_bytes_have_to_repeat(self):
+        """The maker and device bytes name the chip. What the chip sends after them may differ from read to read."""
+        for code, status in (('0b12', 'nib2:83:-1:-1'), ('c892', '')):
+            with self.subTest(code=code):
+                w = self.run_writer('/'.join('%s%02x%02x' % (code, n, 255 - n) for n in range(7)), status, id2='fail')
+                self.assertEqual((hex(w[16]), w[123] >> 8), (hex(OK), 1))
+                self.assertIn({'0b12': 'XT26G02C', 'c892': 'GD5F2GM7'}[code], self.text())
+        for ids in ('ffff0012/ffff0013', '00000012/00000013'):                   # no answer in the two bytes that count
+            with self.subTest(ids=ids):
+                w = self.run_writer('/'.join([ids] * 4), '', id2='/'.join([ids] * 4))
+                self.assertEqual((hex(w[16]), self.t.ops), ('0xdead0015', 0))
+
     def test_the_stock_kernels_way_is_the_second_way(self):
         """A chip that answers only READ ID with an address byte, as FiiO's kernels send it, installs as before."""
-        for bad in ('ffffffff', '00000000', 'fail', '/'.join('0b1200%02x' % n for n in range(7))):
+        for bad in ('ffffffff', '00000000', 'fail', '/'.join('0b%02x0012' % n for n in range(0x12, 0x19))):
             for chip, nib2 in ((GM7, F103), (XT26, OK), (NOBODY, F103)):
                 with self.subTest(bad=bad, chip=chip):
                     for faults, want in (('', OK), ('nib2:83:-1:-1', nib2)):

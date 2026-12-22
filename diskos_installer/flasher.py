@@ -42,7 +42,7 @@ class BaseRefused(FlashError):
 # Identified by its exact SHA-256 - not by a code offset - so an older writer that would ignore the base plan can
 # never be started. Its descriptor (magic "DGWD") must also agree on protocol, variant and capacity.
 WRITER_NAME = "my_write6_dram.bin"
-WRITER_SHA256 = "1933ec5d0b00136dfeb0e388d31dc3f5dd09792d59f862e5d20c00ac36ece3f9"
+WRITER_SHA256 = "905913a5f48029813a445f8c7cd61cf4d3f1664528e95c97b1e18078cf5efe08"
 PLAN_ADDR = "0xa0b00000"
 
 IMG_SIZE = 100663296
