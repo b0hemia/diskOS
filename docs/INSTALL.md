@@ -235,7 +235,7 @@ To move a Disc with diskOS to stock V2.73, set Default UI to Stock, run stock's 
 
 For Restore stock firmware, select **V2.73**, or run `./diskos-installer restore-stock --base 273`. Restore Stock can reuse a valid saved V2.73 image with its matching backup record. Choosing FiiO's V2.73 ZIP rebuilds the stock image from that ZIP. With no ZIP selected and no usable backup, the installer rebuilds stock from FiiO's V2.73 update files. Use `--recovery-zip` only with `--base 273` without `--firmware`. Keep the saved image and its backup record together.
 
-On V2.73, Bluetooth headphone playback, Bluetooth codec choice, Audio Source and output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving, the power key and the Disc's play and volume keys while beaming are available. Bluetooth auto-next and the power-key charging dialog are not available. This release also leaves out stock V2.73's third-party apps, NAS and FIIO Link. USB audio output is unavailable in this release on every firmware.
+On V2.73, Bluetooth headphone playback, Bluetooth codec choice, Audio Source and output switching, stock folder order and folder Play All, Custom EQ editing, AirPlay Receiving, the power key and the Disc's play and volume keys while beaming are available. Bluetooth auto-next and the power-key charging dialog are not available. This release also leaves out stock V2.73's third-party apps and NAS. USB audio output is unavailable in this release on every firmware.
 
 ## Command line
 

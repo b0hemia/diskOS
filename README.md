@@ -254,7 +254,7 @@ an indexed selection can play by itself if the listing cannot be verified.
 On V2.09, Browse Files plays ordinary indexed audio through the all-songs queue.
 On V2.09, playlist and book playback may fail; on V2.57 and V2.73, Custom EQ edits the ten-band USER presets, and
 advanced parametric presets stay view-only.
-On V2.73, the power-key charging dialog and Bluetooth auto-next are not available. Stock V2.73's new features, such as third-party apps, NAS and FIIO Link, are not available under diskOS in this release. USB audio output is unavailable in this release on every firmware.
+On V2.73, the power-key charging dialog and Bluetooth auto-next are not available. Stock V2.73's new features, such as third-party apps and NAS, are not available under diskOS in this release. USB audio output is unavailable in this release on every firmware.
 Beam to Cast supports MP3, AAC, Opus, Ogg Vorbis, and 16- or 24-bit FLAC and PCM WAV up to 96
 kHz, in mono or stereo. Google Home Mini receivers accept FLAC up to 48 kHz. AirPlay decodes
 mono or stereo MP3, FLAC and PCM WAV at 8-384 kHz and converts AAC, ALAC, Opus, Ogg Vorbis, WMA,

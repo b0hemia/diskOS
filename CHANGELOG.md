@@ -45,8 +45,8 @@ update epoch.
 - Files: a Back swipe goes up one folder, like the arrow at the top. At the top of the card it
   leaves the screen.
 - V2.73: these are still not available: the power-key charging dialog and Bluetooth auto-next.
-  Stock V2.73's new features, such as third-party apps, NAS and FIIO Link, are not available
-  under diskOS in this release. USB audio output is unavailable in this release on every
+  Stock V2.73's new features, such as third-party apps and NAS, are not available under diskOS
+  in this release. USB audio output is unavailable in this release on every
   firmware.
 - V2.73: Audio Source asks you to stop beaming before it changes the source.
 
