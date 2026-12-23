@@ -454,12 +454,10 @@ static int wifi_rfkill_blocked(void){
     }
     return -1;
 }
-/* Effective Wi-Fi the way stock's wifi_down.sh leaves it: 0 = no supplicant AND radio rfkill-blocked, 1 = either one
- * says on, -1 = could not tell (probe failed / no rfkill switch). */
+/* Effective Wi-Fi: is the supplicant running. The V2.57/V2.73 boot rule only saves WIFI_STATUS=0 (P273 0x52d6c0): it does
+ * not run wifi_down.sh, so the radio stays unblocked and rfkill says nothing about stock's decision. */
 static int wifi_effective(void){
-    int daemon=wifi_radio_on(),blocked=wifi_rfkill_blocked();
-    if(daemon || blocked==0) return 1;
-    return blocked==1 ? 0 : -1;
+    return wifi_radio_on();
 }
 
 /* Controls show the saved user choice, including while startup or recovery is pending.
