@@ -769,6 +769,14 @@ static int checked_player_off_card(void){
 static int checked_player_idle(void){
     return checked_same_player() && checked_pcm_closed() && checked_player_off_card() && checked_same_player();
 }
+/* The sound comes from outside and the player has nothing open on the card: closing the card needs no stop report.
+ * checked_reserve already matched Bluetooth and AirPlay to the player's own mode; USB DAC is read from its gadget, which
+ * also survives a UI restart. */
+static int checked_outside(void){
+    int source = ui_get_source_mode();
+    if(source < 0 || (source != 2 && source != SOURCE_AIRPLAY && ui_detect_source_mode() != 1)) return 0;
+    return checked_same_player() && checked_player_off_card() && checked_same_player();
+}
 /* At most every 200 ms unless forced; ipc.c treats evidence older than BATTERY_STOP_IDLE_FRESH_MS as none, and the
  * commit of an idle stop needs a sample taken right before it (forced from checked_terminal). */
 static void checked_idle_sample(int force){
@@ -778,6 +786,7 @@ static void checked_idle_sample(int force){
     if(!force && have && now - at < 200u) return;
     have = 1; at = now;
     ipc_battery_stop_idle_evidence(checked_player_idle());
+    ipc_battery_stop_outside_evidence(checked_outside());
 }
 static void checked_idle_refresh(void){ checked_idle_sample(0); }
 static pw_close_start_t checked_reserve(void *ctx){

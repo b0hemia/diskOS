@@ -123,6 +123,7 @@ void ipc_battery_stop_fail(void);
 /* power.c, outside every ipc lock, at most every few hundred ms while a stop is owned: 1 if the bound player has no
  * playback PCM open and nothing open or mapped on the card's mount. Used only while the player has never answered. */
 void ipc_battery_stop_idle_evidence(int idle);
+void ipc_battery_stop_outside_evidence(int outside);   /* the source is USB DAC, Bluetooth or AirPlay and the player holds nothing on the card */
 void ipc_battery_stop_end(void);
 void ipc_note_external_transport(void);   /* physical play/pause press seen by diskOS: restarts the QUIET clock */
 void ipc_seed_state(const track_state_t *s);  /* startup resume-state seed */

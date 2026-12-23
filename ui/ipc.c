@@ -1341,9 +1341,10 @@ static void receiver_position(const char *buf,int n){
 #define BATTERY_STOP_IDLE_COMMIT_MS 300u /* the commit needs a sample this recent (power.c samples right before it) */
 enum { BATTERY_DONE_NO, BATTERY_DONE_LOCAL, BATTERY_DONE_RECEIVER, BATTERY_DONE_IDLE };
 static struct {
-    int active, sent, failed, probed, probe_sent, stop_seen, stopped, done, paused, fail_probed, idle;
+    int active, sent, failed, probed, probe_sent, stop_seen, stopped, done, paused, fail_probed, idle, outside;
     unsigned generation, report, transport, pause_serial, fail_serial;
-    uint64_t token, mode_sequence, probe_at, stop_at, done_at, fail_probe_at, first_probe_at, idle_since, idle_at;
+    uint64_t token, mode_sequence, probe_at, stop_at, done_at, fail_probe_at, first_probe_at, idle_since, idle_at,
+             outside_since, outside_at;
 } g_battery_stop; /* [g_recov_mu], then g_mu for track evidence, then TX */
 static uint64_t g_transport_wire_ms; static int g_transport_wire_have; /* [g_tx_mu] QUIET clock (see above) */
 static int g_play_seen; /* [g_tx_mu] a play/transport frame reached the wire or a play key was seen, ever in this process */
@@ -1359,13 +1360,17 @@ static int a2_report_stop_proof(void){
     return g_a2_report.state == 2 ||
            (g_a2_report.state == 1 && (a2_report_loaded() || g_a2_report_unloaded));
 }
+/* Under g_recov_mu: power.c saw an outside source with the player off the card within BATTERY_STOP_IDLE_FRESH_MS. */
+static int battery_outside_fresh_locked(uint64_t now){
+    return g_battery_stop.outside && now-g_battery_stop.outside_at<BATTERY_STOP_IDLE_FRESH_MS;
+}
 /* RX thread, under g_recov_mu and g_mu, once per complete report of the current generation. Every report is seen here,
  * so a stop followed by playing cannot hide between two main-loop polls. */
 static void battery_stop_report_locked(uint64_t at){
     if(!g_battery_stop.active || g_battery_stop.failed) return;
     if(g_battery_stop.done){
-        /* Proven stopped (or receiving): anything that is not a stop state may be audio again. */
-        if(!a2_stop_state(g_a2_report.state)) g_battery_stop.failed=1;
+        /* Proven stopped (or receiving): anything that is not a stop state may be audio again. Outside sound may play on. */
+        if(!g_battery_stop.outside && !a2_stop_state(g_a2_report.state)) g_battery_stop.failed=1;
         return;
     }
     if(!g_battery_stop.sent) return;
@@ -2632,6 +2637,17 @@ void ipc_battery_stop_idle_evidence(int idle){
     }
     pthread_mutex_unlock(&g_recov_mu);
 }
+/* Sound from outside (USB DAC, Bluetooth, AirPlay) never stops for us, so no report can prove a stop (#53). */
+void ipc_battery_stop_outside_evidence(int outside){
+    uint64_t now=receiver_now_ms();
+    pthread_mutex_lock(&g_recov_mu);
+    if(g_battery_stop.active){
+        if(outside && (!g_battery_stop.outside || now-g_battery_stop.outside_at>=BATTERY_STOP_IDLE_FRESH_MS))
+            g_battery_stop.outside_since=now;                       /* a sampling gap restarts the hold */
+        g_battery_stop.outside=outside; g_battery_stop.outside_at=now;
+    }
+    pthread_mutex_unlock(&g_recov_mu);
+}
 void ipc_sd_close_hold(int on){
     pthread_mutex_lock(&g_tx_mu);
     g_checked_close_owned = on;
@@ -2775,11 +2791,15 @@ int ipc_local_playback_quiet(void){
  * (wire mode 10) with local publication BLOCKED (entry complete; RESERVED = entry in flight and RETURN_* = a local
  * return in flight keep waiting), or Bluetooth receiving (wire mode 6) with a stop report (state 1 or 2) newer than
  * ownership. In both: no mode change since ownership, no stamped frame (route/source frames included) within QUIET,
- * and the newest local report is not a loaded track playing. UNVERIFIED on the Disc: that neither receiver mode reads
- * the card, and the a2 shape in Bluetooth receiving (a report that claims playing keeps the drain waiting: fail closed). */
+ * and the newest local report is not a loaded track playing. Any outside source, USB DAC included, also counts once the
+ * player has kept nothing open on the card for BATTERY_STOP_IDLE_MS, playing or not (#53). UNVERIFIED on the Disc: that
+ * neither receiver mode reads the card, and the a2 shape in Bluetooth receiving (a report that claims playing keeps the drain waiting: fail closed). */
 static int battery_receiver_drained_locked(void){
     if(g_rx_reopen || g_battery_stop.mode_sequence!=g_mode_change_sequence) return 0;
     if(!battery_quiet_since_locked(receiver_now_ms())) return 0;
+    uint64_t now=receiver_now_ms();
+    if(battery_outside_fresh_locked(now) &&                        /* whatever a2 claims; once done, a stall only waits */
+       (g_battery_stop.done || now-g_battery_stop.outside_since>=BATTERY_STOP_IDLE_MS)) return 1;
     int current=g_a2_report.player_generation==g_generation;
     if(current && a2_report_loaded() && g_a2_report.state==0) return 0;
     if(g_player_mode==10) return g_local_publication.state==LOCAL_BLOCKED;
@@ -2866,8 +2886,8 @@ int ipc_battery_stop_poll(void){
         if(g_a2_report.state!=2 && g_a2_report.playback_token!=g_battery_stop.token)
             g_battery_stop.token=g_a2_report.playback_token;
         if(a2_report_stop_proof()){
-            battery_stop_done_locked(BATTERY_DONE_LOCAL,now); done=1;
-        } else if(g_a2_report.state==0 && a2_report_loaded()){
+            battery_stop_done_locked(battery_outside_fresh_locked(now) ? BATTERY_DONE_RECEIVER : BATTERY_DONE_LOCAL,now); done=1;
+        } else if(g_a2_report.state==0 && a2_report_loaded() && !battery_outside_fresh_locked(now)){
             /* The one toggle. Evidence and dispatch share recovery/track/TX locks; no other transport can enter,
              * including sleep/EOC, recovery and background sends. */
             g_battery_stop.sent=1;

@@ -3200,6 +3200,7 @@ int ui_inorder_mode(void){
 /* sleep timer: when armed, pause playback once the interval elapses (duration mode) or once the
  * current chapter ends (end-of-chapter mode, for audiobooks). The two modes are mutually exclusive. */
 static uint32_t g_sleep_start=0, g_sleep_ms=0;
+static int g_sleep_off;   /* 1 = the timer asked for a shutdown; 2 = it was refused or cancelled: pause instead */
 #ifdef DISKOS_TEST_BT_PREPARE
 static int bt_prepare_sleep_due(void){ return g_sleep_ms && lv_tick_elaps(g_sleep_start) >= g_sleep_ms; }
 #endif
@@ -3214,6 +3215,7 @@ void ui_disarm_book_eoc(void){ g_sleep_eoc = -1; g_sleep_eoc_lastpos = -1; g_sle
 /* g_sleep_seek_guard is declared up near the book-session statics (used by ui_book_user_seeked). */
 void ui_set_sleep_timer(int minutes){
     ui_disarm_book_eoc();
+    g_sleep_off = 0;
     if(minutes>0){ g_sleep_start=lv_tick_get(); g_sleep_ms=(uint32_t)minutes*60000u; }
     else g_sleep_ms=0;
 }
@@ -6817,9 +6819,14 @@ int main(int argc, char **argv){
          * to a paused player would START playback). Skip briefly after a seek (the play-state read can be
          * transiently wrong), disarm without toggling if already paused, and keep the timer armed if the
          * pause command fails to send. */
+        /* a timer whose shutdown was refused or cancelled must still stop the music (#53): it stays armed and pauses */
+        if(g_sleep_off == 1 && (power_shutdown_phase() == PW_OFF || power_shutdown_phase() == PW_PROTECTED)){
+            g_sleep_off = 2; ui_defer_sleep();   /* the play state may still be stale: a second toggle would start music */
+            if(power_shutdown_phase() == PW_PROTECTED && ui_receiver_in_use()) g_sleep_ms = 0;   /* card held: no way back to Local */
+        }
         int sleep_guarded = lv_tick_get() < g_sleep_seek_guard;
         /* sleep timer: pause when it elapses */
-        int sleep_action = cfg_get_int("sleep_action", POWER_SLEEP_PAUSE);
+        int sleep_action = g_sleep_off == 2 ? POWER_SLEEP_PAUSE : cfg_get_int("sleep_action", POWER_SLEEP_PAUSE);
         if(aps_sender_active(&g_sender) && g_sleep_ms && lv_tick_elaps(g_sleep_start) >= g_sleep_ms) aps_sender_cancel_reason(&g_sender, lv_tick_get(), "sleep timer");
         AP_PROOF_SLEEP();
         int cast_slept = cast_sleep_tick(sleep_action);   /* 16a: while casting the receiver is paused instead (the Disc is paused, so the local path would only disarm); it consumes the expiry first */
@@ -6827,8 +6834,7 @@ int main(int argc, char **argv){
         int sleep_rx = ui_receiver_in_use();
         switch(cast_slept ? PW_SLEEP_WAIT : power_sleep_decide(g_sleep_ms, g_sleep_ms ? lv_tick_elaps(g_sleep_start) : 0, sleep_rx ? 0 : sleep_guarded, sleep_rx ? 1 : playing, sleep_action)){
         case PW_SLEEP_SHUTDOWN:        /* stock "sleep" powers off: close the card, sync, then the player's own power-off */
-            g_sleep_ms = 0; cfg_set_int("sleep_idx", 0);
-            power_shutdown_request();
+            if(!g_sleep_off){ g_sleep_off = 1; cfg_set_int("sleep_idx", 0); power_shutdown_request(); }   /* armed until it is off */
             break;
         case PW_SLEEP_DISARM:
             ui_receiver_sleep_expired();

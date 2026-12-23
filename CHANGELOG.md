@@ -59,6 +59,9 @@ update epoch.
   with F103 on a good block. The flash status is now read by the rule of each chip (#76).
 - V2.73: headphones are no longer silent after stock was left on SPDIF.
 - Song position: it survives Restart.
+- Shut down, and a sleep timer set to Shut down, no longer give up while sound comes from a computer
+  over USB DAC, a phone over Bluetooth, or AirPlay. If a sleep timer's shutdown is cancelled, it
+  pauses the music where it can (#53).
 - M4A: tags are read when the embedded cover is larger than 4 MB.
 - Installer, Windows: Get firmware for V2.73 no longer stops the download.
 - Installer, macOS: the app bundles only its own copy of libusb.
