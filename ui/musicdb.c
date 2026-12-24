@@ -85,6 +85,16 @@ static void trim(char *s){
  * worker's busy handler or statement mutex cannot stall the display thread. */
 static sqlite3 *g_db;
 static pthread_mutex_t g_db_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Resume Playback: the player saves the song only with UPDATE MEMORY_PLAY ... WHERE ID=1 and adds that row only when it
+ * creates the table, so a table without the row never saves a place again. Put the player's own default row back. Best
+ * effort: no table is the player's business, and a busy database is tried again at the next start. */
+static void resume_row_repair(sqlite3 *d){
+    sqlite3_stmt *st = NULL;
+    int missing = sqlite3_prepare_v2(d, "SELECT 1 FROM MEMORY_PLAY WHERE ID=1;", -1, &st, NULL) == SQLITE_OK &&
+                  sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if(missing) sqlite3_exec(d, "INSERT INTO MEMORY_PLAY (ID,MUSIC_ID) VALUES (1,0);", 0, 0, 0);
+}
 static sqlite3 *db(void){
     pthread_mutex_lock(&g_db_mu);
     if(!g_db){
@@ -123,7 +133,7 @@ static sqlite3 *db(void){
             rc=sqlite3_exec(tmp, "CREATE TABLE IF NOT EXISTS DISKOS_PL_EXPORT(PID INTEGER PRIMARY KEY, UID INTEGER NOT NULL);", 0, 0, 0);
             busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
             if(busy) sqlite3_close(tmp);   /* retry schema setup after the lock clears */
-            else g_db = tmp;
+            else { resume_row_repair(tmp); g_db = tmp; }
         } else if(tmp){ sqlite3_close(tmp); }
     }
     sqlite3 *ret = g_db;

@@ -475,6 +475,9 @@ static void wifi_reconcile_poll(void){
         first_generation = (g_reco_gen == 0xFFFFFFFFu);
         g_reco_gen = gen; g_reco_hold = 1; g_reco_rx0 = rx; g_reco_epoch0 = g_intent_epoch;
         g_reco_armed_at = now; g_reco_seen_rx = 0; g_reco_probe_at = now - 1000; g_reco_eval_at = now - RECO_PROBE_MS;
+        /* The UI starts before the player and pairs with it about 30 s later: that is also a new generation. Stock's
+         * boot rule does not stop a running service, so there is nothing to wait for. */
+        if(!first_generation && wifi_effective() == 1) g_reco_hold = 0;
     }
     if(!g_reco_hold) return;
     if(g_intent_epoch != g_reco_epoch0){ g_reco_hold = 0; return; }        /* the user chose: their choice wins */
