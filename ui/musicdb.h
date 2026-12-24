@@ -79,6 +79,8 @@ int               mdb_play_pos(int id, int list_type, const char *name);
 /* Current/last playing track from MEMORY_PLAY (for startup state-sync).
  * Fills *out (title/artist/album/dur_ms/id), *pos_ms, *is_playing. 1 if found. */
 int               mdb_current_play(mdb_song_t *out, int *pos_ms, int *is_playing);
+/* Resume Playback, at power-off: the place in the song the player saved in MEMORY_PLAY. */
+void              mdb_resume_place_save(const char *path, long position_ms);
 
 /* Distinct albums (with a representative artist + track count). */
 int  mdb_albums(char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap);

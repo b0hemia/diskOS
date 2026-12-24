@@ -491,6 +491,7 @@ int power_take_shutdown_wake(void){ int r = g_shutdown_wake; g_shutdown_wake = 0
 #include "config.h"
 #include "fwcaps.h"
 #include "ipc.h"
+#include "musicdb.h"
 #include "art.h"
 #include "scanner.h"
 #include "shutdown_anim.h"
@@ -579,10 +580,16 @@ void power_startup_mirror(void){
 }
 
 static pid_t g_sync_pid;
+/* Resume Playback: what the stock UI saves on its power-off screen. pos_seq > path_seq: the place belongs to this song. */
+static void resume_place_save(void){
+    track_state_t st; ipc_get_state(&st);
+    if(st.have_track && st.pos_seq > st.path_seq) mdb_resume_place_save(st.path, st.position_ms);
+}
 static void real_quiesce_begin(void *c){
     (void)c;
     settings_shutdown_prompt_dismiss();   /* every accepted shutdown owns the screen: no Settings confirmation left behind */
     if(g_chg.st != PW_CHG_CARD_OPEN) return;   /* charge-off mode already holds the card: one shared acquisition */
+    resume_place_save();
     ui_sd_quiesce_begin(); scanner_abort(); art_kill_all();
 }
 static int  real_drained(void *c){ (void)c; return ui_sd_quiesce_drained(); }

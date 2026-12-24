@@ -4,7 +4,7 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
-## [1.3.1] - 2026-12-23
+## [1.3.1] - 2026-12-25
 
 A fix release. It makes installs more reliable on Discs with a second type of flash chip, and brings
 back on stock firmware V2.73 most of what diskOS already did on V2.57. It also makes Files open
@@ -58,9 +58,11 @@ update epoch.
   2 or 6 corrected bits, were read as failures, so an install or a Restore Stock could stop
   with F103 on a good block. The flash status is now read by the rule of each chip (#76).
 - V2.73: headphones are no longer silent after stock was left on SPDIF.
-- Song position: it survives Restart.
+- Resume Playback set to Position: the place in the song is now kept after Shut down and Restart,
+  not only the song.
 - V2.57 and V2.73: with Bluetooth saved as on, Wi-Fi and its symbol come back sooner after a start.
-- Resume Playback: the last song is saved again on Discs where the player's entry for it was missing.
+- Resume Playback: the last song is saved again on Discs where the player's entry for it was
+  missing.
 - Shut down, and a sleep timer set to Shut down, no longer give up while sound comes from a computer
   over USB DAC, a phone over Bluetooth, or AirPlay. If a sleep timer's shutdown is cancelled, it
   pauses the music where it can (#53).

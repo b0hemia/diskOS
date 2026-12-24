@@ -846,6 +846,20 @@ int mdb_song_meta_by_path(const char *path, char *album, int acap, char *artist,
     return found;
 }
 
+/* The player saves the song in MEMORY_PLAY but not the place in it: the stock UI writes that itself at power-off, in
+ * whole seconds (V2.73 mq_ui 0x430518, V2.57 0x42ce30). Only while the saved song is the file at `path` (CUE tracks
+ * share one). Best effort: a busy database means the song resumes from its start. */
+void mdb_resume_place_save(const char *path, long position_ms){
+    sqlite3 *d = db();
+    sqlite3_stmt *st;
+    if(!d || sqlite3_prepare_v2(d, "UPDATE MEMORY_PLAY SET POSITION=? WHERE ID=1 AND MUSIC_ID IN "
+                                   "(SELECT ID FROM SONG WHERE PATH=?);", -1, &st, NULL) != SQLITE_OK) return;
+    sqlite3_bind_int64(st, 1, position_ms > 0 ? position_ms / 1000 * 1000 : 0);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+    (void)sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
 /* The current/last "memory play" track (MEMORY_PLAY in song.db) + resume info,
  * so the UI can show what's playing on startup before any a2 frame arrives.
  * MEMORY_PLAY.MUSIC_ID maps to SONG.ID.  Returns 1 if a track was found. */
