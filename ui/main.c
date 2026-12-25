@@ -962,7 +962,8 @@ static int route_bt(const char *mac, int automatic){
         if(ui_bt_codec_frame(norm, f, sizeof f) != 0) return -1;
         if(route_send(f, automatic, gen) != 0) return -1;
     }
-    if(st.volume_seq){
+    /* V2.73 keeps one level per Bluetooth device and applies it itself: the wired level sent here would replace it. */
+    if(st.volume_seq && fwv != 273){
         if(st.player_generation == gen){
             char v[16];
             snprintf(v, sizeof v, "0715000C%04X", (unsigned)st.volume);
