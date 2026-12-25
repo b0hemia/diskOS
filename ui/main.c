@@ -596,7 +596,8 @@ static void route_uppercase(const char *in, char *out, int cap);
 static int route_player_identity(long *pid, unsigned long long *start){
     DIR *dir = opendir(ROUTE_PROC_ROOT);
     if(!dir) return -1;
-    int found = 0;
+    int seen = 0, found = 0;
+    struct { long pid, parent; unsigned long long start; } who[16];
     struct dirent *ent;
     while((ent = readdir(dir))){
         char *end; errno = 0;
@@ -614,14 +615,22 @@ static int route_player_identity(long *pid, unsigned long long *start){
            strncmp(lp+1, "mq_player", rp-lp-1) || rp[1] != ' ') continue;
         char *save = NULL, *tok = strtok_r(rp+2, " \n", &save);
         if(!tok || tok[0] == 'Z' || tok[0] == 'X') continue;
+        long ppid = save ? strtol(save, NULL, 10) : 0;
         for(int field=3; field<22 && tok; field++) tok = strtok_r(NULL, " \n", &save);
         if(!tok) continue;
         errno = 0;
         unsigned long long ticks = strtoull(tok, &end, 10);
         if(errno || !ticks || *end) continue;
-        *pid = p; *start = ticks;
+        if(seen == (int)(sizeof who / sizeof who[0])){ found = 2; break; }
+        who[seen].pid = p; who[seen].parent = ppid; who[seen].start = ticks; seen++;
+    }
+    /* A command the player starts keeps the name mq_player until its exec: a child of a listed process is not a second player. */
+    for(int i = 0; i < seen && found < 2; i++){   /* two left = ambiguous player ownership: never persist a route */
+        int child = 0;
+        for(int j = 0; j < seen; j++) if(who[j].pid == who[i].parent) child = 1;
+        if(child) continue;
+        *pid = who[i].pid; *start = who[i].start;
         found++;
-        if(found > 1) break;  /* ambiguous player ownership: never persist a route */
     }
     closedir(dir);
     return found == 1 ? 0 : -1;

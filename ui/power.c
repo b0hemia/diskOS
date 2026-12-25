@@ -168,7 +168,7 @@ pw_sleep_act_t power_sleep_decide(uint32_t armed_ms, uint32_t elapsed_ms, int gu
 /* ---- SD-safe shutdown -------------------------------------------------------------------------------------------- */
 /* Checked requests and stock announcements share one owner. The stock warning
  * cannot be stopped and only permits a best-effort drain and flush. */
-static struct { power_ops_t ops; pw_phase_t phase; uint32_t t0; int cancel_sent; int announced; int keep_closed; } g_pw;
+static struct { power_ops_t ops; pw_phase_t phase; uint32_t t0; int cancel_sent; int announced; int keep_closed; int bad; uint32_t bad_t0; } g_pw;
 static unsigned g_ann_gen; static int g_ann_set;   /* the player generation power_shutdown_announced last acted for */
 /* charge-off mode's own hold on the card (POWER_CHARGEOFF_CLOSES_CARD only; see power.h) */
 static struct { power_ops_t ops; pw_chg_card_t st; uint32_t t0; } g_chg;
@@ -281,7 +281,7 @@ static pw_phase_t close_tick(void){
         }
         g_close.result = result;
         if(g_close.ops.terminal(ctx, g_close.restart) == 0){
-            g_pw.phase = PW_HANDOFF; g_pw.t0 = g_pw.ops.now_ms(ctx);
+            g_pw.phase = PW_HANDOFF; g_pw.t0 = g_pw.ops.now_ms(ctx); g_pw.bad = 0;
             if(!g_close.restart) g_close.ops.leaving(ctx, 0);
         } else if(result == SD_CLOSE_RO && !g_pw.keep_closed && g_close.ops.start(ctx, 1) == 0){
             g_close.result = 0; g_close.restore = 1; g_pw.t0 = g_pw.ops.now_ms(ctx);
@@ -289,7 +289,11 @@ static pw_phase_t close_tick(void){
         break;
     }
     case PW_HANDOFF:
-        if(pw_elapsed() >= POWER_HANDOFF_MS || !valid){
+        /* The card is closed and the player powers off within about 2 s: only a failure that lasts takes that back. */
+        if(valid) g_pw.bad = 0;
+        else if(!g_pw.bad){ g_pw.bad = 1; g_pw.bad_t0 = g_pw.ops.now_ms(ctx); }
+        if(pw_elapsed() >= POWER_HANDOFF_MS ||
+           (g_pw.bad && g_pw.ops.now_ms(ctx) - g_pw.bad_t0 >= POWER_HANDOFF_BAD_MS)){
             g_pw.cancel_sent = g_close.restart || g_pw.ops.send(ctx, "0806000C0000") == 0;
             g_pw.t0 = g_pw.ops.now_ms(ctx);
             g_pw.phase = PW_PROTECTED;
