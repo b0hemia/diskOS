@@ -119,12 +119,12 @@ typedef struct power_ops {
 #define POWER_CANCEL_RETRY_MS 2000u
 #define POWER_ANNOUNCE_DRAIN_MS 1500u   /* player-announced power-off: the player kills us ~3 s after the frame, so drain gets this long, then sync runs anyway */
 #define POWER_HANDOFF_MS 20000u   /* after the player is told to power off, this long before we call it failed */
-#define POWER_HANDOFF_BAD_MS 1000u    /* or once its checks have failed this long without a break (one bad look proves nothing) */
+#define POWER_HANDOFF_BAD_MS 1000u    /* or once the player has not been seen for this long without a break (one bad look proves nothing) */
 typedef enum { PW_CLOSE_READY, PW_CLOSE_BUSY, PW_CLOSE_USB, PW_CLOSE_HELD, PW_CLOSE_LOCAL } pw_close_start_t;
 typedef struct {
     power_ops_t base;                         /* admission, clock, notices and timer cancel */
     pw_close_start_t (*reserve)(void *ctx);    /* ownership and the boot-scoped hold */
-    int (*valid)(void *ctx);                   /* 1 current, 0 invalid, -1 pending announcement */
+    int (*valid)(void *ctx);                   /* 1 current, 0 invalid, 2 player not seen (handoff only), -1 pending announcement */
     int (*start)(void *ctx, int restore);      /* close/restore worker; 0 started */
     int (*poll)(void *ctx);                    /* 0 running, SD_CLOSE_* once reaped */
     void (*cancel)(void *ctx);                /* request cancellation, keep ownership until reaped */

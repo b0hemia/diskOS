@@ -289,10 +289,11 @@ static pw_phase_t close_tick(void){
         break;
     }
     case PW_HANDOFF:
-        /* The card is closed and the player powers off within about 2 s: only a failure that lasts takes that back. */
-        if(valid) g_pw.bad = 0;
+        /* The card is closed and the player powers off within about 2 s. Card or USB trouble takes that back at once;
+         * a player that is not seen only when it lasts. */
+        if(valid == 1) g_pw.bad = 0;
         else if(!g_pw.bad){ g_pw.bad = 1; g_pw.bad_t0 = g_pw.ops.now_ms(ctx); }
-        if(pw_elapsed() >= POWER_HANDOFF_MS ||
+        if(!valid || pw_elapsed() >= POWER_HANDOFF_MS ||
            (g_pw.bad && g_pw.ops.now_ms(ctx) - g_pw.bad_t0 >= POWER_HANDOFF_BAD_MS)){
             g_pw.cancel_sent = g_close.restart || g_pw.ops.send(ctx, "0806000C0000") == 0;
             g_pw.t0 = g_pw.ops.now_ms(ctx);
@@ -849,8 +850,9 @@ static int checked_valid(void *ctx){
     if(g_real_close.have_mount) checked_idle_refresh();   /* keeps the idle evidence fresh through sync and commit */
     if(ipc_poweroff_announced(NULL)) return -1;
     if(!ipc_sd_close_valid(g_real_close.generation) || ui_sd_close_usb_busy()) return 0;
-    return g_pw.phase != PW_HANDOFF || g_close.restart ||
-           (checked_owner() && sd_close_verify(&g_real_close.mount, g_real_close.mount_fd, g_close.result));
+    if(g_pw.phase != PW_HANDOFF || g_close.restart) return 1;
+    if(!ui_sd_close_mount_idle() || !sd_close_verify(&g_real_close.mount, g_real_close.mount_fd, g_close.result)) return 0;
+    return checked_same_player() ? 1 : 2;
 }
 static int checked_start(void *ctx, int restore){
     if(!g_real_close.have_mount || !checked_owner() || checked_valid(ctx) != 1) return -1;
