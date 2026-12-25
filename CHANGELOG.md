@@ -4,7 +4,7 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
-## [1.3.1] - 2026-12-25
+## [1.3.1] - 2026-12-27
 
 A fix release. It makes installs more reliable on Discs with a second type of flash chip, and brings
 back on stock firmware V2.73 most of what diskOS already did on V2.57. It also makes Files open
