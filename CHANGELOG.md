@@ -58,6 +58,8 @@ update epoch.
   2 or 6 corrected bits, were read as failures, so an install or a Restore Stock could stop
   with F103 on a good block. The flash status is now read by the rule of each chip (#76).
 - V2.73: headphones are no longer silent after stock was left on SPDIF.
+- V2.73: a Bluetooth speaker or headphones connected while a song plays keep their own volume. They
+  got the volume of the wired output, and the volume saved for them was replaced.
 - Resume Playback set to Position: the place in the song is now kept after Shut down and Restart,
   not only the song.
 - V2.57 and V2.73: with Bluetooth saved as on, Wi-Fi and its symbol come back sooner after a start.
