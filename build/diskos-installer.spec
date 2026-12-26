@@ -182,7 +182,7 @@ if _os == "windows":
         MIT-or-Unlicense-stb_image_write.txt
         HarfBuzz-COPYING SheenBidi-Apache-2.0.txt Unicode-License-v3.txt
         OFL-Devanagari.txt OFL-Gurmukhi.txt OFL-Lato.txt
-        OFL-NotoNaskhArabic.txt OFL-NotoSansHebrew.txt
+        OFL-NotoNaskhArabic.txt OFL-NotoSansHebrew.txt OFL-NotoSansThai.txt
         BSL-1.0-dlg.txt CC-BY-4.0.txt CPython-3.12.10-Windows-LICENSE.txt
         CPython-3.12.10-Incorporated-Software.txt
         FTL-FreeType.txt Tk-8.6.15-license.terms.txt

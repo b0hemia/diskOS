@@ -12,6 +12,7 @@ bundles. See `../NOTICE.md` for the component->license mapping and the static-li
 | Noto Sans Devanagari (canary and embedded faces) | OFL-1.1 | [`OFL-Devanagari.txt`](OFL-Devanagari.txt) |
 | Noto Naskh Arabic (canary and embedded face) | OFL-1.1 | [`OFL-NotoNaskhArabic.txt`](OFL-NotoNaskhArabic.txt) |
 | Noto Sans Hebrew (canary and embedded face) | OFL-1.1 | [`OFL-NotoSansHebrew.txt`](OFL-NotoSansHebrew.txt) |
+| Noto Sans Thai (canary and embedded face) | OFL-1.1 | [`OFL-NotoSansThai.txt`](OFL-NotoSansThai.txt) |
 | Lato Regular (HarfBuzz canary) | OFL-1.1 | [`OFL-Lato.txt`](OFL-Lato.txt) |
 | usbboot | GPL-2.0-or-later | [`GPL-2.0.txt`](GPL-2.0.txt) |
 | squashfs-tools 4.6.1 (Linux), 4.7.5 (macOS arm64) | GPL-2.0-or-later | [`GPL-2.0.txt`](GPL-2.0.txt) |
