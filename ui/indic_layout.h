@@ -2,6 +2,7 @@
 #ifndef INDIC_LAYOUT_H
 #define INDIC_LAYOUT_H
 #include "indic.h"
+#define INDIC_SCRIPTS 5   /* Gurmukhi, Devanagari, Arabic, Hebrew, Thai */
 #define INDIC_MAX_GLYPHS 1024
 #define INDIC_MAX_BYTES 4096
 #define INDIC_MAX_MASKS 192

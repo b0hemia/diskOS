@@ -60,6 +60,7 @@ file. Complete Apache and OFL notices are in the UI licenses directory.
 
 Arabic script uses Noto Naskh Arabic SemiBold v2.021 (hinted/ttf, 265016 bytes).
 Hebrew uses Noto Sans Hebrew SemiBold v3.001 (hinted/ttf, 27100 bytes).
-Both are OFL-1.1 and are embedded alongside the existing Indic faces by
+Thai uses Noto Sans Thai SemiBold v2.002 (hinted/ttf, 38520 bytes).
+All are OFL-1.1 and are embedded alongside the existing Indic faces by
 ui/tools/embed_indic.py. Their release URLs and full hashes are recorded in
 VENDOR.json and the font SHA256SUMS. No font is obtained during a build.

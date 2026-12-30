@@ -33,9 +33,9 @@ uint32_t ui_deadline_min(uint32_t wait,uint32_t now,uint32_t at){
     return ms<wait ? ms : wait;
 }
 void ui_wake_wait(uint64_t deadline,const int *inputs,unsigned count){
-    struct pollfd fds[8]={{.fd=wake_pipe[0],.events=POLLIN}};
+    struct pollfd fds[12]={{.fd=wake_pipe[0],.events=POLLIN}};
     unsigned n=1;
-    for(unsigned i=0;i<count && n<8;i++) if(inputs[i]>=0)
+    for(unsigned i=0;i<count && n<12;i++) if(inputs[i]>=0)
         fds[n++]=(struct pollfd){.fd=inputs[i],.events=POLLIN};
     for(;;){
         /* pending covers signals before pipe initialization and saturation. */

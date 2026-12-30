@@ -6217,7 +6217,8 @@
         "OFL-Devanagari.txt",
         "OFL-Lato.txt",
         "OFL-Arabic.txt",
-        "OFL-Hebrew.txt"
+        "OFL-Hebrew.txt",
+        "OFL-Thai.txt"
       ],
       "components": [
         {
@@ -6271,6 +6272,19 @@
             "NotoSansHebrew-SemiBold.ttf": 27100
           },
           "format": "hinted/ttf"
+        },
+        {
+          "tree": "../../tools/hbcanary/fonts",
+          "version": "2.002",
+          "license": "OFL-1.1",
+          "url": "https://github.com/notofonts/thai/releases/tag/NotoSansThai-v2.002",
+          "files": {
+            "NotoSansThai-SemiBold.ttf": "d19ec702c2ddc26f74ccf934342147afd8bce43eb1435fa46a06ab93e368011b"
+          },
+          "sizes": {
+            "NotoSansThai-SemiBold.ttf": 38520
+          },
+          "format": "hinted/ttf"
         }
       ],
       "files": {
@@ -6283,11 +6297,13 @@
         "OFL-Devanagari.txt": "a216f6f8d85c7228093e0ee5e258d9d377e6671f68acb4db1930b29583d0f331",
         "OFL-Gurmukhi.txt": "3f7451b7e2c8381be0c5712f7b0dd5c2d75fe787ae16a99f18b7fa45627a0fde",
         "OFL-Lato.txt": "4f6aa80a1107ba9903121b3f7e1948c0fcbf428c6444d2228ae6ab9b6553721c",
-        "SHA256SUMS": "b93ac87260170d37d2f142618fab0f4e58435eca53d2f3ddb8456acdd7610883",
+        "SHA256SUMS": "f1c7d1febc1c98e4bfc1b7f6db755ed5b3893d4aabde2a5ef66bd3543f60b422",
         "NotoNaskhArabic-SemiBold.ttf": "76616e51f5ff1cf4d81a14df6049646911cd4d7e568903a011711c241991624c",
         "NotoSansHebrew-SemiBold.ttf": "1554039810a7059296f4eea651927e32f7219dc6f220ab70e449c69906769c95",
         "OFL-Arabic.txt": "a7a5a25eb188bf1cd96982030d53e23c33485c69b1044a562254226857ee13af",
-        "OFL-Hebrew.txt": "9b9fe028b5ba74d231659a1bbaf0ed09b11e759d1ca6a070999e16d151616b47"
+        "OFL-Hebrew.txt": "9b9fe028b5ba74d231659a1bbaf0ed09b11e759d1ca6a070999e16d151616b47",
+        "NotoSansThai-SemiBold.ttf": "d19ec702c2ddc26f74ccf934342147afd8bce43eb1435fa46a06ab93e368011b",
+        "OFL-Thai.txt": "2e98fd23a52d253db8612cd5942c8f2ff4111b21d2367050fdca91d8ccc374a0"
       }
     },
     {

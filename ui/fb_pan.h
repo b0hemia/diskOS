@@ -9,4 +9,11 @@ lv_display_t *fbpan_create(const char *dev);
  * with fbpan_bind_touch (the evdev pointer; call it right after disc_touch_create). */
 void fbpan_set_rotation(int v);
 void fbpan_bind_touch(lv_indev_t *indev);
+/* The same for a program that diskOS has opened (storerun.c): it draws on page 1 and leaves the shown page alone until
+ * fbpan_app_show. The rotation is the caller's (ctl_rot_set). */
+lv_display_t *fbpan_create_app(const char *dev);
+void fbpan_app_show(void);
+/* 1: another program draws on the panel and nothing of ours reaches it. 0: take it back - its page and picture are
+ * undone and everything is black until the caller redraws. */
+void fbpan_lend(int on);
 #endif

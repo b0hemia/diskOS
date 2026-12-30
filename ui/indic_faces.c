@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include "indic_fonts.inc"
 
-static FT_Face bundled_faces[4];
+static FT_Face bundled_faces[INDIC_SCRIPTS];
 static int attempted;
 void indic_faces_retry(void) { attempted = 0; }
 
@@ -23,12 +23,12 @@ static FT_Error memory_face(FT_Library lib, const unsigned char *data, size_t le
 FT_Face fontft_indic_face(int script)
 {
     FT_Library lib = fontft_library();
-    if(!lib || script < 1 || script > 4) return NULL;
+    if(!lib || script < 1 || script > INDIC_SCRIPTS) return NULL;
     unsigned bit = 1u << (script - 1);
     if(!(attempted & bit)) {
         attempted |= bit;
-        const unsigned char *data[] = {indic_font_0,indic_font_1,indic_font_2,indic_font_3};
-        const size_t lengths[] = {sizeof indic_font_0,sizeof indic_font_1,sizeof indic_font_2,sizeof indic_font_3};
+        const unsigned char *data[] = {indic_font_0,indic_font_1,indic_font_2,indic_font_3,indic_font_4};
+        const size_t lengths[] = {sizeof indic_font_0,sizeof indic_font_1,sizeof indic_font_2,sizeof indic_font_3,sizeof indic_font_4};
         if(!bundled_faces[script-1]) memory_face(lib,data[script-1],lengths[script-1],&bundled_faces[script-1]);
     }
 #ifdef DISKOS_HOST

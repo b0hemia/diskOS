@@ -8,6 +8,8 @@
 #include "i18n.h"   /* N_(): the error texts are catalog keys, translated where they are shown */
 #include "system.h"
 #include "config.h"
+#include "fwcaps.h"
+#include "version.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -81,7 +83,25 @@ static const char *jskip(const char *s, int depth){               /* skip one va
     while(*s && *s != ',' && *s != '}' && *s != ']' && *s != ' ' && *s != '\n' && *s != '\r' && *s != '\t') s++;   /* number/true/null */
     return s;
 }
-int ota_assets_ok(const char *json){
+/* Which stock firmware a release is for, told by small assets beside the bundle (the signed manifest takes no new field:
+ * verifiers already on Discs refuse one). diskos-ota-fw-NNN: this release is for V2.NN. diskos-ota-fw-NNN-X.Y.Z: a Disc on
+ * NNN takes release vX.Y.Z instead. No such asset: for every version, as all releases up to 1.3.2 are. */
+#define OTA_FW_ASSET "diskos-ota-fw-"
+typedef struct { int named, mine; char other[24]; } fw_pick_t;
+static void fw_asset(const char *s, size_t l, int fw, fw_pick_t *k){
+    char name[64], me[16]; int v[3];
+    size_t pre = sizeof OTA_FW_ASSET - 1;
+    if(l < pre || strncmp(s, OTA_FW_ASSET, pre)) return;
+    k->named = 1;
+    if(fw <= 0 || l - pre >= sizeof name) return;
+    memcpy(name, s + pre, l - pre); name[l - pre] = 0;
+    size_t m = (size_t)snprintf(me, sizeof me, "%d", fw);
+    if(strncmp(name, me, m)) return;
+    if(!name[m]) k->mine = 1;
+    else if(name[m] == '-' && ota_ver_parse(name + m + 1, 0, v) == 0) snprintf(k->other, sizeof k->other, "%s", name + m + 1);
+}
+static int assets_scan(const char *json, int fw, fw_pick_t *out){   /* out is written only for well-formed JSON */
+    fw_pick_t k = {0};
     if(!json) return 0;
     int seen[OTA_NFILES] = {0}, have_assets = 0;
     const char *s = jws(json);
@@ -111,6 +131,7 @@ int ota_assets_ok(const char *json){
                                 size_t l = strlen(OTA_FILES[i].asset);
                                 if((size_t)(ve - s - 1) == l && !strncmp(s + 1, OTA_FILES[i].asset, l)) seen[i]++;
                             }
+                            fw_asset(s + 1, (size_t)(ve - s - 1), fw, &k);
                         }
                         s = jskip(s, 2); if(!s) return 0;
                         s = jws(s);
@@ -132,9 +153,11 @@ int ota_assets_ok(const char *json){
         break;
     }
     if(*s != '}' || !have_assets) return 0;
+    if(out) *out = k;
     for(int i = 0; i < OTA_NFILES; i++) if(seen[i] != 1) return 0;    /* every asset exactly once */
     return 1;
 }
+int ota_assets_ok(const char *json){ return assets_scan(json, 0, NULL); }
 
 /* Strict version grammar: [v]N.N.N, each 1-5 digits, nothing before or after. */
 int ota_ver_parse(const char *s, int allow_v, int v[3]){
@@ -322,7 +345,14 @@ int ota_fetch_release_cancel(const ota_paths_t *p, char *tag, size_t n, int *has
     if(rc == 0 && sys_parse_tag(buf, tag, n) == 0){
         ok = 0;
         int tv[3];
-        if(has_bundle) *has_bundle = ota_ver_parse(tag, 1, tv) == 0 && ota_assets_ok(buf);   /* a tag outside the grammar is never offered */
+        fw_pick_t k = {0};
+        int bundle = assets_scan(buf, fw_os_ver(), &k);
+        if(k.named && !k.mine){                          /* not for this firmware: its own repair release, or nothing newer */
+            /* only a newer one; that release's files are checked when they are downloaded */
+            bundle = k.other[0] && ota_ver_cmp(DISKOS_VERSION, 0, k.other, 0) == -1;
+            if(snprintf(tag, n, "v%s", bundle ? k.other : DISKOS_VERSION) >= (int)n) ok = -1;
+        }
+        if(has_bundle) *has_bundle = ok == 0 && ota_ver_parse(tag, 1, tv) == 0 && bundle;   /* a tag outside the grammar is never offered */
     }
     free(buf);
     atomic_flag_clear(&fetch_busy);

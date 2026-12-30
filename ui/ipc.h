@@ -207,6 +207,8 @@ void ipc_source_cancel_arm(uint64_t id);
  * evidence after the boundary (a607 mode 10, or a length-framed a202 with work_mode AIRPLAY) adopts the source and
  * publishes that frame's receiver metadata. 0 = refused (cancelled by ipc_source_cancel_arm). */
 uint64_t ipc_observe_arm(unsigned generation);
+int ipc_bt_link_ready(const char *mac, unsigned generation, unsigned *lost);   /* the player has finished with this link (a6c4); *lost counts its "link gone" */
+unsigned ipc_bt_opened_seq(void);      /* bumps each time the player reports Bluetooth open (a6c1) */
 unsigned ipc_generation(void);         /* bumps on each /ui reattach (player restart) - v2.40 one-shot re-arm */
 /* The player's Max Volume (0711 cap) from its last a710 reply to a 0710 query: 0..VOL_MAX, or -1 when none arrived.
  * ipc_a710_cap parses one frame (-1 = not a valid a710). Any thread. */

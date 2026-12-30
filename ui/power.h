@@ -75,7 +75,7 @@ int power_battery_charging_decide(int state, long current_now);
 int  power_idle_tick(uint32_t now_ms, uint32_t limit_secs, int playing, uint32_t last_input_ms, int (*request)(void));
 void power_idle_reset(void);
 enum { POWER_HOLD_RECEIVER = 1u << 0, POWER_HOLD_CAST = 1u << 1, POWER_HOLD_AIRPLAY = 1u << 2, POWER_HOLD_EXTERNAL = 1u << 3,
-       POWER_HOLD_CHARGEOFF = 1u << 4 };   /* CHARGEOFF: stock charge-off mode (below); stock holds its own idle timer on USB */
+       POWER_HOLD_CHARGEOFF = 1u << 4, POWER_HOLD_APP = 1u << 5 };   /* CHARGEOFF: stock charge-off mode (below); stock holds its own idle timer on USB */
 /* UI thread only. Each source releases only its own hold. */
 void power_set_hold(unsigned source, int on);
 /* Takeover: the player's own idle power-off (unsynced kill) must be off before diskOS's idle timer may run. One step of the

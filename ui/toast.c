@@ -4,6 +4,7 @@
  * ui_toast("Imported 3 playlists") shows a pill on lv_layer_top that auto-dismisses.
  * Non-blocking, non-clickable (doesn't eat touches). Replaces any prior toast. */
 #include "i18n.h"
+#include "indic.h"
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
@@ -49,7 +50,7 @@ void ui_toast(const char *msg)
     lv_obj_clear_flag(g_toast, LV_OBJ_FLAG_CLICKABLE);   /* let touches pass through */
     lv_obj_clear_flag(g_toast, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *l = lv_label_create(g_toast);
+    lv_obj_t *l = indic_label_create(g_toast);   /* "Exported to ..." names a playlist */
     lv_label_set_text(l, msg);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(l, 204);

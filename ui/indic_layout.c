@@ -50,7 +50,7 @@ int indic_font_height_scripts(const lv_font_t *font, unsigned scripts)
     int ascent = font->line_height - font->base_line, descent = font->base_line;
     if(!px) return font->line_height;
     if(scripts & 3) scripts |= 3;
-    for(int script = 1; script <= 4; script++) {
+    for(int script = 1; script <= INDIC_SCRIPTS; script++) {
         if(!(scripts & (1u << (script - 1)))) continue;
         FT_Face face = fontft_indic_face(script);
         if(!face || FT_Set_Pixel_Sizes(face, 0, px)) continue;
@@ -72,7 +72,17 @@ static int script_of(uint32_t cp)
        (cp >= 0x0870 && cp <= 0x089f) || (cp >= 0x08a0 && cp <= 0x08ff) ||
        (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff)) return 3;
     if((cp >= 0x0590 && cp <= 0x05ff) || (cp >= 0xfb1d && cp <= 0xfb4f)) return 4;
+    if(cp >= 0x0e00 && cp <= 0x0e7f) return 5;
     return 0;
+}
+static int right_to_left(int script) { return script == 3 || script == 4; }
+/* Thai has no spaces between words, so lines and "..." may cut between any two letters. A vowel written before its
+ * consonant (U+0E40-0E44) stays with it, and the vowels, repeat and shortening signs written after one stay with
+ * the letter before them. */
+static int thai_joined(uint32_t before, uint32_t cp)
+{
+    if(script_of(before) != 5) return 0;
+    return (before >= 0x0e40 && before <= 0x0e44) || (cp >= 0x0e2f && cp <= 0x0e33) || cp == 0x0e45 || cp == 0x0e46;
 }
 unsigned indic_scripts(const char *text)
 {
@@ -187,9 +197,9 @@ static int shape_run(const char *text, unsigned start, unsigned end, int script,
     hb_buffer_add_utf8(buf, text + line_start, line_end - line_start, start - line_start, end - start);
     hb_buffer_set_direction(buf, rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     static const hb_script_t scripts[] = {HB_SCRIPT_UNKNOWN, HB_SCRIPT_GURMUKHI,
-        HB_SCRIPT_DEVANAGARI, HB_SCRIPT_ARABIC, HB_SCRIPT_HEBREW};
+        HB_SCRIPT_DEVANAGARI, HB_SCRIPT_ARABIC, HB_SCRIPT_HEBREW, HB_SCRIPT_THAI};
     hb_buffer_set_script(buf, scripts[script]);
-    hb_buffer_set_language(buf, hb_language_from_string(script == 1 ? "pa" : script == 2 ? "hi" : "und", -1));
+    hb_buffer_set_language(buf, hb_language_from_string(script == 1 ? "pa" : script == 2 ? "hi" : script == 5 ? "th" : "und", -1));
     hb_buffer_set_cluster_level(buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     shape_count++;
     ok = hb_buffer_allocation_successful(buf) && hb_shape_full(font, buf, NULL, 0, NULL) && hb_buffer_allocation_successful(buf);
@@ -206,6 +216,10 @@ static int shape_run(const char *text, unsigned start, unsigned end, int script,
             hb_font_destroy(font); hb_buffer_destroy(buf); return 0;
         }
         scratch.glyph[scratch.count - 1].joining = script == 3;
+        if(script == 5 && info[i].cluster) {
+            uint32_t at = line_start + info[i].cluster, next = at, before = lv_text_encoded_prev(text, &at);
+            if(thai_joined(before, lv_text_encoded_next(text, &next))) scratch.glyph[scratch.count - 1].unsafe = 1;
+        }
         *pen += pos[i].x_advance;
     }
     hb_font_destroy(font);
@@ -236,7 +250,7 @@ indic_scratch *indic_shape_config(const char *text, const lv_font_t *font, int p
     const rtl_model *bidi = NULL;
     for(uint32_t scan = 0; text[scan]; ) {
         uint32_t cp = lv_text_encoded_next(text, &scan);
-        if(script_of(cp) >= 3 || rtl_control(cp) || direction == 1 || bases != NULL) {
+        if(right_to_left(script_of(cp)) || rtl_control(cp) || direction == 1 || bases != NULL) {
             bidi = rtl_resolve_lines(text, direction, bases, cuts, ncuts);
             if(!bidi) return NULL;
             break;

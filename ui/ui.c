@@ -1045,7 +1045,9 @@ void ui_headers_fit(lv_obj_t *root){
     char fitted[1024];
     const char *fitted_text = text;
     /* Style setters invalidate even unchanged values; fitting an idle header must settle. */
-    int rtl_header = (indic_scripts(text) & 12u) != 0;
+    /* Arabic, Hebrew and Thai: the label wraps and cuts the title itself. Trying each letter of a Thai title below would
+     * shape it hundreds of times before every redraw, which a slow processor never gets ahead of. */
+    int label_wraps = (indic_scripts(text) & (12u | 16u)) != 0;
     int lh = indic_line_height(text, font), ls = lv_obj_get_style_text_letter_space(t, 0);
     const theme_engine_t *engine = theme_engine_active();
     bool compiled_figure = !engine && theme_reference_is("blueprint");
@@ -1065,7 +1067,7 @@ void ui_headers_fit(lv_obj_t *root){
         for(; top <= 84; top += 2){
             room = ui_round_width(top + 2, 12);
             if(room > 300) room = 300;
-            if(rtl_header) {
+            if(label_wraps) {
                 lv_point_t wrapped;
                 indic_text_get_size(&wrapped,text,font,ls,line_gap,room-2*pad,LV_TEXT_FLAG_NONE);
                 if(wrapped.y <= 2*lh+line_gap || top == 84) break;
@@ -1081,7 +1083,7 @@ void ui_headers_fit(lv_obj_t *root){
     if(lv_obj_get_style_text_line_space(t, 0) != (line_gap)) lv_obj_set_style_text_line_space(t, line_gap, 0);
     if(lv_obj_get_style_text_align(t, 0) != (LV_TEXT_ALIGN_CENTER)) lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
     if(lv_obj_get_style_max_width(t, 0) != (LV_COORD_MAX)) lv_obj_set_style_max_width(t, LV_COORD_MAX, 0);
-    lv_label_long_mode_t header_mode = rtl_header ? LV_LABEL_LONG_DOT : LV_LABEL_LONG_WRAP;
+    lv_label_long_mode_t header_mode = label_wraps ? LV_LABEL_LONG_DOT : LV_LABEL_LONG_WRAP;
     if(lv_label_get_long_mode(t) != header_mode) lv_label_set_long_mode(t,header_mode);
     int headroom = engine ? engine->headroom : theme_trait(THEME_TRAIT_DOT_TITLES) ? 6 : 0;
     if(lv_obj_get_style_pad_top(t, 0) != (cap ? top : headroom)) lv_obj_set_style_pad_top(t, cap ? top : headroom, 0);
@@ -1095,7 +1097,7 @@ void ui_headers_fit(lv_obj_t *root){
         lv_obj_set_pos(t, 180 - room / 2, top - headroom);
         lv_obj_set_size(t, room, LV_SIZE_CONTENT);
     }
-    if(rtl_header) {
+    if(label_wraps) {
         lv_point_t wrapped;
         indic_text_get_size(&wrapped,text,font,ls,line_gap,room-2*pad,LV_TEXT_FLAG_NONE);
         lv_obj_set_content_height(t,LV_MIN(wrapped.y,2*lh+line_gap));
@@ -2545,6 +2547,7 @@ void ui_art_retry(void){ artcache_resolution_invalidate(); sharp_cover_invalidat
 /* redo the current song's cover from scratch (no same-album reuse): Online Album Art was switched */
 void ui_art_redo(void){ ui_art_retry(); }
 /* main.c: 1 once after a redo/landed picture, so the main loop runs its update even without a player frame */
+void ui_refresh_next(void){ g_art_force = 1; }
 int ui_take_art_force(void){ int f = g_art_force; g_art_force = 0; return f; }
 
 /* Entry also handles unchanged state after a fresh theme process or SD denial. */

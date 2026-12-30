@@ -76,6 +76,8 @@ int fw_folder_list_always_replies(void);
 int fw_folder_play_all_held(void);
 /* 1 = the Settings Bluetooth Codec row is live and 06b3000C000V (V = 0..4) may be sent (V2.57, V2.73). */
 int fw_bt_codec_settable(void);
+/* 1 = 06b5000C0000 ends the device search the player starts whenever it opens Bluetooth (V2.57, V2.73). */
+int fw_bt_search_stop(void);
 /* 1 = open the x2000_key reader so the volume keys steer a beamed receiver (V2.57, V2.73). Not the play/pause interlock. */
 int fw_beam_volume_keys(void);
 

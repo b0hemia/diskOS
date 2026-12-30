@@ -64,6 +64,10 @@
 #include "system.h"
 #include "cast_session.h"
 #include "sdio.h"
+#include "cardapps.h"
+#include "appstore.h"
+#include "storelink.h"
+#include "storerun.h"
 #include "sd_theme_seed.h"
 #include "theme_selection.h"
 #include "custom_saver_apply.h"
@@ -907,6 +911,20 @@ static int bt_prepare_route(const char *mac, int automatic){
 }
 /* End experimental Bluetooth preparation. */
 #endif
+/* A new link: the player looks for it once a second and then chooses the codec, which rebuilds the PCM. An output switch in
+ * that moment opened the PCM under it, the player hung ("Device or resource busy") and its watchdog restarted the Disc
+ * (V2.73, 2026-12-27). So wait for its report, or BT_READY_MS when none can come (a link from before this UI). */
+#define BT_READY_MS 6000
+static int bt_link_ready(const char *mac, unsigned gen){
+    static char seen[20]; static unsigned seen_gen, seen_lost; static uint32_t at;
+    unsigned lost = 0;
+    if(ipc_bt_link_ready(mac, gen, &lost)) return 1;
+    if(strcmp(seen, mac) || seen_gen != gen || seen_lost != lost){
+        snprintf(seen, sizeof seen, "%s", mac); seen_gen = gen; seen_lost = lost; at = lv_tick_get();
+        return 0;
+    }
+    return lv_tick_elaps(at) >= BT_READY_MS;
+}
 static int route_bt(const char *mac, int automatic){
     if(ui_cast_session_active()) return -1;             /* 16b: PREPARING..STOPPING: no route change, no codec upgrade; Bluetooth and its saved preference stay as they are, the auto-route poll retries after Cast ends */
     unsigned gen = ipc_generation();
@@ -933,6 +951,7 @@ static int route_bt(const char *mac, int automatic){
         return bt_prepare_route(norm, automatic);
 #endif
     if(!loss_accepted && !strcmp(norm, g_route_mac)) return 0;   /* already routed to this device */
+    if(fw_os_ver() >= 257 && !bt_link_ready(norm, gen)) return automatic ? -1 : IPC_SEND_DEFERRED;
     track_state_t st; ipc_get_state(&st);
     if(automatic && g_playing && (!st.player_confirmed || st.provisional || st.player_generation != gen)) return -1;
     int was_playing = !loss_accepted && g_playing;   /* real play state; raw st.state is unreliable (reports 0 while playing) so
@@ -2145,6 +2164,14 @@ static int startup_playback_busy(unsigned gen){
     if(st.have_track) g_play_track_seen_gen = gen;
     return st.have_track || g_play_track_seen_gen != gen || lv_tick_elaps(g_play_sent_at) < 10000;
 }
+/* The start monitor has given up and no output is running. Without this a play into a saved Bluetooth output whose speaker is
+ * gone would count as busy for good, and the recovery that ends that output would never come. A track the player itself has
+ * named may only be paused: that one waits as before. */
+static void play_never_started(void){
+    track_state_t st; ipc_get_state(&st);
+    if(st.have_track && st.player_confirmed) g_play_track_seen_gen = g_play_sent_gen;
+    else if(g_play_track_seen_gen != g_play_sent_gen) g_play_sent_gen = 0xFFFFFFFFu;
+}
 /* Read age once per generation. An old idle player can skip local-init settling,
  * but route recovery still requires a current reply and replacement settling. */
 static int startup_player_old(void){
@@ -2406,6 +2433,11 @@ static void play_note_sent(void){ g_play_last_gen = ipc_generation(); g_play_las
 int ui_is_playing(void){ return g_playing; }
 /* Slice 15a: the play state the Now Playing / Home / saver surfaces draw: the facade's while casting, else exactly g_playing. */
 int ui_view_playing(void){ const pb_snapshot *f = playback_effective(); return f->source != PB_SRC_LOCAL ? f->v.playing != 0 : g_playing; }
+/* 1 = Local is the settled source and plays to Bluetooth headphones. Choosing Local again would move the sound to the wired
+ * output while the headphones stay connected (seen on V2.73, 2026-12-26). */
+int ui_local_on_bt(void){
+    return ui_get_source_mode() == 0 && ui_detect_source_mode() == 0 && g_route_mac[0] && ipc_output_bt() != 0 && !ui_source_switch_failed() && !ui_source_switch_pending();
+}
 /* Admission for an output-route switch (modes.c): NULL = go, else the toast reason. 0666 re-inits the output, so never
  * during a start-up, a book, another source, a BT route or the post-restart settle. */
 const char *ui_output_blocked(void){
@@ -2427,9 +2459,16 @@ const char *ui_output_blocked(void){
  * only (taps + the glyph refresh both run on the LVGL loop), so no locking. */
 static int      g_pp_hint = -1;          /* -1 none; 0 predict paused; 1 predict playing */
 static uint32_t g_pp_hint_until = 0;
+/* The screens are redrawn on a changed track or play state only. A tap that starts nothing (empty queue, a speaker that is
+ * gone) changes neither, so the predicted glyph would stay: redraw once when the prediction ends. */
+static lv_timer_t *g_pp_timer;
+static void pp_hint_end(lv_timer_t *t){ (void)t; g_pp_timer = NULL; ui_refresh_next(); }
 void ui_pp_tap_hint(void){               /* a toggle tap -> predict the opposite of the current state */
     g_pp_hint = ui_pp_icon_playing(g_playing) ? 0 : 1;
     g_pp_hint_until = lv_tick_get() + 2200; /* exceeds the 1600ms position-inference grace */
+    if(g_pp_timer) lv_timer_delete(g_pp_timer);
+    g_pp_timer = lv_timer_create(pp_hint_end, 2200, NULL);
+    if(g_pp_timer) lv_timer_set_repeat_count(g_pp_timer, 1);
 }
 int ui_pp_icon_playing(int real_playing){
     if(g_pp_hint >= 0){
@@ -3338,6 +3377,126 @@ static void app_run(const char *exec){
     else if(failed) ui_toast("Launch failed");
 }
 
+/* An app from the card (cardapps.h) runs beside this loop, which goes on without drawing or acting on touch: playback,
+ * the power key and the SD-safe shutdown keep working. g_app_pending is APP_OPEN meanwhile, which drops every touch. */
+#define APP_OPEN 2
+static void touch_return_from_app(void);
+static int g_store_open;            /* the open app is the App Store (storelink.h) */
+static int card_app_is(const char *exec){ const char *s = strrchr(exec, '/'); return !strcmp(exec, STORELINK_EXEC) || (s && !strcmp(s, "/app.json")); }
+static int store_open(void){
+    int fd = storelink_open(ctl_rot_get(), lv_color_to_u32(ui_current_accent()), g_screen_off);
+    int r = fd < 0 ? CAPP_NO_START : capp_start_store(fd);
+    if(fd >= 0) close(fd);
+    if(r != CAPP_OK) storelink_close();
+    g_store_open = r == CAPP_OK;
+    return r;
+}
+/* The colours an app may use. The accent can follow the cover, so an open app is told of a change. */
+static void app_colors(void){
+    lv_color_t accent = ui_current_accent();
+    const uint32_t rgb[CAPP_COLORS] = { theme_rgb(THEME_CLR_CANVAS), theme_rgb(THEME_CLR_SURFACE_RAISED), theme_rgb(THEME_CLR_TEXT_PRIMARY),
+        theme_rgb(THEME_CLR_TEXT_MUTED), lv_color_to_u32(accent) & 0xFFFFFFu, lv_color_to_u32(theme_on_color(accent)) & 0xFFFFFFu };
+    capp_colors(rgb);
+}
+static void card_app_open(const char *json){
+    static capp_t a;
+    int back = capp_bg_running(json);
+    if(ui_theme_reload_pending()){ ui_toast("Try again."); return; }   /* the new UI would not know the app */
+    int r, own_sound, store = !strcmp(json, STORELINK_EXEC);
+    if(!store && !back && storelink_busy()){ ui_toast("SD card is busy - try again"); return; }
+    int may = store || back ? APPST_OK : appst_may_open(json, &own_sound);
+    if(may == APPST_STOPPED){ ui_toast("The store has stopped this app"); return; }
+    if(store && !sd_io_allowed()){ ui_toast("SD card is not ready"); return; }
+    capp_turn(ctl_rot_deg(ctl_rot_get()) / 90);
+    app_colors();
+    if(back){ r = capp_bg_show(json, lv_tick_get()); if(store && r == CAPP_OK) storelink_hide(0); }
+    else if(store) r = store_open();
+    else {
+        r = may == APPST_OK ? capp_read(json, &a) : CAPP_BUSY;
+        if(r == CAPP_OK && own_sound >= 0) a.silent = !own_sound;       /* its store knows */
+        if(r == CAPP_OK) r = capp_start(&a, lv_tick_get());
+    }
+    if(r != CAPP_OK){
+        fprintf(stderr, "app: not opened: %s\n", capp_reason(r));
+        ui_toast(r == CAPP_HAS_SOUND ? "diskOS can't open apps with sound yet." : "Can't launch app");
+        return;
+    }
+    fprintf(stderr, "app: opened\n");
+    lv_display_t *d = lv_display_get_default();
+    lv_inv_area(d, NULL);
+    lv_display_enable_invalidation(d, 0);
+    fbpan_lend(1);
+    g_app_pending = APP_OPEN;
+}
+/* The player searches for devices from the moment it opens Bluetooth until it is told to stop; the stock UI does that when
+ * its Bluetooth page closes. Nobody else does, so the radio kept searching for as long as Bluetooth was on. Told once per
+ * player and once per open; diskOS searches with a client of its own (bt.c), which this does not touch. */
+static void bt_search_stop_tick(void){
+    static unsigned gen, opened; static int told; static uint32_t tried;
+    unsigned g = ipc_generation(), o = ipc_bt_opened_seq();
+    if((told && g == gen && o == opened) || !fw_bt_search_stop()) return;
+    if(tried && lv_tick_elaps(tried) < 250) return;
+    if(ipc_send_automatic("06b5000C0000", g) != 0){ tried = lv_tick_get(); return; }   /* not confirmed yet, or queue full */
+    told = 1; gen = g; opened = o; tried = 0;
+}
+/* 1 = an app owns the panel. */
+static int card_app_tick(void){
+    if(capp_bg_tick(lv_tick_get())){
+        if(g_store_open && !capp_store_open()){ g_store_open = 0; storelink_close(); }   /* it was behind another app */
+        apps_reload();
+    }
+    power_set_hold(POWER_HOLD_APP, capp_bg_count() > 0);
+    if(storelink_tick(lv_tick_get(), wifi_connectivity() != 0, g_screen_off)) apps_reload();
+    if(g_store_open && (g_sd_quiesce || g_sd_phase != SD_LOCAL)) capp_end_card(lv_tick_get());
+    if(g_app_pending != APP_OPEN && !capp_active()) return 0;
+    int r = capp_tick(lv_tick_get());
+    if(g_app_pending != APP_OPEN) return 0;
+    if(r == CAPP_RUNNING){ app_colors(); return 1; }
+    fprintf(stderr, "app: closed (%d)\n", r);
+    g_app_pending = 0;
+    if(g_store_open && !capp_store_open()){ g_store_open = 0; storelink_close(); }
+    apps_reload();                 /* its tile shows whether it is still running */
+    fbpan_lend(0);
+    lv_display_t *d = lv_display_get_default();
+    lv_display_enable_invalidation(d, 1);
+    lv_obj_invalidate(lv_display_get_screen_active(d));
+    lv_obj_invalidate(lv_display_get_layer_bottom(d));
+    lv_obj_invalidate(lv_display_get_layer_top(d));
+    lv_obj_invalidate(lv_display_get_layer_sys(d));
+    touch_return_from_app();
+    frame_clock_refresh(true);
+    if(!g_screen_off) ui_backlight(ui_effective_brightness());   /* the app may have left its own level */
+    if(storelink_add()) addapp_open();
+    if(r == CAPP_NOT_STARTED) ui_toast("Launch failed");
+    else if(r == CAPP_STUCK) ui_toast("App force-closed");
+    return 0;
+}
+
+/* An app asks for the screen (a timer that has run out). LIT: the open app, so the panel only has to be lit. SHOW: one in the
+ * background, whose turn it is. PRESS: the player has put the panel to sleep, and only the player wakes it, with a press of
+ * the power key; its answer comes as a screen frame, and then we are asked again. */
+enum { APP_ALERT_NONE, APP_ALERT_PRESS, APP_ALERT_LIT, APP_ALERT_SHOW };
+static int app_alert(int panel_asleep, int can_press){
+    static uint32_t pressed; static int waits;
+    int light = capp_wants_light(0);
+    if(!light){
+        if(!capp_bg_wants() || g_app_pending == 1 || ui_theme_reload_pending()){ waits = 0; return APP_ALERT_NONE; }
+        if(capp_active()){                   /* it goes behind the other one, or that one ends first */
+            if(capp_make_room(lv_tick_get()) == 2) storelink_hide(1);
+            return APP_ALERT_NONE;
+        }
+    }
+    if(panel_asleep){
+        if(!can_press || waits >= 5 || (waits && lv_tick_elaps(pressed) < 3000)) return APP_ALERT_NONE;   /* it stays dark: shown when somebody wakes it */
+        waits++; pressed = lv_tick_get();
+        return APP_ALERT_PRESS;
+    }
+    waits = 0;
+    if(!light) return APP_ALERT_SHOW;
+    (void)capp_wants_light(1);
+    return APP_ALERT_LIT;
+}
+
 /* one-shot: re-request the player's current-track metadata shortly after launch,
  * in case the player wasn't ready when we sent the first 0202 at startup. */
 static void state_sync_retry_cb(lv_timer_t *t){
@@ -3814,7 +3973,7 @@ static void rim_release(disc_touch_sample_t sample)
 static int nav_swipe_ok(int scr, int latched, int lit){
     return !latched && lit && scr != SCR_HOME && scr != SCR_QUICK && scr != SCR_SAVER &&
            !kbinput_active() && !ui_np_fsart_active() && !ui_np_overlay_active() && !g_app_pending &&
-           !screen_modal_open();
+           !apps_moving() && !screen_modal_open();
 }
 /* Home in one step (every screen above it closes, nothing in between is drawn; Library reopens at its top level).
  * A cover-flow drag that the press armed is cancelled first, as a Back does. */
@@ -5177,7 +5336,7 @@ static void sd_degraded_notice_cb(lv_timer_t *t){
     ui_toast("SD protection unavailable - library and artwork are off");
 }
 static void sd_features_gate_cb(lv_timer_t *t){
-    static int waited = 0, started = 0;
+    static int waited = 0, started = 0, theme_tried = 0;
     int v = launch_status_get();
     if(v < 0 && !started){
         if(++waited < 60) return;                    /* ~30s for a launcher that starts 2s after us */
@@ -5193,6 +5352,11 @@ static void sd_features_gate_cb(lv_timer_t *t){
             ui_start_art_prewarm();
             albumwall_prewarm_seed();
             lv_timer_set_period(t, 5000);            /* keep re-validating, just less often */
+        } else if(!theme_tried && screen_current() == SCR_HOME && !g_screen_off && lv_display_get_inactive_time(NULL) > 3000 &&
+                  !capp_active() && !scanner_active() && !receiver_theme_blocked() && !modes_output_busy() &&
+                  modes_output_route() == OUT_INTERNAL && theme_selection_waiting()){
+            theme_tried = 1;                         /* chosen before diskOS kept a copy: once, now the card is open */
+            (void)ui_theme_reload("home");
         }
         return;
     }
@@ -5276,7 +5440,7 @@ static int theme_reload_attempt(const char *screen){
         return -1;
     }
     if(power_chargeoff_active()) return -1;   /* an exec would drop the charge-off dialog and its holds */
-    if(rtc_save_children_pending()){
+    if(rtc_save_children_pending() || capp_bg_ending()){
         ui_toast("Finishing background work. Try again.");
         return -1;
     }
@@ -5310,6 +5474,7 @@ static int theme_reload_attempt(const char *screen){
     if(g_bounded_pgid > 0) kill(-(pid_t)g_bounded_pgid, SIGKILL);
     if(g_bounded_pid > 0) kill((pid_t)g_bounded_pid, SIGKILL);
     for(int fd = 3; fd < 1024; fd++){ int fl = fcntl(fd, F_GETFD); if(fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC); }
+    capp_bg_keep();          /* apps in the background go on, and the new UI knows them */
     fflush(stderr);
     handoff_signal_reset();
     char *ua[3]; ua[0] = "mq_ui"; ua[1] = (char *)(screen ? screen : "home"); ua[2] = NULL;
@@ -6234,6 +6399,7 @@ static int sleep_pause_local(void){
 int main(int argc, char **argv){
     int worker_status;
     if(aps_worker_dispatch(argc, argv, &worker_status)) return worker_status;
+    if(storerun_dispatch(argv, &worker_status)) return worker_status;
     if(sd_close_worker_dispatch(argc, argv, &worker_status, ui_sd_close_usb_busy)) return worker_status;
     /* Arm the boot watchdog BEFORE anything else - in particular before the argv dispatch and the
      * stock-UI selection below. Those read /usr/data and /dev/mem, so they can block; until now they
@@ -6516,6 +6682,7 @@ int main(int argc, char **argv){
     if(argc>1 && !strcmp(argv[1],"wifi")) wifi_open();   /* deep-link: open Wi-Fi + scan */
     if(argc>1 && !strcmp(argv[1],"bt"))   bt_open();     /* deep-link: open Bluetooth + scan */
     if(argc>1 && !strcmp(argv[1],"lyrics")) lyrics_open(); /* deep-link: load + show lyrics */
+    capp_bg_adopt(lv_tick_get());
     printf("diskOS up (screen %d)\n", start); fflush(stdout);
 
     track_state_t st; unsigned last=~0u;
@@ -6532,6 +6699,7 @@ int main(int argc, char **argv){
     int woke = 0;   /* a waking touch is swallowed through its release */
     int bl_state = 0;   /* 0 = normal, 1 = saver-dim, 2 = off */
     uint32_t last_blpoll = 0;   /* PW-10 backlight-rail poll cadence */
+    int woken = 0;              /* the player's own level after its wake is still to come */
     /* A late fallback zero stays untouched until the player's wake. Early boot zeros are treated as startup,
      * not sleep: light promptly and follow the next player write without retaining a stale sleep flag. */
     powerkey_t pk = { boot_br, boot_br == 0, 0 };   /* off_seq 0: no diskOS write yet when boot_br was read */
@@ -6611,6 +6779,8 @@ int main(int argc, char **argv){
         power_poll_player_poweroff();   /* value 0000: the player's own power-off */
         int chargeoff_entered = power_chargeoff_poll() == PW_CHG_ENTER;   /* value 0002: charge-off mode and its dialog */
         receiver_entry_tick();
+        bt_search_stop_tick();
+        bt_search_page_tick();
         wm_tick();
         (void)ipc_fit_edit(playback_source() == PB_SRC_LOCAL ? 0 : -1,
                            g_route_mac[0] != 0, 0);
@@ -6687,6 +6857,7 @@ int main(int argc, char **argv){
         if(play_start_failed(&st)){
             if(g_play_pending && lv_tick_elaps(g_play_pending) > 6000){
                 g_play_pending = 0;
+                play_never_started();
                 ui_toast("Couldn't start playback");
                 /* No automatic 0666/0657: 0666 releases a live local output. */
             }
@@ -6772,6 +6943,7 @@ int main(int argc, char **argv){
         kit_cursor_sync(bl_state != 2);
         albumwall_poll_sync(bl_state != 2);
         nphub_poll_sync(bl_state != 2);
+        if(card_app_tick()) last_activity = lv_tick_get();   /* an open app keeps the screen on; a power press still turns it off */
         int shutdown_input = shutdown_input_blocked();
         touch_loop.shutdown_input = shutdown_input;
         touch_loop.player_off = pk.player_off;
@@ -6813,13 +6985,21 @@ int main(int argc, char **argv){
         /* (boot watchdog was already disarmed before the loop, after the first frame
          * actually painted - see lv_refr_now above.) */
 
-        if(g_app_pending){          /* run a launched app between frames */
+        int alert = power_shutdown_phase() != PW_OFF || shutdown_input_blocked() || power_chargeoff_active() || poweroff_inhibit
+                  ? APP_ALERT_NONE : app_alert(pk.player_off, fw_power_key_driveable());
+        if(alert == APP_ALERT_PRESS) (void)power_key_inject();
+        else if(alert != APP_ALERT_NONE){
+            if(bl_state){ wake_backlight(ui_effective_brightness()); bl_state = 0; g_screen_off = 0; }
+            if(screen_current() == SCR_SAVER) screen_back();
+            last_activity = lv_tick_get();
+            if(alert == APP_ALERT_SHOW) app_launch(capp_bg_wants());
+        }
+        if(g_app_pending == 1){     /* run a launched app between frames */
             g_app_pending = 0;
             touch_loop.edge_back = 0;
             touch_motion_cancel();
-            screen_back();          /* leave the Apps screen first */
-            app_run(g_app_exec);
-            touch_return_from_app();
+            if(card_app_is(g_app_exec)) card_app_open(g_app_exec);   /* closing it shows the Apps screen again */
+            else { screen_back(); app_run(g_app_exec); touch_return_from_app(); }
             last = ~0u;             /* force a state refresh after returning */
             last_activity = lv_tick_get();   /* using an app counts as activity */
         }
@@ -6917,7 +7097,7 @@ int main(int argc, char **argv){
                     if(screen_current() == SCR_SAVER) screen_back();
                     break;
                 case SF_WAKE:     /* the player woke its panel: light it at the user's level */
-                    wake_backlight(ui_effective_brightness());
+                    wake_backlight(ui_effective_brightness()); woken = 1; last_blpoll = lv_tick_get();
                     bl_state = 0; g_screen_off = 0; last_activity = lv_tick_get();
                     if(screen_current() == SCR_SAVER) screen_back();
                     break;
@@ -6934,10 +7114,12 @@ int main(int argc, char **argv){
                 last_blpoll = lv_tick_get();
                 int cbr = read_int_file("/sys/class/backlight/backlight/brightness");
                 (void)ui_backlight_take_foreign(NULL, NULL);   /* the frames carry the presses here */
-                if(cbr > 0 && cbr != ui_backlight_written() && !pk.player_off){
+                if(cbr > 0 && cbr != ui_backlight_written() && !pk.player_off
+                   && (g_app_pending != APP_OPEN || woken)){   /* later, an open app sets its own */
                     if(bl_state == 0) ui_backlight(ui_effective_brightness());
                     else if(bl_state == 1) ui_backlight(dim_level());
                 }
+                woken = 0;
             }
         } else if(lv_tick_elaps(last_blpoll) >= 250){
             last_blpoll = lv_tick_get();
@@ -6993,6 +7175,7 @@ int main(int argc, char **argv){
             if(screen_current() == SCR_SAVER) screen_back();
         }
         int shutdown_before_power_tick = shutdown_input_blocked();
+        if(appstores_awake() && !power_chargeoff_active()) last_activity = lv_tick_get();
         if(kbinput_active() && !power_chargeoff_active()) last_activity = lv_tick_get();   /* a keyboard hidden under the charge-off dialog keeps nothing awake */
         power_tick(last_activity, playing);   /* AFTER all input is consumed (a pending touch must win the race): SD-safe shutdown, diskOS idle power-off, temperature notice */
         power_battery_tick();   /* live empty countdown also runs while the panel is dark */
@@ -7186,7 +7369,11 @@ int main(int argc, char **argv){
         for(lv_timer_t *timer=lv_timer_get_next(NULL);timer;timer=lv_timer_get_next(timer)){
             if(!timer->paused && !frame_clock_excludes(timer))wait=ui_deadline_min(wait,now,timer->last_run+timer->period);
         }
-        int inputs[]={g_touch_raw,g_key_fd,file_observer_fd(),disc_touch_deferred_fd(g_touch)};
+        if(capp_active() || capp_bg_ending())wait=ui_deadline_min(wait,now,now+100);
+        else if(capp_bg_count())wait=ui_deadline_min(wait,now,now+1000);
+        int inputs[]={g_touch_raw,g_key_fd,file_observer_fd(),disc_touch_deferred_fd(g_touch),capp_key_fd(),storelink_fd(),
+                      capp_bg_fd(0),capp_bg_fd(1),capp_bg_fd(2)};
+        _Static_assert(CAPP_BG_MAX == 3, "one entry for each");
         uint64_t deadline = frame_clock_deadline();
         if(wait_origin + wait < deadline) deadline = wait_origin + wait;
         ui_wake_wait(deadline,inputs,sizeof inputs/sizeof inputs[0]);

@@ -69,6 +69,17 @@ static void request_monotonic(disc_touch_t *s)
     s->clock_error = s->monotonic ? 0 : -errno;
 }
 
+/* The kernel leaves out a position that did not change, also for a program that has just opened the screen. */
+static void last_position(disc_touch_t *s)
+{
+    int slot[2] = {ABS_MT_POSITION_X, -1};
+    if(ioctl(s->fd, EVIOCGMTSLOTS(sizeof slot), slot) == 0)
+        s->raw.x = slot[1];
+    slot[0] = ABS_MT_POSITION_Y;
+    if(ioctl(s->fd, EVIOCGMTSLOTS(sizeof slot), slot) == 0)
+        s->raw.y = slot[1];
+}
+
 static void recover_drop(disc_touch_t *s)
 {
     int slot[2] = {ABS_MT_TRACKING_ID, -1};
@@ -78,12 +89,7 @@ static void recover_drop(disc_touch_t *s)
     s->wait_up = true;
     if(ioctl(s->fd, EVIOCGMTSLOTS(sizeof slot), slot) == 0){
         s->wait_up = slot[1] != -1;
-        slot[0] = ABS_MT_POSITION_X;
-        if(ioctl(s->fd, EVIOCGMTSLOTS(sizeof slot), slot) == 0)
-            s->raw.x = slot[1];
-        slot[0] = ABS_MT_POSITION_Y;
-        if(ioctl(s->fd, EVIOCGMTSLOTS(sizeof slot), slot) == 0)
-            s->raw.y = slot[1];
+        last_position(s);
     } else if(ioctl(s->fd, EVIOCGKEY(sizeof keys), keys) == 0){
         s->wait_up = (keys[BTN_TOUCH / 8] & (1u << (BTN_TOUCH % 8))) != 0;
     }
@@ -317,6 +323,7 @@ lv_indev_t *disc_touch_create(const char *path){
         return NULL;
     }
     s->fd = fd;
+    last_position(s);
     lv_display_t *d = lv_indev_get_display(in);
     s->x1 = lv_display_get_horizontal_resolution(d) - 1;
     s->y1 = lv_display_get_vertical_resolution(d) - 1;

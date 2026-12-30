@@ -49,6 +49,8 @@ static void bt_ops_ensure(void){}
 /* UI */
 static int relists, timers; static char toast[64];
 static void scan_kick(void){ relists++; }
+static void search_end(void){}
+static void search_again(void){}
 static void scan_after_action(const char *mac, int forgotten){ (void)mac; (void)forgotten; scan_kick(); }
 static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_scan_gen;
@@ -70,7 +72,11 @@ static struct { unsigned h; int stage; char mac[20]; uint32_t begin; } g_at;
 static char g_sel_mac[20] = "AA:BB:CC:DD:EE:FF", g_bt_autorouted[20];
 static int g_info_connected, connects;
 static int bt_mac_valid(const char *m){ return strlen(m) == 17; }
-static void bt_route_revoke(const char *m){ (void)m; }
+static void bt_route_revoke(const char *m, int late){ (void)m; (void)late; }
+static int g_route_wait;
+static lv_timer_t *g_bt_autoroute_timer;
+static void lv_timer_resume(lv_timer_t *t){ (void)t; }
+static void lv_timer_ready(lv_timer_t *t){ (void)t; }
 static void bt_attempt_cancel(int c){ (void)c; }
 static const char *ui_route_mac(void){ return ""; }
 static int ui_route_analog(void){ return 0; }

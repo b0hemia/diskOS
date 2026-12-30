@@ -980,6 +980,7 @@ static void row_cb(lv_event_t *e){
         ui_receiver_return();
         return;
     }
+    if(m == 0 && ui_local_on_bt()){ ui_toast("Bluetooth output is active"); return; }   /* already chosen: keep the headphones */
     if(m == 0 && (
 #ifdef DISKOS_TEST_OUTPUTS
        modes_output_busy() ||

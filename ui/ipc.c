@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <stdatomic.h>
+static _Atomic unsigned g_bt_opened;   /* RX: a6c1, the player opened Bluetooth */
+unsigned ipc_bt_opened_seq(void){ return atomic_load_explicit(&g_bt_opened, memory_order_relaxed); }
 #ifdef DISKOS_TEST_OUTPUTS
 static _Atomic unsigned g_usb_notice;
 unsigned ipc_usb_notice_seq(void){ return atomic_load_explicit(&g_usb_notice, memory_order_relaxed); }
@@ -841,6 +843,10 @@ static int parse_a2(const char*payload,int len){
             sv=find_val(song,st,n2,"song_name");          if(sv>=0) unescape(song+st[sv].start, st[sv].end-st[sv].start, t_title, sizeof t_title);
             sv=find_val(song,st,n2,"song_artist_name");   if(sv>=0) unescape(song+st[sv].start, st[sv].end-st[sv].start, t_artist, sizeof t_artist);
             sv=find_val(song,st,n2,"song_album_name");    if(sv>=0) unescape(song+st[sv].start, st[sv].end-st[sv].start, t_album,  sizeof t_album);
+            if(g_a2_library){          /* V2.73 prints a tag the file does not have as (null) */
+                if(!strcmp(t_artist,"(null)")) t_artist[0]=0;
+                if(!strcmp(t_album,"(null)")) t_album[0]=0;
+            }
             sv=find_val(song,st,n2,"song_file_path");
             /* a truncated path can alias a DIFFERENT real file -> unescape overflow means NO usable identity.
              * The track is still published as UNAVAILABLE (path_unavailable) instead of the frame being dropped,
@@ -993,6 +999,29 @@ static void ipc_note_a6d5(const char *buf, int n){
         }
     }
     pthread_mutex_unlock(&g_recov_mu);
+}
+/* a6c4: the player's own state of the Bluetooth link. With an address: it has seen the link, chosen the codec and set the
+ * volume (P257@0x411e00, P273@0x4136ac, after the last bluealsa call); without one: the link is gone. */
+static struct { char mac[18]; unsigned gen, lost; } g_bt_link;   /* [g_recov_mu] */
+static void ipc_note_bt_link(const char *buf, int n){
+    int at = -1;
+    for(int i = 4; at < 0 && i + 17 <= n; i++){
+        int k = 0;
+        while(k < 17 && (k % 3 == 2 ? buf[i + k] == ':' : all_hex(buf + i + k, 1))) k++;
+        if(k == 17) at = i;
+    }
+    pthread_mutex_lock(&g_recov_mu);
+    if(at < 0){ g_bt_link.mac[0] = 0; g_bt_link.lost++; }
+    else { memcpy(g_bt_link.mac, buf + at, 17); g_bt_link.mac[17] = 0; g_bt_link.gen = g_generation; }
+    pthread_mutex_unlock(&g_recov_mu);
+    fprintf(stderr, "bt: the player %s\n", at < 0 ? "lost the link" : "has the link");
+}
+int ipc_bt_link_ready(const char *mac, unsigned generation, unsigned *lost){
+    pthread_mutex_lock(&g_recov_mu);
+    int r = g_bt_link.mac[0] && g_bt_link.gen == generation && !strcasecmp(g_bt_link.mac, mac);
+    *lost = g_bt_link.lost;
+    pthread_mutex_unlock(&g_recov_mu);
+    return r;
 }
 /* 2 also has matching source evidence. This never counts as a reply. */
 int ipc_workmode_replies(int value, unsigned generation, unsigned *count){
@@ -1611,6 +1640,10 @@ static void parse_frame(const char*buf,int n){
         if(cap>=0){ pthread_mutex_lock(&g_mu); g_player_max_vol=cap; pthread_mutex_unlock(&g_mu); }
     } else if(!memcmp(buf, "a6d5", 4)){
         if(!old_prefix && !startup_folder_stale) ipc_note_a6d5(buf, n);
+    } else if(!memcmp(buf, "a6c4", 4)){
+        if(!old_prefix && !startup_folder_stale) ipc_note_bt_link(buf, n);
+    } else if(!memcmp(buf, "a6c1", 4)){
+        atomic_fetch_add_explicit(&g_bt_opened, 1, memory_order_relaxed);
     } else if(!memcmp(buf, "a824", 4)){
         if(!old_prefix && !startup_folder_stale) ipc_note_a824(buf, n);
 #ifdef DISKOS_TEST_OUTPUTS

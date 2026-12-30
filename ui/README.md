@@ -160,6 +160,7 @@ The installer keeps the stock `mq_player` audio engine; only the UI is replaced.
   - **Noto Sans Devanagari** (SemiBold) - [`licenses/OFL-Devanagari.txt`](licenses/OFL-Devanagari.txt)
   - **Noto Naskh Arabic** (SemiBold) - [`licenses/OFL-NotoNaskhArabic.txt`](licenses/OFL-NotoNaskhArabic.txt)
   - **Noto Sans Hebrew** (SemiBold) - [`licenses/OFL-NotoSansHebrew.txt`](licenses/OFL-NotoSansHebrew.txt)
+  - **Noto Sans Thai** (SemiBold) - [`licenses/OFL-NotoSansThai.txt`](licenses/OFL-NotoSansThai.txt)
 
 The "something" theme is an independent design; it is not affiliated with or endorsed by Nothing Technology Limited.
 

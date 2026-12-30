@@ -965,9 +965,10 @@ void kit_title_cursor_place(lv_obj_t *title){
     if(sz.x > room) sz.x = room;
     int x = lv_obj_get_x(title) + (room + sz.x) / 2 + 3;
     if(x > 318) x = 318;
-    int lh = indic_line_height_cached(title);
+    int lh = indic_line_height_cached(title), step = lh + lv_obj_get_style_text_line_space(title, 0);
+    if(indic_label_cached_size(title, &sz, 0)) lines = (sz.y - lh) / step;   /* it wraps itself (Thai, Arabic, Hebrew) */
     lv_obj_set_pos(cur, x, lv_obj_get_y(title) + lv_obj_get_style_pad_top(title, 0) +
-                   lines * (lh + lv_obj_get_style_text_line_space(title, 0)) + (lh - lv_obj_get_style_height(cur, 0)) / 2);
+                   lines * step + (lh - lv_obj_get_style_height(cur, 0)) / 2);
 }
 static void title_cursor_resize(lv_event_t *e){ kit_title_cursor_place(lv_event_get_target(e)); }
 /* a page rebuilt in place (a settings page after a pick) deletes its cursor: never blink a freed object, or the

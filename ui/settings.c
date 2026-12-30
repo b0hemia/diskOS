@@ -12,6 +12,7 @@
 #include "anim.h"
 #include "musicdb.h"
 #include "fwcaps.h"
+#include "storelink.h"
 #include "device_names_ui.h"
 #include "version.h"
 #include "md5.h"
@@ -266,6 +267,7 @@ static void apply_track_numbers(int v){ ui_set_track_display(v); library_refresh
 /* Online Album Art (stock "Online cover", done by diskOS - netart.c): on tries the current song now; off drops any
  * queued lookup and redraws the current cover without an online picture */
 static void apply_online_art(int v){ if(!v) netart_cancel(); ui_art_redo(); }
+static void apply_appstores(int v){ (void)v; appstores_open(); }
 static void apply_open_datetime(int v){ (void)v; screen_show(SCR_DATETIME); }
 /* Time Zone: "Automatic" leaves the zone to the player (looked up online when Wi-Fi connects, with Automatic Time
  * on); any other entry copies that zone's rules to /usr/data/localtime (what /etc/localtime points at, for every
@@ -735,6 +737,7 @@ static const setting_t TABLE[] = {
     { "Network", NULL, "Device name", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, dnui_open, 0 },
     { "Network", NULL, "Bluetooth name", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, apply_bluetooth_name, 0 },
     { "Network", NULL, "Audio Source", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, apply_workmode, 0 },
+    { "Network", NULL, "App Stores", ST_ACTION, NULL, 0,0,0, NULL,0, LV_SYMBOL_RIGHT, apply_appstores, 0 },
     /* ---- Display ---- */
     { "Display", "Screen", "Brightness",  ST_SLIDER, "brightness", 4,40,2, NULL,0, NULL, apply_brightness_row, 16 },
     { "Display", "Screen", "Font Size",   ST_CYCLER, "font_size", 0,0,0, OPT_FONTSIZE, 3, NULL, apply_font_size, 1 },
@@ -2590,6 +2593,7 @@ void setlist_refresh(void){
     for(int i=0;i<N_SETTINGS;i++){
         const setting_t *s = &TABLE[i];
         if(strcmp(s->group, g_active_group)) continue;   /* only rows in this category */
+        if(s->apply == apply_appstores && !storelink_exists()) continue;
         if(s->section && (!section || strcmp(section, s->section))) setlist_heading(list, s->section, lv_obj_get_child_count(list) == 0);
         section = s->section;
         const radio_row_t *rr = radio_row((const void *)s->apply);

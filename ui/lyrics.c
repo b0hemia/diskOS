@@ -10,6 +10,7 @@
 #include "musicdb.h"
 #include "config.h"
 #include "lrc.h"
+#include "indic.h"
 #include "disc_touch.h"   /* disc_touch_press_travel: the travel of coalesced samples */
 #define JSMN_HEADER
 #include "jsmn.h"
@@ -338,10 +339,50 @@ static void start_fetch(void)
     }
 }
 
+/* One line of lyrics. Scripts whose letters stack or join (Thai, Hindi, Arabic...) need the shaped label. */
+static lv_obj_t *line_label(const char *txt, lv_color_t color)
+{
+    lv_obj_t *l = indic_text(txt) ? indic_label_create(g_lines_box) : lv_label_create(g_lines_box);
+    lv_obj_set_width(l, 280);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(l, TF(USER_16), 0);
+    lv_obj_set_style_text_color(l, color, 0);
+    lv_label_set_text(l, txt[0] ? txt : " ");
+    return l;
+}
+/* the lines box: `row` px between lines, room above and below so the first and last timed lines can reach the middle */
+static void lines_box_show(int row, int top, int bottom)
+{
+    lv_obj_set_style_pad_row(g_lines_box, row, 0);
+    lv_obj_set_style_pad_top(g_lines_box, top, 0);
+    lv_obj_set_style_pad_bottom(g_lines_box, bottom, 0);
+    if(g_text) lv_obj_add_flag(g_text, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(g_lines_box, LV_OBJ_FLAG_HIDDEN);
+}
+/* Untimed lyrics in a shaped script: a line per label, because the shaper takes a limited length of text. */
+static void show_plain_lines(const char *txt)
+{
+    char line[1024];
+    lv_obj_clean(g_lines_box);
+    for(int i = 0; *txt && i < LY_MAXL; i++){
+        size_t n = strcspn(txt, "\n");
+        snprintf(line, sizeof line, "%.*s", (int)(n && txt[n-1] == '\r' ? n - 1 : n), txt);
+        line_label(line, TC(TEXT_LYRICS));
+        txt += n + (txt[n] != 0);
+    }
+    lines_box_show(0, 0, 0);
+}
+
 /* block-text mode: one label (status messages, untimed lyrics) */
 static void show_text(const char *txt, int message)
 {
     g_nll = 0; g_lcur = -2;
+    if(!message && g_lines_box && g_scroll && indic_text(txt)){
+        show_plain_lines(txt);
+        lv_obj_scroll_to_y(g_scroll, 0, LV_ANIM_OFF);
+        return;
+    }
     if(g_lines_box){ lv_obj_clean(g_lines_box); lv_obj_add_flag(g_lines_box, LV_OBJ_FLAG_HIDDEN); }
     if(g_text){ lv_obj_remove_flag(g_text, LV_OBJ_FLAG_HIDDEN); lv_label_set_text(g_text, message ? tr(txt) : txt);   /* a message is a catalog key */
         lv_obj_set_style_translate_y(g_text, 0, 0);
@@ -370,18 +411,9 @@ static int show_timed(const char *lrc)
         return 0;
     }
     lv_obj_clean(g_lines_box);
-    for(int i = 0; i < n; i++){
-        lv_obj_t *l = lv_label_create(g_lines_box);
-        lv_obj_set_width(l, 280);
-        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(l, TF(USER_16), 0);
-        lv_obj_set_style_text_color(l, TC(TEXT_MUTED), 0);
-        lv_label_set_text(l, g_ltext[g_ll[i].text] ? g_ltext + g_ll[i].text : " ");   /* an empty timed line is a pause */
-    }
+    for(int i = 0; i < n; i++) line_label(g_ltext + g_ll[i].text, TC(TEXT_MUTED));   /* an empty timed line is a pause */
     g_nll = n; g_lcur = -2; g_holding = 0; g_scroll_target = -1; g_seek_ms = -1; g_tap_ok = 0;
-    if(g_text) lv_obj_add_flag(g_text, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(g_lines_box, LV_OBJ_FLAG_HIDDEN);
+    lines_box_show(10, 100, 110);
     lv_obj_update_layout(g_scroll);
     lv_obj_scroll_to_y(g_scroll, 0, LV_ANIM_OFF);
     return 1;
@@ -665,10 +697,8 @@ void lyrics_create(lv_obj_t *root)
     lv_obj_set_width(g_lines_box, 280);
     lv_obj_set_height(g_lines_box, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(g_lines_box, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(g_lines_box, 10, 0);
-    lv_obj_set_style_pad_top(g_lines_box, 100, 0);       /* the first and last lines can reach the middle */
-    lv_obj_set_style_pad_bottom(g_lines_box, 110, 0);
     lv_obj_remove_flag(g_lines_box, LV_OBJ_FLAG_CLICKABLE);   /* presses go to the scroller (manual-scroll hold) */
+    lv_obj_remove_flag(g_lines_box, LV_OBJ_FLAG_SCROLLABLE);  /* g_scroll scrolls: shaped lines are prepared for its window */
     lv_obj_add_flag(g_lines_box, LV_OBJ_FLAG_HIDDEN);
     g_nll = 0; g_lcur = -2;
     lv_obj_add_event_cb(g_scroll, scroll_cb, LV_EVENT_PRESSED, NULL);

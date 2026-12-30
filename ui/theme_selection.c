@@ -16,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 static const char *const ids[] = {
@@ -40,6 +41,7 @@ typedef struct {
 static theme_journal_t original;
 static bool painting;
 static bool pending;
+static bool waiting;                              /* Halo is shown only because the card was closed */
 
 #define THEME_CRASH_DIR "/usr/data"
 #define THEME_CRASH_PATH THEME_CRASH_DIR "/diskos-theme-crash"
@@ -307,8 +309,42 @@ static bool digest_file(const void *bytes, size_t length, char digest[65])
     return true;
 }
 
+/* A cold start draws before the card may be read. The chosen theme's bytes are
+ * kept here, and only bytes with the chosen digest are ever used. */
+#define THEME_COPY_DIR "/usr/data"
+#define THEME_COPY "diskos-theme-card"
+
+static void keep_copy(const void *bytes, size_t length, const char *digest)
+{
+    int dir = open(THEME_COPY_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return;
+    disktheme_finding_t error;
+    bool missing;
+    size_t old_length;
+    char old[65] = "";
+    void *before = read_file(dir, THEME_COPY, &old_length, &error, &missing);
+    if (before) digest_file(before, old_length, old);
+    disktheme_budget_free(before);
+    struct statvfs room;
+    if (strcmp(old, digest) && !fstatvfs(dir, &room) &&
+        (unsigned long long)room.f_bavail * room.f_frsize >= length + 4ull * 1024 * 1024) {
+        int fd = openat(dir, THEME_COPY ".tmp",
+                        O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            bool written = eh_write_all(fd, bytes, length) == 0 && fsync(fd) == 0;
+            if (close(fd) == 0 && written && renameat(dir, THEME_COPY ".tmp", dir, THEME_COPY) == 0)
+                (void)fsync(dir);
+            else
+                (void)unlinkat(dir, THEME_COPY ".tmp", 0);
+        }
+    }
+    close(dir);
+}
+
+typedef struct { void *bytes; size_t length; } held_t;
+
 static theme_engine_t *load_card(const card_t *card, theme_selection_t *s,
-                                disktheme_finding_t *error, bool *missing)
+                                disktheme_finding_t *error, bool *missing, held_t *held)
 {
     size_t length;
     void *bytes = read_file(card->themes, s->file, &length, error, missing);
@@ -318,7 +354,8 @@ static theme_engine_t *load_card(const card_t *card, theme_selection_t *s,
         file_error(error, s->file, "could not check file digest");
     else
         model = theme_engine_read(bytes, length, false, theme_fixed_palette(), error);
-    disktheme_budget_free(bytes);
+    if (model && held && !strcmp(s->id, model->id)) *held = (held_t){bytes, length};
+    else disktheme_budget_free(bytes);
     if (!model) return NULL;
     if (s->id[0] && strcmp(s->id, model->id)) {
         *error = (disktheme_finding_t){.code = DT_E_ID, .path = "id",
@@ -327,6 +364,23 @@ static theme_engine_t *load_card(const card_t *card, theme_selection_t *s,
         return NULL;
     }
     strcpy(s->id, model->id);
+    return model;
+}
+
+static theme_engine_t *load_copy(const theme_selection_t *chosen)
+{
+    card_t copy = {.themes = open(THEME_COPY_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (copy.themes < 0) return NULL;
+    theme_selection_t s = *chosen;
+    strcpy(s.file, THEME_COPY);
+    disktheme_finding_t error;
+    bool missing;
+    theme_engine_t *model = load_card(&copy, &s, &error, &missing, NULL);
+    close(copy.themes);
+    if (model && strcmp(s.digest, chosen->digest)) {
+        theme_engine_discard(model);
+        model = NULL;
+    }
     return model;
 }
 
@@ -364,9 +418,10 @@ bool theme_selection_same_bytes(const theme_selection_t *s, bool *missing)
     return same;
 }
 
-theme_engine_t *theme_selection_load(theme_selection_t *s, disktheme_finding_t *error, bool *missing)
+static theme_engine_t *load(theme_selection_t *s, disktheme_finding_t *error, bool *missing,
+                            held_t *held, bool *closed)
 {
-    *missing = false;
+    *missing = *closed = false;
     if (s->source == THEME_LEGACY) return theme_legacy_engine(error);
     if (s->source == THEME_BUILTIN) {
         size_t length;
@@ -381,9 +436,10 @@ theme_engine_t *theme_selection_load(theme_selection_t *s, disktheme_finding_t *
     theme_engine_t *model = NULL;
     if (card.themes < 0) {
         *missing = errno == ENOENT;
+        *closed = true;
         file_error(error, s->file, *missing ? "file not found" : "could not read Themes");
     } else {
-        model = load_card(&card, s, error, missing);
+        model = load_card(&card, s, error, missing, held);
         if (!card_still_present(&card)) {
             theme_engine_discard(model);
             model = NULL;
@@ -393,6 +449,19 @@ theme_engine_t *theme_selection_load(theme_selection_t *s, disktheme_finding_t *
     }
     card_close(&card);
     return model;
+}
+
+theme_engine_t *theme_selection_load(theme_selection_t *s, disktheme_finding_t *error, bool *missing)
+{
+    bool closed;
+    return load(s, error, missing, NULL, &closed);
+}
+
+bool theme_selection_waiting(void)
+{
+    if (!waiting) return false;
+    theme_selection_t s = theme_selection_get();
+    return s.source == THEME_CARD && theme_selection_available(&s);
 }
 
 static saved_pair_t read_pair(const char *selection_key, const char *preset_key)
@@ -491,8 +560,21 @@ static bool recover_before(theme_journal_t *j)
     return durable;
 }
 
+static bool read_only;
+void theme_selection_read_only(void) { read_only = true; }
+static bool read_saved(theme_selection_t *selection, int *preset)
+{
+    disktheme_finding_t error;
+    bool missing;
+    *preset = selection->preset;
+    theme_engine_t *engine = theme_selection_load(selection, &error, &missing);
+    if (engine) theme_engine_install(engine);
+    return engine != NULL;
+}
+
 bool theme_selection_startup(theme_selection_t *selection, int *preset)
 {
+    if (read_only) return read_saved(selection, preset);
     theme_journal_t j = read_journal();
     const char *previous = getenv("DISKOS_THEME_CLEAN_EXEC");
     if (previous) {
@@ -550,12 +632,19 @@ bool theme_selection_startup(theme_selection_t *selection, int *preset)
             return false;
         }
 
-        bool missing;
+        bool missing, closed;
         disktheme_finding_t error;
-        theme_engine_t *engine = theme_selection_load(&running, &error, &missing);
+        held_t held = {0};
+        theme_engine_t *engine = load(&running, &error, &missing, &held, &closed);
+        if (closed && !trial) {
+            engine = load_copy(&running);
+            waiting = !engine && !getenv("DISKOS_THEME_RELOAD");      /* one more try, never a loop */
+        }
         bool wrong_bytes = engine && selection->source == THEME_CARD &&
                            (trial || recovering) &&
                            strcmp(running.digest, selection->digest) != 0;
+        if (held.bytes && engine && !wrong_bytes) keep_copy(held.bytes, held.length, running.digest);
+        disktheme_budget_free(held.bytes);
         if (wrong_bytes) {
             theme_engine_discard(engine);
             engine = NULL;
@@ -636,7 +725,7 @@ static void read_entry(const card_t *card, theme_picker_entry_t *row, const char
     *row = (theme_picker_entry_t){.selection.source = THEME_CARD};
     strcpy(row->selection.file, file);
     strcpy(row->name, file);
-    theme_engine_t *model = load_card(card, &row->selection, &row->error, &row->missing);
+    theme_engine_t *model = load_card(card, &row->selection, &row->error, &row->missing, NULL);
     if (model) {
         strcpy(row->name, model->name);
         strcpy(row->author, model->author);

@@ -191,6 +191,9 @@ int fw_folder_play_all_held(void){ return fw_os_ver() == 273 && !fw_folder_play_
  * (P273@0x532974 vs P257@0x4f0980); only its callee close_player_internal P273@0x47a7b0 changed. The handler closes
  * playback first on both versions. Unknown firmware: never. */
 int fw_bt_codec_settable(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
+/* 06b5 = BlueZ StopDiscovery and nothing else (P257@0x4f14dc -> 0x40fadc). V2.73 on, unchanged (P273@0x53360c -> 0x4111ac).
+ * The player calls StartDiscovery every time it opens Bluetooth (P257@0x40f05c, P273@0x41072c). Unknown firmware: never. */
+int fw_bt_search_stop(void){ int v = fw_os_ver(); return v == 257 || v == 273; }
 /* Physical volume keys steer the Cast / AirPlay receiver while beaming (main.c sender_keys). V2.73 on (P273@0x52d580, SYSTEM.md:12): same
  * x2000_key device and the same 20-entry key-code table 250..269 with the same populated codes
  * (P273@0x727730/0x727780 vs P257@0x6db9b0/0x6dba00); the kernel input driver is unchanged (SYSTEM.md:79-80). The

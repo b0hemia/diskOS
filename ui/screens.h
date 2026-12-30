@@ -5,7 +5,7 @@
 #include "lvgl/lvgl.h"
 #include "ipc.h"
 #include <stdbool.h>
-enum { SCR_HOME, SCR_LIBRARY, SCR_NOWPLAYING, SCR_SETTINGS, SCR_SETTING_DETAIL, SCR_SEARCH, SCR_SAVER, SCR_QUICK, SCR_SONGINFO, SCR_NPMENU, SCR_TUNE, SCR_EQ, SCR_APPS, SCR_NPHUB, SCR_PLPICK, SCR_PLVIEW, SCR_WIFI, SCR_WIFI_INFO, SCR_BT, SCR_BT_INFO, SCR_WEATHER, SCR_LYRICS, SCR_COLORPICK, SCR_LASTFM, SCR_WORKMODE, SCR_DEBUG, SCR_FOLDER, SCR_BOOKS, SCR_CHAPTERS, SCR_SETLIST, SCR_QSCONFIG, SCR_ALBUMWALL, SCR_UPNEXT, SCR_DATETIME, SCR_CASTPICK, SCR_CUSTOM_PICKER, SCR_CUSTOM_PAGE, SCR_CUSTOM_OVERLAYS, SCR_CUSTOM_FONT, SCR_CUSTOM_PREVIEW, SCR_DEVICE_NAMES, SCR_COUNT };
+enum { SCR_HOME, SCR_LIBRARY, SCR_NOWPLAYING, SCR_SETTINGS, SCR_SETTING_DETAIL, SCR_SEARCH, SCR_SAVER, SCR_QUICK, SCR_SONGINFO, SCR_NPMENU, SCR_TUNE, SCR_EQ, SCR_APPS, SCR_NPHUB, SCR_PLPICK, SCR_PLVIEW, SCR_WIFI, SCR_WIFI_INFO, SCR_BT, SCR_BT_INFO, SCR_WEATHER, SCR_LYRICS, SCR_COLORPICK, SCR_LASTFM, SCR_WORKMODE, SCR_DEBUG, SCR_FOLDER, SCR_BOOKS, SCR_CHAPTERS, SCR_SETLIST, SCR_QSCONFIG, SCR_ALBUMWALL, SCR_UPNEXT, SCR_DATETIME, SCR_CASTPICK, SCR_CUSTOM_PICKER, SCR_CUSTOM_PAGE, SCR_CUSTOM_OVERLAYS, SCR_CUSTOM_FONT, SCR_CUSTOM_PREVIEW, SCR_DEVICE_NAMES, SCR_ADDAPP, SCR_APPSTORES, SCR_COUNT };
 void screens_init(void);
 void screen_show(int which);
 /* Return to the nearest visit in history, or open normally if it is absent. */
@@ -115,6 +115,7 @@ void sharp_cover_invalidate(void);
 void ui_np_cover_changed(void);        /* rebind before shared pixels are freed */
 void ui_np_enter(void);                /* refresh on forward and back entry */
 void ui_art_retry(void);               /* re-request the current song's cover (after the SD gate opens) */
+void ui_refresh_next(void);           /* ui_update on the next loop although no frame came */
 int  ui_take_art_force(void);          /* 1 once when a cover redo is pending (main loop runs ui_update) */
 void chapters_open(void);            /* load the current book's chapters + show SCR_CHAPTERS (books.c) */
 void tune_create(lv_obj_t *root);
@@ -145,6 +146,7 @@ int  ui_receiver_exit_needs_confirm(void);
 void ui_receiver_return(void); /* cancel/reconcile to Local paused, through the source controller */
 void ui_receiver_sleep_expired(void); /* sleep expiry cancels queued receiver re-entry */
 int  ui_source_switch_pending(void);
+int  ui_local_on_bt(void);   /* 1 = Local is settled and plays to Bluetooth headphones */
 int  ui_source_switch_failed(void);
 int ui_local_playback_allowed(void);
 int  ui_detect_source_mode(void);          /* M17: the ACTUAL mode from the USB gadget state (0/1/3; BT reads as 0) */
@@ -178,6 +180,7 @@ void wifi_info_create(lv_obj_t *root);
 /* bluetooth settings (bt.c) */
 void bt_create(lv_obj_t *root);
 void bt_open(void);
+void bt_search_page_tick(void);   /* main loop: end the device search when its page is left */
 int  bt_toggle(void);          /* Quick Settings and Settings switch: new state, or -1 if ignored/refused */
 int bt_radio_cached(void);     /* UI-published radio observation */
 int bt_radio_probe(void);      /* native rfkill; UI-published intent fallback, worker-safe */
@@ -218,6 +221,12 @@ const lv_font_t *ui_text_font(int px);     /* fallback-chained user-text font (1
 /* apps launcher (apps.c) + launch hook (main.c) */
 void apps_create(lv_obj_t *root);
 void apps_reload(void);
+void addapp_create(lv_obj_t *root);              /* Apps > Add App: what was copied to the card by hand (apps.c) */
+void addapp_open(void);
+int apps_moving(void);                           /* 1 = a finger holds a tile of the Apps page, or has just let go of it */
+void appstores_create(lv_obj_t *root);           /* Settings > Network > App Stores (appstores_ui.c) */
+void appstores_open(void);
+int appstores_awake(void);                       /* 1 = somebody types on the phone: the screen stays on */
 void apps_prepare_landing(void);
 void app_launch(const char *exec);
 /* settings (master list + drill-in detail) */

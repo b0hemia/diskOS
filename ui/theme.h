@@ -33,6 +33,7 @@ int theme_font_size(void);   /* 0 Small, 1 Medium (default), 2 Large: cfg "font_
 #define TF(role) theme_font(THEME_FONT_##role)
 
 void        theme_init(void);
+void        theme_init_reader(void);   /* for the App Store, which shows the saved theme and writes nothing */
 const uint32_t *theme_fixed_palette(void);
 void theme_preview_texture_release(void);
 bool theme_preview_texture_ok(void);

@@ -57,7 +57,8 @@ int  ota_asset_name(int i, const char **asset, const char **local);   /* the six
 int  ota_ver_parse(const char *s, int allow_v, int v[3]);              /* strict [v]N.N.N, whole string; 0 ok */
 int  ota_ver_cmp(const char *a, int a_v, const char *b, int b_v);     /* -1, 0, 1, or -2 if either is not strict */
 int  ota_assets_ok(const char *json);                                 /* 1 = all six assets are listed in the release JSON */
-int  ota_fetch_release(const ota_paths_t *p, char *tag, size_t n, int *has_bundle);   /* blocking; 0 ok */
+/* blocking; 0 ok. tag = the release for this Disc's stock firmware; the running version when the newest release is not for it. */
+int  ota_fetch_release(const ota_paths_t *p, char *tag, size_t n, int *has_bundle);
 /* Optional caller-owned atomic flag, alive until return; nonzero cancels. NULL is allowed.
  * Failure (including deadline/cancel/cap) returns -1 and clears has_bundle. */
 int  ota_fetch_release_cancel(const ota_paths_t *p, char *tag, size_t n, int *has_bundle, const _Atomic int *cancel);

@@ -35,7 +35,7 @@ static layout *cache[CACHE_SLOTS];
 static uint32_t generation, age;
 static size_t layout_bytes = sizeof cache + INDIC_VIEWPORT_BUDGET + 256, mask_bytes;
 static placement placed[INDIC_MAX_GLYPHS];
-static char fragment[INDIC_MAX_BYTES + 4];
+static char fragment[INDIC_MAX_BYTES + 4], cut_name[1024];
 static int32_t fitted_height, fitted_width, line_height;
 static unsigned shown;
 static lv_display_t *registered_display;
@@ -310,9 +310,22 @@ static indic_scratch *bidi_lines(indic_scratch *s, const char *text, const lv_fo
     }
     return NULL;
 }
+/* A name longer than its buffer can end inside a letter (three bytes each in Thai and Hindi): lay out the letters
+ * before it instead of refusing the whole name. */
+static const char *whole_letters(const char *text)
+{
+    size_t n = strlen(text), lead = n;
+    while(lead && n - lead < 3 && ((unsigned char)text[lead - 1] & 0xc0) == 0x80) lead--;
+    if(!lead || (unsigned char)text[lead - 1] < 0xc2) return text;
+    unsigned char c = text[--lead];
+    if(n - lead >= (c >= 0xf0 ? 4u : c >= 0xe0 ? 3u : 2u) || lead >= sizeof cut_name) return text;
+    memcpy(cut_name, text, lead); cut_name[lead] = 0;
+    return cut_name;
+}
 static layout *get(const char *text, const lv_font_t *font, int32_t width, int32_t height,
                    int32_t tracking, int32_t gap, int mode, int direction)
 {
+    text = whole_letters(text);
     layout *full = NULL;
     for(unsigned i = 0; i < CACHE_SLOTS; i++) {
         layout *l = cache[i];
@@ -675,4 +688,4 @@ void indic_row_fit(lv_obj_t *row, lv_obj_t *title, lv_obj_t *subtitle)
     lv_obj_set_style_min_height(row, LV_MAX(lv_obj_get_height(row), bottom), INDIC_GEOMETRY);
     lv_obj_add_state(row, INDIC_GEOMETRY);
 }
-_Static_assert(sizeof(indic_scratch) + sizeof placed + sizeof fragment + 2048 <= 128 * 1024, "Indic scratch budget");
+_Static_assert(sizeof(indic_scratch) + sizeof placed + sizeof fragment + sizeof cut_name + 1024 <= 128 * 1024, "Indic scratch budget");

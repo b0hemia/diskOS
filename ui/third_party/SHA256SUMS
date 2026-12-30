@@ -15,7 +15,8 @@ a216f6f8d85c7228093e0ee5e258d9d377e6671f68acb4db1930b29583d0f331  ../../tools/hb
 3f7451b7e2c8381be0c5712f7b0dd5c2d75fe787ae16a99f18b7fa45627a0fde  ../../tools/hbcanary/fonts/OFL-Gurmukhi.txt
 9b9fe028b5ba74d231659a1bbaf0ed09b11e759d1ca6a070999e16d151616b47  ../../tools/hbcanary/fonts/OFL-Hebrew.txt
 4f6aa80a1107ba9903121b3f7e1948c0fcbf428c6444d2228ae6ab9b6553721c  ../../tools/hbcanary/fonts/OFL-Lato.txt
-b93ac87260170d37d2f142618fab0f4e58435eca53d2f3ddb8456acdd7610883  ../../tools/hbcanary/fonts/SHA256SUMS
+2e98fd23a52d253db8612cd5942c8f2ff4111b21d2367050fdca91d8ccc374a0  ../../tools/hbcanary/fonts/OFL-Thai.txt
+f1c7d1febc1c98e4bfc1b7f6db755ed5b3893d4aabde2a5ef66bd3543f60b422  ../../tools/hbcanary/fonts/SHA256SUMS
 4a20df385c4274ea7f9c065e6a509615c784554a28b1d6cb765ff4859ef920ed  SheenBidi-3.0.0/Headers/SheenBidi/SBAlgorithm.h
 babf97cce84bfe5305e53802311c57f58a6f48b957b1f61dbde69e898d1af941  SheenBidi-3.0.0/Headers/SheenBidi/SBAllocator.h
 b62635e3365c41ce6393f4c09c86f69dc230dc945a846a50ad4a1e00deab8fc8  SheenBidi-3.0.0/Headers/SheenBidi/SBAttributeInfo.h
@@ -115,8 +116,8 @@ c48b7f65c6027f30b295978c6cfb4558a01b2f5bd8d71880d508574fd9309860  SheenBidi-3.0.
 0066113585362ba76efa96e6844ebcacae5caf4198c4166813e68d9c8cf352a8  SheenBidi-3.0.0/Source/UBA/RunQueue.h
 e5cc2a6310e0b504f518568b48e95ef2616026bd17ec035f7c774de99cd7f325  SheenBidi-3.0.0/Source/UBA/StatusStack.c
 348774283d029f4afa64b95ba9fe04240d754587b483a8bcc345e1d6e78c6261  SheenBidi-3.0.0/Source/UBA/StatusStack.h
-88bddc61e5071661b7ca0b5ad7a24e6cd7aa7010cf17b35b8eec2a179f2a6ea2  VENDOR.json
-8e55688d5d74ebeae25c69e38ead8a1881d0524d2aeba274816c11faddb43159  VENDOR.md
+b7d2375fe17197993280a960c50ff6cd18cde5b42f8f106c21261fcda5debc01  VENDOR.json
+f379248d545573c4067000b6d6e3ae2f47735a5226237ec5e7e6c7acf08b205a  VENDOR.md
 6b6e10d16b54f4f4f52825f659b6f55aa0d7671ceee6d4d52a2d72a33342aaf6  build-harfbuzz.sh
 a637fa66908978be1eaf97c0977a3f35cef01eaa3e3e423f47b09b0978db82e3  build-libplist.sh
 1d8bd721c6374a00e7bbfea97c3c1e6aa99124d49af33e651e079dc369fe3211  build-mbedtls.sh
@@ -714,6 +715,7 @@ a2c3120756086f483e5be7d4b221a17dc2ac791f4d4c7fea5d6a0affc21cb5dd  harfbuzz-14.6.
 bf24e6cd4ce83cc61f47cd0e8fc0d407e848663c6f786bbd90b874c7ca1189a4  harfbuzz-14.6.0/src/wasm/sample/c/shape-fallback.cc
 9ac5d6267bc92a35a7fda2b8949232de4104a6148824d25aadced3a4bda3665c  harfbuzz-14.6.0/src/wasm/sample/c/shape-ot.cc
 79b7c6c55061f23e264446ae99697a9fc7140b30b2307efc29a16c0957772423  harfbuzz-14.6.0/src/wasm/sample/c/test.ttf
+d19ec702c2ddc26f74ccf934342147afd8bce43eb1435fa46a06ab93e368011b  ../../tools/hbcanary/fonts/NotoSansThai-SemiBold.ttf
 a394b86b691dd815776ce7803cb6e75617b03323a29d8237fd184278c4802792  harfbuzz-14.6.0/src/wasm/sample/rust/hello-wasm/Cargo.toml
 64a3d6cafd69afcb3e72e1530802630b8746b6108df83d4ec3329f68ef85116d  harfbuzz-14.6.0/src/wasm/sample/rust/hello-wasm/src/lib.rs
 9b35b8485f69cd298fccbb3c40a827dc06cf1185553bef827903497d2944a8d7  harfbuzz-14.6.0/test/COPYING

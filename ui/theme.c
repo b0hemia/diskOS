@@ -419,6 +419,7 @@ static int g_outdoor;   /* Outdoor mode was on at startup */
 /* Called once at startup, after the config is loaded and before any screen is built (a theme change re-launches
  * the UI, so the palette never changes under live objects). Outdoor mode forces the light variant. */
 static void theme_install_lvgl(void);
+static bool g_reader;     /* theme_init_reader: a second program that only shows the saved theme */
 void theme_init(void){
     static const int text_px[] = {10,12,14,16,18,20,22,24,28,32,36,40};
     for(unsigned i = 0; i < sizeof text_px / sizeof text_px[0]; i++)
@@ -429,7 +430,7 @@ void theme_init(void){
     /* Auto: the variant for this hour once the clock is set, else the one Auto installed last */
     int last_auto = cfg_get_int("theme_auto_variant", 0) == 1;
     int light = sel == THEME_VARIANT_AUTO
-              ? theme_auto_variant_at(time(NULL), last_auto) : sel == 1;
+              ? g_reader ? last_auto : theme_auto_variant_at(time(NULL), last_auto) : sel == 1;
     g_variant = (outdoor || light) ? 1 : 0;
     theme_selection_t selection = theme_selection_get();
     bool loaded = theme_selection_startup(&selection, &g_preset);
@@ -455,10 +456,11 @@ void theme_init(void){
 #endif
     theme_install_lvgl();
     /* remember the palette Auto actually installed (not Outdoor's forced light, not a refused palette's dark) */
-    if(sel == THEME_VARIANT_AUTO && !g_outdoor &&
+    if(!g_reader && sel == THEME_VARIANT_AUTO && !g_outdoor &&
        g_variant == light && g_variant != last_auto)
         cfg_set_int("theme_auto_variant", g_variant);
 }
+void theme_init_reader(void){ g_reader = true; theme_selection_read_only(); theme_init(); }
 int theme_variant(void){ return g_variant; }
 int theme_auto_variant_at(time_t now, int last){
     if(now < THEME_AUTO_CLOCK_SET) return last ? 1 : 0;   /* clock not set yet: keep what Auto applied last */

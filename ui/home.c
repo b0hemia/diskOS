@@ -219,6 +219,11 @@ void home_set_status(int batt, int charging, int wifi, int bt)
     ui_label_set_changed(home->status, buf);
 }
 
+/* At least one line of its text's height; a plain set height would be put back by the one-line helper (theme.c). */
+static void np_line_room(lv_obj_t *l, int32_t h){
+    h += lv_obj_get_style_space_top(l, 0) + lv_obj_get_style_space_bottom(l, 0);
+    if(lv_obj_get_style_min_height(l, 0) != h) lv_obj_set_style_min_height(l, h, 0);
+}
 /* Fit the now-playing text in its box, whatever the theme did to the box or the fonts: the title + artist pair is
  * centred vertically as one block (each line exactly its font's height), and both lines run up to the play key. Each
  * theme sets its own box height and faces, and fixed y offsets left taller faces sitting low (the owner's Disc, hi-fi:
@@ -243,8 +248,8 @@ static void np_fit_run(void){
     int32_t top = (h - (gap + a_base - cap_top)) / 2 - cap_top; if(top < 0) top = 0;
     lv_obj_set_y(home->np_title, top);
     lv_obj_set_y(home->np_artist, top + gap);
-    if(lv_obj_get_height(home->np_title) < lt) lv_obj_set_height(home->np_title, lt);
-    if(lv_obj_get_height(home->np_artist) < la) lv_obj_set_height(home->np_artist, la);
+    np_line_room(home->np_title, lt);
+    np_line_room(home->np_artist, la);
     lv_obj_t *pp = home->np_state ? lv_obj_get_parent(home->np_state) : NULL;
     if(pp && lv_obj_get_parent(pp) == home->np_capsule && !lv_obj_has_flag(pp, LV_OBJ_FLAG_HIDDEN)){
         int32_t w = lv_obj_get_x(pp) - 8 - lv_obj_get_x(home->np_title);

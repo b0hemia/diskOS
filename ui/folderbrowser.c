@@ -1018,7 +1018,31 @@ static void fb_play_entry(const fb_entry_t *entry, int retry){
     }
 }
 
+/* The player's own folder queue would leave out songs shown here (Opus): the row our folder queue starts at instead.
+ * NULL = use the player's: our queue cannot be built, or a CUE sheet or disc image is shown (it has no tracks from those). */
+static const fb_entry_t *fb_own_first(void){
+    mdb_plan_t folder;
+    int opus = 0;   /* tapped before the player's listing is complete: the names tell */
+    if(playback_source() != PB_SRC_LOCAL) return NULL;
+    for(int i = 0; i < g_nent; i++){
+        if(!g_ent[i].is_dir && (g_ent[i].kind != FB_K_AUDIO || g_ent[i].backing.id)) return NULL;
+        if(!g_ent[i].is_dir && (fb_has_ext(g_ent[i].name, ".opus") || fb_has_ext(g_ent[i].name, ".oga"))) opus = 1;
+    }
+    if(!g_fb_partial && (g_fb_slots || !opus || g_nent >= FB_MAX_ENTRIES)) return NULL;   /* a cut list is never played as the whole folder */
+    if(!fb_folder_plan(&folder)) return NULL;
+    const fb_entry_t *first = NULL;
+    for(int row = 0; row < g_nent && !first; row++){
+        const fb_entry_t *e = fb_display_entry(row);
+        char full[FB_MAXPATH];
+        int n = snprintf(full, sizeof full, "%s/%s", g_dir, e->name);
+        if(!e->is_dir && n > 0 && n < (int)sizeof full && mdb_song_id_by_path(full) == folder.ids[0]) first = e;
+    }
+    mdb_plan_free(&folder);
+    return first;
+}
 static void fb_play_all(void){
+    const fb_entry_t *first = fb_own_first();
+    if(first){ fb_play_entry(first, 0); return; }
     if (ui_play_folder_all(g_dir)) screen_show(SCR_NOWPLAYING);
 }
 

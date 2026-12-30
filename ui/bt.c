@@ -59,16 +59,48 @@ static int g_autoroute_wait;
 static char g_sel_mac[20];     /* device selected for the details screen */
 static char g_bt_autorouted[20];
 /* ---- routing ownership ---- */
-/* Automatic routing obeys the connection coordinator. Before any explicit connection choice (startup) a connected
- * sink may be routed; afterwards only the authorized MAC may. A pending, failed, cancelled or superseded attempt
- * authorizes nothing, and a revocation is never undone by a PCM disappearing, a timeout or a player restart. */
-static int  g_route_owned;
-static char g_route_auth[20];
-static int bt_route_allowed(const char *mac){ return !g_route_owned || !strcmp(mac, g_route_auth); }
-static void bt_route_own(const char *mac){ g_route_owned = 1; snprintf(g_route_auth, sizeof g_route_auth, "%s", mac ? mac : ""); }
-static void bt_route_revoke(const char *mac){
-    if(!g_route_owned) bt_route_own(NULL);
-    else if(!strcmp(mac, g_route_auth)) g_route_auth[0] = 0;
+/* A connected sink is routed automatically, the last chosen one first. Held back are: every sink while an attempt runs;
+ * a device the person disconnected or forgot, until that link has left the list; and a cancelled attempt, whose link
+ * may still come up late, for BT_LATE_MS. A device that connects again later is a new link and is routed. */
+#ifndef BT_LATE_MS
+#define BT_LATE_MS 30000
+#endif
+static char g_route_auth[20];   /* last chosen device */
+static int  g_route_wait;       /* an attempt runs */
+static struct { char mac[20]; uint32_t at; int late, seen; } g_route_held[4];
+static int bt_route_held(const char *mac){
+    for(int i = 0; i < 4; i++) if(!strcmp(mac, g_route_held[i].mac)) return i + 1;
+    return 0;
+}
+static void bt_route_own(const char *mac){
+    int i = bt_route_held(mac);
+    if(i) g_route_held[i - 1].mac[0] = 0;
+    g_route_wait = 0;
+    snprintf(g_route_auth, sizeof g_route_auth, "%s", mac);
+}
+static void bt_route_revoke(const char *mac, int late){
+    int k = bt_route_held(mac) - 1;
+    if(k < 0) for(int i = k = 0; i < 4; i++){   /* a free entry, else the oldest */
+        if(!g_route_held[i].mac[0]){ k = i; break; }
+        if((int32_t)(g_route_held[i].at - g_route_held[k].at) < 0) k = i;
+    }
+    snprintf(g_route_held[k].mac, sizeof g_route_held[k].mac, "%s", mac);
+    g_route_held[k].at = lv_tick_get(); g_route_held[k].late = late;
+    if(!strcmp(mac, g_route_auth)) g_route_auth[0] = 0;
+}
+static int bt_route_allowed(const char *mac){ return !g_route_wait && !bt_route_held(mac); }
+/* After a complete list: let go what may be let go. 1 = look again, no Bluetooth event will tell. */
+static int bt_route_held_step(void){
+    int again = 0;
+    for(int i = 0; i < 4; i++){
+        if(!g_route_held[i].mac[0]) continue;
+        if(g_route_held[i].late ? lv_tick_elaps(g_route_held[i].at) >= BT_LATE_MS : !g_route_held[i].seen){
+            g_route_held[i].mac[0] = 0;
+            again |= g_route_held[i].late;
+        } else again |= g_route_held[i].late;
+        g_route_held[i].seen = 0;
+    }
+    return again;
 }
 /* ---- end routing ownership ---- */
 
@@ -76,6 +108,8 @@ static void start_scan(void);             /* fwd */
 static void scan_timer_cb(lv_timer_t *t);  /* fwd */
 static void scan_abort(void);             /* fwd */
 static void scan_kick(void);
+static void search_end(void);
+static void search_again(void);
 static void scan_after_action(const char *mac, int forgotten);
 static void bt_autoroute_start(void);      /* fwd */
 static void bt_autoroute_stop(void);       /* fwd */
@@ -657,12 +691,14 @@ static void bt_autoroute_poll_cb(lv_timer_t *t){
             }
             if(bt_mac_valid(candidate)){
                 found = 1;
-                if(!mac[0] && bt_route_allowed(candidate)) strcpy(mac, candidate);   /* routed_found stays complete */
+                if(bt_route_held(candidate)) g_route_held[bt_route_held(candidate) - 1].seen = 1;
+                if(bt_route_allowed(candidate) && (!mac[0] || !strcmp(candidate, g_route_auth))) strcpy(mac, candidate);   /* routed_found stays complete */
                 if(!strcmp(candidate, routed)) routed_found = 1;
             }
         }
         line = nl ? nl + 1 : NULL;
     }
+    if(bt_route_held_step() && t) lv_timer_resume(t);
     int loss_accepted = ui_route_bt_loss_accepted();
     if(routed_found || loss_accepted ||
        (!routed[0] && (found || !g_bt_autorouted[0])))
@@ -775,9 +811,10 @@ static int bt_info_prop(const char *buf, const char *key, char *out, int cap){
 #define BT_PAIR_MS    20000
 #define BT_TRUST_MS    4000
 #define BT_CONNECT_MS 12000
+#define BT_ROUTE_MS    8000   /* the player finishes with the new link first (route_bt in main.c) */
 #define BT_INFO_MS     1500
 #define BT_JOB_MS      6000
-enum { AT_IDLE, AT_PAIR, AT_TRUST, AT_CONNECT, AT_ROUTE };   /* AT_ROUTE: error naming only */
+enum { AT_IDLE, AT_PAIR, AT_TRUST, AT_CONNECT, AT_ROUTE };
 static struct { unsigned h; int stage; char mac[20]; uint32_t begin; } g_at;   /* the one current attempt */
 static unsigned g_radio_generation;   /* main thread, advanced when the radio is shut down */
 static struct { unsigned h, radio_generation; int kind; char mac[20]; } g_jobs[PROC_SLOTS];                    /* each holds a facility slot */
@@ -813,9 +850,11 @@ static void bt_jobs_step(void){
         int kind = g_jobs[i].kind;
         g_jobs[i].h = 0;
         if(kind == JOB_FORGET){
+            search_again();
             ui_toast(r == PROC_COMPLETE ? "Device forgotten" : "Couldn't forget device");
             scan_after_action(r == PROC_COMPLETE ? g_jobs[i].mac : NULL, 1);
         } else if(kind == JOB_DISCONNECT && g_jobs[i].radio_generation == g_radio_generation){
+            search_again();
             scan_kick();   /* read the actual link state even if the child timed out */
         }
     }
@@ -828,13 +867,18 @@ static int bt_disconnect_job(const char *mac, int kind){      /* 0: not submitte
     bt_job_add(h, kind, mac);
     return 1;
 }
+static void bt_route_attempt_over(void){
+    g_route_wait = 0;
+    if(g_bt_autoroute_timer){ lv_timer_resume(g_bt_autoroute_timer); lv_timer_ready(g_bt_autoroute_timer); }
+}
 /* Cancel the current attempt: its child group is killed and its result drained. cleanup: also ask the daemon to drop
- * a connect that may still complete late (the killed client cannot take a Connect back). Routing permission is
- * revoked either way: a late Connected or PCM for this MAC must not route. */
+ * a connect that may still complete late (the killed client cannot take a Connect back). The device is
+ * held back either way: a late Connected or PCM of this attempt must not route. */
 static void bt_attempt_cancel(int cleanup){
     if(g_at.stage == AT_IDLE) return;
     if(g_at.h){ proc_cancel(g_at.h); bt_job_add(g_at.h, JOB_DRAIN, NULL); }
-    bt_route_revoke(g_at.mac);
+    bt_route_revoke(g_at.mac, g_at.stage != AT_ROUTE);   /* that late the link is up: held until it ends */
+    bt_route_attempt_over();
     if(cleanup && g_at.stage == AT_CONNECT) bt_disconnect_job(g_at.mac, JOB_DRAIN);
     g_at.stage = AT_IDLE; g_at.h = 0;
 }
@@ -849,15 +893,37 @@ static const char *bt_stage_error(int stage){
 static void bt_attempt_fail(void){
     int stage = g_at.stage;
     g_at.stage = AT_IDLE; g_at.h = 0;
+    bt_route_attempt_over();            /* a link that still comes up, or another device, may have the sound */
     ui_toast(bt_stage_error(stage));
     scan_kick();                        /* re-list the current devices, no fresh discovery */
 }
+static void bt_attempt_route(void){
+    /* Connected at the BT layer. Only now authorize and route; a failed route keeps the authorization so the
+     * autoroute poll retries (g_bt_autorouted stays unset). */
+    char mac[20];
+    snprintf(mac, sizeof mac, "%s", g_at.mac);
+    bt_route_own(mac);
+    int route_rc = ui_route_bt(mac);
+    if(route_rc > 0 && lv_tick_elaps(g_at.begin) < BT_ROUTE_MS){ g_route_wait = 1; return; }   /* the player is not ready yet */
+    g_at.stage = AT_IDLE;
+    bt_route_attempt_over();
+    if(route_rc == 0){
+        snprintf(g_bt_autorouted, sizeof g_bt_autorouted, "%s", mac);
+        ui_toast("Connected");
+    } else if(route_rc > 0){
+        ui_toast("Player busy - try again");
+    } else {
+        ui_toast(bt_stage_error(AT_ROUTE));
+    }
+    scan_after_action(mac, 0);
+}
 /* Each stage is "<verb> then bluetoothctl info" and passes only when info shows the property is "yes": a command's
- * exit status alone is never trusted. Only the verified Connected of the CURRENT attempt authorizes routing. */
+ * exit status alone is never trusted. While it runs, only its own verified Connected routes. */
 static void bt_attempt_step(void){
     static const struct { const char *verb, *prop; int ms; } S[] = {
         {0, 0, 0}, {"pair", "Paired:", BT_PAIR_MS}, {"trust", "Trusted:", BT_TRUST_MS}, {"connect", "Connected:", BT_CONNECT_MS} };
     if(g_at.stage == AT_IDLE) return;
+    if(g_at.stage == AT_ROUTE){ bt_attempt_route(); return; }
     if(g_at.stage == AT_PAIR && !g_at.h && bt_job_pending(g_at.mac)){
         g_at.begin = lv_tick_get();
         return;
@@ -876,23 +942,7 @@ static void bt_attempt_step(void){
     if(!r) return;
     g_at.h = 0;
     if(r != PROC_COMPLETE || !bt_info_prop(out, S[g_at.stage].prop, v, sizeof v) || strcmp(v, "yes")){ bt_attempt_fail(); return; }
-    if(g_at.stage < AT_CONNECT){ g_at.stage++; g_at.begin = lv_tick_get(); return; }
-    /* Connected at the BT layer. Only now authorize and route; a failed route keeps the authorization so the
-     * autoroute poll retries (g_bt_autorouted stays unset). */
-    char mac[20];
-    snprintf(mac, sizeof mac, "%s", g_at.mac);
-    g_at.stage = AT_IDLE;
-    bt_route_own(mac);
-    int route_rc = ui_route_bt(mac);
-    if(route_rc == 0){
-        snprintf(g_bt_autorouted, sizeof g_bt_autorouted, "%s", mac);
-        ui_toast("Connected");
-    } else if(route_rc > 0){
-        ui_toast("Player busy - try again");
-    } else {
-        ui_toast(bt_stage_error(AT_ROUTE));
-    }
-    scan_after_action(mac, 0);
+    g_at.stage++; g_at.begin = lv_tick_get();
 }
 /* Details: a pending query shows "Checking..."; any incomplete query (timeout, failure, no slot) shows Unknown. */
 static lv_obj_t *g_rename, *g_audio, *g_info_button, *g_info_button_label;
@@ -971,7 +1021,8 @@ static void bt_ops_ensure(void){ if(!g_ops_timer) g_ops_timer = lv_timer_create(
 static void bt_connect(const char *mac){
     if(!bt_mac_valid(mac)){ ui_toast("Bad device address"); return; }
     bt_attempt_cancel(strcmp(g_at.mac, mac) != 0);   /* a re-tap of the same device needs no disconnect */
-    bt_route_own(NULL);                               /* before submission: nothing is authorized while this is pending */
+    g_route_wait = 1;                                 /* before submission: nothing is routed while this is pending */
+    search_end();
     snprintf(g_at.mac, sizeof g_at.mac, "%s", mac);
     g_at.stage = AT_PAIR; g_at.h = 0; g_at.begin = lv_tick_get();
     ui_toast("Connecting...");
@@ -981,7 +1032,7 @@ static void bt_connect(const char *mac){
 static void bt_disconnect(const char *mac){
     if(!bt_mac_valid(mac)) return;
     if(!strcmp(mac, g_bt_autorouted)) g_bt_autorouted[0] = 0;
-    bt_route_revoke(mac);
+    bt_route_revoke(mac, 0);
     if(g_at.stage != AT_IDLE && !strcmp(g_at.mac, mac)) bt_attempt_cancel(0);
     if(!strcmp(mac, ui_route_mac())) ui_route_analog();
     ui_toast(bt_disconnect_job(mac, JOB_DISCONNECT) ? "Disconnecting..." : tr("Connection failed"));
@@ -990,7 +1041,7 @@ static void bt_disconnect(const char *mac){
 static void bt_forget(const char *mac){
     if(!bt_mac_valid(mac)) return;
     if(!strcmp(mac, g_bt_autorouted)) g_bt_autorouted[0] = 0;
-    bt_route_revoke(mac);
+    bt_route_revoke(mac, 0);
     if(g_at.stage != AT_IDLE && !strcmp(g_at.mac, mac)) bt_attempt_cancel(0);
     if(!strcmp(mac, ui_route_mac())) ui_route_analog();
     char cmd[128];
@@ -1009,7 +1060,11 @@ static void bt_route_select(const char *mac){
     bt_attempt_cancel(strcmp(g_at.mac, mac) != 0);
     bt_route_own(mac);
     int rc = ui_route_bt(mac);
-    if(rc > 0) ui_toast("Player busy - try again");
+    if(rc > 0){                         /* the player is not ready yet: go on as the last step of a connect */
+        g_route_wait = 1; g_at.stage = AT_ROUTE; g_at.h = 0; g_at.begin = lv_tick_get();
+        snprintf(g_at.mac, sizeof g_at.mac, "%s", mac);
+        bt_ops_ensure();
+    }
     else if(rc < 0) ui_toast(bt_stage_error(AT_ROUTE));
 }
 
@@ -1154,7 +1209,7 @@ static void bt_info_build(void){
     info_row("Address", g_sel_mac);
     info_row("Connected", wait); g_inf_conn = g_row_val;
     info_row("Paired", wait);    g_inf_paired = g_row_val;
-    info_row("Audio", tr("On (beta)"));   /* routing works; SBC over this CPU can be rough. short: value label is 142px */
+    info_row("Audio", tr("On"));
     info_action_row("Use for audio",info_audio_cb);
     g_audio=lv_obj_get_child(g_info_list,-1); lv_obj_add_state(g_audio,LV_STATE_DISABLED);
     if(g_rename) lv_obj_add_state(g_rename,LV_STATE_DISABLED);
@@ -1293,6 +1348,46 @@ static int g_scan_phase;                  /* immutable for a worker's generation
 static lv_timer_t *g_scanpoll_timer;
 static int g_scan_pending;                /* main thread: queued refresh or rescan */
 static void scan_launch(int phase);
+
+/* The search for new devices. Measured on the Disc (BlueZ 5.54, music playing): of a plain 13 s "scan on" only one 5 s
+ * inquiry looks for audio devices, the rest is Bluetooth LE and a pause; it missed a discoverable device in more than half
+ * the tries. 40 s of classic inquiry found it in 5 of 6. A search that runs during a connect makes that slow or fail, so
+ * Connect, leaving the page and Bluetooth off end it: the session looks for its file five times a second. */
+#define SEARCH_FILE "/tmp/.diskos_bt_search"
+enum { SEARCH_S = 40, SEARCH_LIMIT_MS = 60000 };
+static int search_start(void){
+    char cmd[320];
+    snprintf(cmd, sizeof cmd, ": >" SEARCH_FILE "; (printf 'menu scan\\ntransport bredr\\nback\\nscan on\\n'; i=0; "
+             "while [ $i -lt %d ] && [ -e " SEARCH_FILE " ]; do usleep 200000; i=$((i+1)); done; echo quit) | bluetoothctl >/dev/null 2>&1 &", SEARCH_S * 5);
+    return system(cmd) == 0;
+}
+static void search_end(void){
+    unlink(SEARCH_FILE);
+    if(g_scan_pending == SCAN_PAIRED) g_scan_pending = 0;
+    pthread_mutex_lock(&g_scan_mu);
+    if(g_scan_phase == SCAN_DISCOVERY) g_discovery_end = 0;
+    pthread_mutex_unlock(&g_scan_mu);
+}
+/* After Disconnect or Forget: the list is read afresh now, not when the running search has ended, then the search goes on. */
+static void search_again(void){
+    if(!g_scanpoll_timer || g_scan_phase != SCAN_DISCOVERY) return;
+    search_end();
+    g_scan_pending = SCAN_PAIRED;
+}
+/* Quick Settings and the screensaver only cover the page: it is the same page when they go. */
+static int search_page(void){
+    static int page;
+    int s = screen_current();
+    if(s != SCR_QUICK && s != SCR_SAVER) page = s == SCR_BT || s == SCR_BT_INFO;
+    return page;
+}
+/* Main loop: nobody looks at the list any more. */
+void bt_search_page_tick(void){
+    static int was;
+    int on = search_page();
+    if(was && !on) search_end();
+    was = on;
+}
 
 static int scan_find(const bt_scan_dev_t *res, int n, const char *mac){
     for(int i = 0; i < n; i++) if(!strcasecmp(res[i].mac, mac)) return i;
@@ -1522,7 +1617,6 @@ static void *scan_worker(void *arg){
     int current = gen == g_scan_gen;
     int phase = g_scan_phase, n = g_scan_n;
     unsigned revision = g_scan_revision;
-    int64_t end = phase == SCAN_DISCOVERY ? g_discovery_end : -1;
     memcpy(res, g_scan_res, n * sizeof *res);
     pthread_mutex_unlock(&g_scan_mu);
     if(!current) return NULL;
@@ -1535,11 +1629,14 @@ static void *scan_worker(void *arg){
     }
     if(phase != SCAN_PAIRED){
         char seen[SCAN_SEEN][20]; int nseen = 0;
-        /* Re-read during inquiry and once after the 13 s scan command exits. */
+        /* Re-read during the search and once after its end, which search_end can bring forward. */
         while(scan_current(gen)){
             int64_t now = bt_probe_now();
             int recheck = phase == SCAN_RECHECK;
             if(!scan_nearby(gen, &revision, res, &n, seen, &nseen, recheck) && recheck) valid = 0;
+            pthread_mutex_lock(&g_scan_mu);
+            int64_t end = phase == SCAN_DISCOVERY ? g_discovery_end : -1;
+            pthread_mutex_unlock(&g_scan_mu);
             if(now < 0 || now >= end) break;
             int64_t wait = end - bt_probe_now();
             if(wait > 2500) wait = 2500;
@@ -1591,7 +1688,7 @@ static void scan_deliver(int timeout){
     lv_timer_del(g_scanpoll_timer); g_scanpoll_timer = NULL;
     if(g_scan_phase == SCAN_PAIRED){
         if(!n && !g_scan_icon) list_msg_scanning();
-        if(system("bluetoothctl --timeout 13 scan on >/dev/null 2>&1 &") == 0){
+        if(g_at.stage == AT_IDLE && search_page() && search_start()){
             scan_launch(SCAN_DISCOVERY);
             return;
         }
@@ -1609,13 +1706,13 @@ static void scanpoll_cb(lv_timer_t *t){
 
 static void scan_launch(int phase){
     pthread_mutex_lock(&g_scan_mu);
-    if(phase == SCAN_DISCOVERY) g_discovery_end = bt_probe_now() + 13500;
+    if(phase == SCAN_DISCOVERY) g_discovery_end = bt_probe_now() + SEARCH_S * 1000 + 500;
     else g_scan_other_can_add = 0;
     g_scan_phase = phase;
     g_scan_done = g_scan_dirty = 0;
     unsigned gen = ++g_scan_gen;
     pthread_mutex_unlock(&g_scan_mu);
-    g_scanpoll_timer = lv_timer_create(scanpoll_cb, 30000, NULL);
+    g_scanpoll_timer = lv_timer_create(scanpoll_cb, SEARCH_LIMIT_MS, NULL);
     if(!g_scanpoll_timer){
         g_scan_pending = 0;
         scan_render();   /* cached rows, or "No audio devices found" */
@@ -1672,6 +1769,7 @@ static void scan_abort(void){
     if(g_scan_timer){ lv_timer_del(g_scan_timer); g_scan_timer = NULL; }
     if(g_scanpoll_timer){ lv_timer_del(g_scanpoll_timer); g_scanpoll_timer = NULL; }
     if(g_scanwait_timer){ lv_timer_del(g_scanwait_timer); g_scanwait_timer = NULL; }  /* cancel the bt_open observer too */
+    search_end();
     g_scan_pending = 0;
     pthread_mutex_lock(&g_scan_mu);
     while(g_scan_other) scan_other_drop(&g_scan_other);
@@ -1935,10 +2033,8 @@ void bt_create(lv_obj_t *root){
     lv_obj_set_style_text_color(rl, TC(TEXT_SECONDARY), 0);
     lv_obj_center(rl);
 
-    /* Honesty: audio routing to a BT speaker works now (auto-routes on connect), but SBC
-     * sw-encode on this MIPS CPU can be rough (occasional artifacts) - label it beta. */
     lv_obj_t *note = lv_label_create(root);
-    lv_label_set_text(note, tr("Connect a speaker to play audio (beta)"));
+    lv_label_set_text(note, tr("Connect a speaker to play audio"));
     lv_obj_set_pos(note, 30, 120); lv_obj_set_width(note, 300);   /* clear of the card (and a theme's edge under it) */
     lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(note, TF(UI_12), 0);

@@ -81,9 +81,12 @@ int indic_viewport_bind(lv_obj_t *obj, int candidate)
     if(!label->layout_context) return 0;
     return 1;
 }
-static void prepare_subtree(lv_obj_t *obj)
+/* near: the window and its margin; a child can be a long column of labels itself (lyrics) */
+static void prepare_subtree(lv_obj_t *obj, const lv_area_t *near)
 {
     if(lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) return;
+    lv_area_t area; lv_obj_get_coords(obj, &area);
+    if(area.y2 < near->y1 || area.y1 > near->y2) return;
     if(lv_obj_check_type(obj, &lv_label_class) && ((lv_label_t *)obj)->layout_context) {
         lv_point_t size;
         if(!indic_label_cached_size(obj, &size, 0)) {
@@ -93,7 +96,7 @@ static void prepare_subtree(lv_obj_t *obj)
             lv_obj_send_event(obj, LV_EVENT_STYLE_CHANGED, NULL);
         }
     }
-    for(uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) prepare_subtree(lv_obj_get_child(obj, i));
+    for(uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) prepare_subtree(lv_obj_get_child(obj, i), near);
 }
 static void refresh_visible(void *data)
 {
@@ -106,6 +109,8 @@ static void refresh_visible(void *data)
     lv_area_t box; lv_obj_get_content_coords(root, &box);
     /* Prepare one small margin before rows enter the visible rectangle. */
     box.y1 -= 32; box.y2 += 32;
+    lv_area_t near; lv_obj_get_coords(root, &near);
+    near.y1 -= 32; near.y2 += 32;
     uint32_t count = lv_obj_get_child_count(root), first = 0;
     int column = lv_obj_get_style_layout(root, 0) == LV_LAYOUT_FLEX &&
                  lv_obj_get_style_flex_flow(root, 0) == LV_FLEX_FLOW_COLUMN;
@@ -125,7 +130,7 @@ static void refresh_visible(void *data)
         lv_obj_t *child = lv_obj_get_child(root, i);
         lv_area_t area; lv_obj_get_coords(child, &area);
         if(column && area.y1 > box.y2) break;
-        if(area.y2 >= box.y1 && area.y1 <= box.y2) prepare_subtree(child);
+        if(area.y2 >= box.y1 && area.y1 <= box.y2) prepare_subtree(child, &near);
     }
     view->x = lv_obj_get_scroll_x(root); view->y = lv_obj_get_scroll_y(root);
     view->running = 0;

@@ -32,6 +32,12 @@ static int cancel_ok=1,cancels; static int scanner_cancel(void){ cancels++; retu
 typedef struct { char path[40]; long position_ms,duration_ms; } track_state_t;
 static track_state_t state;
 static uint32_t lv_tick_get(void){return now;}
+typedef struct { int unused; } lv_timer_t;   /* the end of the hint redraws the sign: test_pp_hint.py */
+static lv_timer_t hint_timer;
+static lv_timer_t *lv_timer_create(void (*cb)(lv_timer_t *),uint32_t ms,void *u){(void)cb;(void)ms;(void)u;return &hint_timer;}
+static void lv_timer_delete(lv_timer_t *t){(void)t;}
+static void lv_timer_set_repeat_count(lv_timer_t *t,int n){(void)t;(void)n;}
+static void ui_refresh_next(void){}
 static int ui_is_playing(void){return g_playing;}
 static int ui_local_playback_allowed(void){return local;}
 static void ui_toast(const char *s){snprintf(toast,sizeof toast,"%s",s);}

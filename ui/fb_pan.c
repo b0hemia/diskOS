@@ -39,7 +39,9 @@ static uint32_t tick_cb(void){
  * proportional to the dirty area, not the whole 360x360 frame - a 1Hz time/arc update
  * touches a few KB instead of ~1MB. Direct write to the shown page can tear on huge
  * (full-screen) updates, but those are rare (screen changes) and already flash. */
+static int g_lent;
 static void fbpan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map){
+    if(g_lent){ lv_display_flush_ready(disp); return; }
     fbpan_t *f = lv_display_get_driver_data(disp);
     uint8_t *base = f->map + f->visible_off;         /* the page actually on screen */
     /* Turn the logical (upright) area into the raw frame: 180 by default (the panel's mounting), or the rotation
@@ -75,7 +77,31 @@ void fbpan_set_rotation(int v){
     }
 }
 
-lv_display_t *fbpan_create(const char *dev){
+/* Render into ONE persistent visible page (no page flipping). Try to pan to page 0
+ * for determinism, then re-read vinfo and use whatever page is ACTUALLY visible -
+ * so even if the pan is rejected we write the page on screen, not a hidden one. */
+static void fbpan_page0(fbpan_t *f){
+    f->vinfo.xoffset = 0; f->vinfo.yoffset = 0; f->vinfo.activate = FB_ACTIVATE_NOW;
+    if(ioctl(f->fd, FBIOPAN_DISPLAY, &f->vinfo) < 0) perror("fbpan: pan to 0");
+    if(ioctl(f->fd, FBIOGET_VSCREENINFO, &f->vinfo) < 0) perror("fbpan: re-read vinfo");
+    f->visible_off = (size_t)f->vinfo.yoffset * f->finfo.line_length;
+}
+void fbpan_lend(int on){
+    fbpan_t *f = lv_display_get_driver_data(lv_display_get_default());
+    if(!on && g_lent){
+        memset(f->map, 0, f->finfo.smem_len);
+        fbpan_page0(f);
+    }
+    g_lent = on;
+}
+
+void fbpan_app_show(void){
+    fbpan_t *f = lv_display_get_driver_data(lv_display_get_default());
+    f->vinfo.xoffset = 0; f->vinfo.yoffset = f->vinfo.yres; f->vinfo.activate = FB_ACTIVATE_NOW;
+    if(ioctl(f->fd, FBIOPAN_DISPLAY, &f->vinfo) < 0) perror("fbpan: pan to 1");
+}
+
+static lv_display_t *create(const char *dev, int app){
     fbpan_t *f = calloc(1, sizeof(*f));
     if(!f){ perror("fbpan calloc"); return NULL; }
     f->fd = open(dev, O_RDWR);
@@ -88,23 +114,19 @@ lv_display_t *fbpan_create(const char *dev){
     f->next_page = 0;
     f->map = mmap(NULL, f->finfo.smem_len, PROT_READ|PROT_WRITE, MAP_SHARED, f->fd, 0);
     if(f->map == MAP_FAILED){ perror("mmap"); close(f->fd); free(f); return NULL; }
+    if(app && f->npages < 2){ munmap(f->map, f->finfo.smem_len); close(f->fd); free(f); return NULL; }
     /* Clear the WHOLE framebuffer (all pages) to black up front. On a switch from stock (or our
      * own relaunch) the fb still holds the stock boot splash; partial rendering only touches
      * widget-dirty areas, so background regions would show the stale splash until a full redraw.
      * Starting black means any not-yet-rendered pixel is black, not leftover splash. */
-    memset(f->map, 0, f->finfo.smem_len);
-    controls_boot_rotation();                       /* the player's stored Screen rotation, from the first frame */
+    if(!app) memset(f->map, 0, f->finfo.smem_len);
+    if(!app) controls_boot_rotation();                       /* the player's stored Screen rotation, from the first frame */
     fprintf(stderr,"fbpan: %ux%u bpp=%u frame=%zu pages=%d (rot=%d, PARTIAL)\n",
             f->vinfo.xres,f->vinfo.yres,f->vinfo.bits_per_pixel,f->frame_bytes,f->npages,ctl_rot_get());
 
-    /* Render into ONE persistent visible page (no page flipping). Try to pan to page 0
-     * for determinism, then re-read vinfo and use whatever page is ACTUALLY visible -
-     * so even if the pan is rejected we write the page on screen, not a hidden one. */
     f->next_page = 0;
-    f->vinfo.xoffset = 0; f->vinfo.yoffset = 0; f->vinfo.activate = FB_ACTIVATE_NOW;
-    if(ioctl(f->fd, FBIOPAN_DISPLAY, &f->vinfo) < 0) perror("fbpan: pan to 0");
-    if(ioctl(f->fd, FBIOGET_VSCREENINFO, &f->vinfo) < 0) perror("fbpan: re-read vinfo");
-    f->visible_off = (size_t)f->vinfo.yoffset * f->finfo.line_length;
+    if(!app) fbpan_page0(f);
+    else f->visible_off = (size_t)f->vinfo.yres * f->finfo.line_length;
     fprintf(stderr,"fbpan: visible yoffset=%u off=%zu line=%u\n",
             f->vinfo.yoffset, f->visible_off, f->finfo.line_length);
 
@@ -125,3 +147,5 @@ lv_display_t *fbpan_create(const char *dev){
     lv_display_set_buffers(disp, b1, b2, bufsz, LV_DISPLAY_RENDER_MODE_PARTIAL);
     return disp;
 }
+lv_display_t *fbpan_create(const char *dev){ return create(dev, 0); }
+lv_display_t *fbpan_create_app(const char *dev){ return create(dev, 1); }

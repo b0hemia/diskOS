@@ -3946,7 +3946,7 @@ static int mdb_import_m3u_dir_leased(const char *dir){ return import_m3u_dir_bud
 
 /* Import .m3u/.m3u8 from anywhere on the card, like stock V2.57 (its M3U collector recurses: P257@0x4676a8). Bounded so
  * a huge or looping tree can't hang the UI: at most M3U_WALK_DEPTH levels below <root> and M3U_WALK_DIRS folders.
- * Hidden folders (".x"), "System Volume Information" and symlinks are never entered (a link can loop back up the tree).
+ * Hidden folders (".x"), "System Volume Information", "$RECYCLE.BIN" and symlinks are never entered (a link can loop back up the tree).
  * Folders are visited in readdir order; a playlist whose name already exists is skipped (import_m3u_file), so a
  * repeat import only adds new ones. Returns total playlists imported. */
 #define M3U_WALK_DEPTH   8
@@ -3966,7 +3966,7 @@ static void import_m3u_walk(const char *dir, int depth, int *budget, int *total)
     while(budget[0] > 0 && budget[2] > 0 && (e = readdir(d))){
         budget[2]--;
         const char *nm = e->d_name;
-        if(nm[0] == '.' || !strcasecmp(nm, "System Volume Information")) continue;
+        if(nm[0] == '.' || !strcasecmp(nm, "System Volume Information") || !strcasecmp(nm, "$RECYCLE.BIN")) continue;
         char path[TRACK_PATH_MAX];
         if(snprintf(path, sizeof path, "%s/%s", dir, nm) >= (int)sizeof path) continue;   /* too long: skip, never truncate */
         int isdir = e->d_type == DT_DIR;

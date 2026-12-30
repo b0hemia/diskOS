@@ -25,7 +25,9 @@ theme_selection_t theme_selection_builtin(int preset);
 bool theme_selection_matches(const theme_selection_t *a, const theme_selection_t *b);
 bool theme_selection_is_running(const theme_selection_t *selection);
 bool theme_selection_startup(theme_selection_t *selection, int *preset);
+void theme_selection_read_only(void);   /* from now on theme_selection_startup installs the saved choice and writes nothing */
 void theme_selection_first_frame(void);
+bool theme_selection_waiting(void);     /* the saved theme could not be read at the start, and now it can */
 void theme_selection_painted(void);
 void theme_selection_crashed(void);
 void theme_selection_healthy(void);

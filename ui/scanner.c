@@ -2430,6 +2430,8 @@ static void walk(const char *dir, int depth){
             else if(S_ISDIR(ds.st_mode)) protect_root(path, 1, "dot-directory");
             continue;
         }
+        if(depth == 0 && strcasecmp(e->d_name, "Apps") == 0) continue;   /* programs from the card: their sounds are not music */
+        if(depth == 0 && strcasecmp(e->d_name, "$RECYCLE.BIN") == 0) continue;   /* what a Windows PC deleted */
         int w = snprintf(path,sizeof path,"%s/%s",dir,e->d_name);
         if(w<0 || w>=(int)sizeof path){
             g_skipped++; protect_root(dir, 1, "path-length"); continue;
