@@ -62,7 +62,7 @@ struct wnet { char ssid[64]; int sig; int secured; int connected; };
 /* The worker owns all supplicant, DHCP and transaction state below. The UI owns
  * objects and config; neither side reads the other's mutable state. */
 enum { WIFI_POWER=1,WIFI_CONNECT,WIFI_FORGET,WIFI_RELOAD };
-enum { WIFI_SCAN=1,WIFI_DETAILS=2,WIFI_INPUT=4 };
+enum { WIFI_SCAN=1,WIFI_DETAILS=2,WIFI_INPUT=4 };   /* INPUT alone resets the lease retry; the others also read a new snapshot */
 struct wifi_request { unsigned epoch; int kind,on; char ssid[64],key[64]; int has_key; };
 struct wifi_snapshot {
     unsigned epoch,player,toast_seq,pwfail_seq;
@@ -2040,7 +2040,7 @@ static int wifi_worker_step(struct wifi_worker_state *state){
             }
         }
     }
-    if(refresh || hints || request.kind){wifi_snapshot_read();wifi_publish();}
+    if(refresh || (hints & ~WIFI_INPUT) || request.kind){wifi_snapshot_read();wifi_publish();}
     now=wifi_now();uint32_t wait=5000;
     wait=ui_deadline_min(wait,now,state->health);
     if(wifi_seed>=0)wait=ui_deadline_min(wait,now,wifi_seed_due);
@@ -2154,9 +2154,10 @@ void wifi_supervise(void){
     int changed=generation!=player;player=generation;
     changed|=atomic_exchange(&wifi_page,page)!=page;
     int lit_changed=atomic_exchange(&wifi_lit,lit)!=lit;
-    changed|=lit_changed;changed|=atomic_exchange(&wifi_activity,activity)!=activity;
-    if(changed)
-        wifi_hint(WIFI_INPUT|(page==SCR_WIFI_INFO ? WIFI_DETAILS : 0));
+    changed|=lit_changed;
+    int touched=atomic_exchange(&wifi_activity,activity)!=activity;   /* on every event while a finger moves */
+    if(changed || touched)
+        wifi_hint(WIFI_INPUT|(changed ? WIFI_DETAILS : 0));
     struct wifi_snapshot mail;int ready;
     pthread_mutex_lock(&wifi_mu);ready=wifi_mail_ready;mail=g_mail;wifi_mail_ready=0;pthread_mutex_unlock(&wifi_mu);
     if(!lit)scan_stop();
@@ -2183,5 +2184,5 @@ int wifi_reload_result(void){
     return g_view.reloaded ? 1 : 0;
 }
 void wifi_reload_cancel(void){
-    wifi_reload_requested=0;atomic_store(&wifi_reload_freeze,0);wifi_hint(WIFI_INPUT);
+    wifi_reload_requested=0;atomic_store(&wifi_reload_freeze,0);wifi_hint(WIFI_INPUT|WIFI_DETAILS);
 }

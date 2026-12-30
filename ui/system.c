@@ -316,6 +316,7 @@ int sys_reset_settings(void){
 #include "ui_dialog.h"
 #include "device_names_ui.h"
 #include "scanner.h"
+#include "cardapps.h"
 #include "version.h"
 #include "ota.h"
 #include "i18n.h"
@@ -756,6 +757,7 @@ static void ota_health_cb(lv_timer_t *t){
     }
     /* Let an existing dialog or update job finish before asking: its result must not replace Keep. */
     if(g_m || atomic_load(&g_chk.state) != 0 || atomic_load(&g_dl.state) != 0) return;
+    if(capp_active()) return;   /* an open app covers the question, and it is asked only once */
     if(atomic_load(&g_hl.asked)) return;
     atomic_store(&g_hl.asked, 1);
     ota_keep_prompt();
