@@ -5,7 +5,7 @@
 > [!CAUTION]
 > Flashing replaces the Disc's system software. Stored data is not wiped, and the SD card is not changed. Back up the card and keep a copy of the saved stock image on separate storage. Use a reliable USB cable, keep it connected, and keep the computer awake until flashing finishes. An interrupted flash may require [mask-ROM recovery](#restore-stock-and-recover).
 
-The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs and older versions use the installer, and so does any install fix (1.3.1 changes the installer's flash status check). The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer or later. See [Upgrading to 1.3.0](#upgrading-to-130) for the update scope and earlier full-flash requirements.
+The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs and older versions use the installer, and so does any install fix (1.3.1 changes the installer's flash status check). The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer or later. See [Upgrading to 1.3.0](#upgrading-to-132) for the update scope and earlier full-flash requirements.
 
 ## Requirements
 
@@ -402,7 +402,9 @@ A verified result lists the excluded pages. Install and Restore Stock leave the 
 in place. Avoid FiiO firmware updates on an affected Disc because they rewrite and boot from
 the recovery area, and the Disc could fail to start.
 
-## Upgrading to 1.3.0
+<a id="upgrading-to-130"></a>
+
+## Upgrading to 1.3.2
 
 On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.

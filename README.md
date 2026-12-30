@@ -220,7 +220,7 @@ and music are kept. The network name hook, per-flash identity and boot-script up
 fix introduced in 1.2.2 also require a full flash with 1.2.2 or later;
 see the [1.2.2 release notes](docs/RELEASE_NOTES_1.2.2.md).
 The 1.3.2 release image includes the diskOS release key by default. Turn updates off
-on the Disc, or untick **Allow diskOS updates over Wi-Fi** when flashing. See [upgrading](docs/INSTALL.md#upgrading-to-130).
+on the Disc, or untick **Allow diskOS updates over Wi-Fi** when flashing. See [upgrading](docs/INSTALL.md#upgrading-to-132).
 
 To use the stock interface without reflashing, set **Settings > Device > Startup > Default UI > Stock**.
 Holding **Volume Up** from power-on boots the other interface once: Stock when diskOS is the

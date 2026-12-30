@@ -21,19 +21,22 @@ updates do not replace the boot script or the image's minimum update epoch.
 - App Store: see apps with a picture and description, install, update and remove them. Every list is
   signed, and a package that does not match its list is not installed. Find it under Home > Apps.
 - The first three apps, made by diskOS: Timer, Stopwatch and Night sky. Hold the power key to leave
-  an app. Timer and Stopwatch go on when you leave them, and the timer comes back when time is up.
-- App stores of others: Settings > Network > App Stores shows a code. Scan it with your phone, paste
-  the store's link and say yes on the Disc. diskOS does not check the apps of other stores.
+  an app. Timer and Stopwatch go on when you leave them, and the timer comes to the front when time
+  is up. If another app is open then, it waits until you leave that app.
+- App stores of others: tap Edit on phone in Settings > Network > App Stores, scan the code with your
+  phone and paste the store's link. The Disc shows the address and asks before it adds the store. Only
+  add stores you trust: diskOS does not check their apps.
 - Add App: copy an app's folder into Apps on the SD card, then press the plus at the top right of
   the App Store. Hold the app on the Apps page to remove it. Apps with sound cannot be opened yet.
-- Thai song titles, artists, albums and lyrics are shown (#63). The menus stay in English.
-- Hindi, Punjabi, Arabic and Hebrew lyrics are drawn with their letters joined, as song titles
-  already were.
+- Thai song titles, artists, albums and lyrics are shown (#63). There is no Thai menu language yet.
+- Hindi, Punjabi and Arabic lyrics are drawn with their letters joined, and Hebrew lyrics from right
+  to left, as song titles already were.
 
 ### Changed
 
 - Apps page: three apps side by side with their own pictures. Hold one to move it.
-- Updates over Wi-Fi: a Disc is only offered releases made for its stock firmware version.
+- Updates over Wi-Fi: a release can say which stock firmware versions it is for. Other Discs are not
+  offered it.
 - Bluetooth sound is no longer called beta.
 - Files: Play All includes the Opus and OGA songs in the folder.
 - The Apps folder and the Windows recycle bin on the SD card are left out of the library.
@@ -50,8 +53,10 @@ updates do not replace the boot script or the image's minimum update epoch.
   had disconnected them (#78, #79).
 - V2.57 and V2.73: diskOS now waits until the player is ready before it moves the sound to
   Bluetooth. Moving it too early could make the Disc restart.
-- Bluetooth: diskOS looks longer for new headphones and speakers, and stops looking while it
-  connects.
+- Bluetooth: diskOS looks for new headphones and speakers for up to 40 seconds, leaves out devices
+  without sound, and stops looking while it connects.
+- Bluetooth: a song that never starts no longer keeps the sound on Bluetooth when no speaker is
+  connected (#67).
 - Audio Source: choosing Local Playback again no longer moves the sound from Bluetooth headphones to
   the wired output.
 - Files: a folder with more than 4000 entries is no longer played as if it were complete.
