@@ -38,7 +38,7 @@
 ## At a glance
 
 - **Device:** FiiO Snowsky Disc.
-- **Release described here:** diskOS and installer 1.3.1.
+- **Release described here:** diskOS and installer 1.3.2.
 - **Stock firmware supported:** V2.09, V2.28, V2.40, V2.57 and V2.73. AirPlay receiving needs V2.40, V2.57 or V2.73. A few features are not available on V2.73; see [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
 - **Hosts:** Linux x86-64 (Debian, Ubuntu, Arch, CachyOS, Fedora); macOS Apple Silicon release package. Intel Macs can build the native tools. Windows 10/11 x64 release ZIP.
 - **Languages:** 12 UI languages, including Polish (Polski).
@@ -74,8 +74,10 @@ Every look in diskOS is a `.disktheme` file: one plain-text file that sets the c
 - Ogg Opus files (.opus, .oga, and .ogg) are indexed with tags and available lengths
   and played through the stock player. WAV files show their title, artist, album, genre and
   track tags after a rescan. Embedded covers can be read from Ogg Opus, Vorbis and FLAC-in-Ogg.
-- Gurmukhi and Devanagari names are shaped correctly, and Urdu and Hebrew names read right
-  to left.
+- Gurmukhi and Devanagari names are shaped correctly, Urdu and Hebrew names read right to left,
+  and Thai names and lyrics are shown.
+- The [App Store](docs/TOUR.md#app-store) on the Apps page installs, updates and removes apps. Every
+  list is signed. You can add the stores of others with your phone.
 - Home's now-playing border shows playback progress in the halo theme.
 - Beam plays the Disc's music on Cast and AirPlay speakers and TVs on your Wi-Fi, from the
   Beam button on Now Playing, the Options page or an optional Quick Settings tile.
@@ -123,9 +125,9 @@ The Linux onefile, macOS app and Windows release ZIP include their runtime and t
 root filesystem image on your computer; this project does not distribute FiiO's root filesystem.
 Back up your music, keep a separate copy of the saved stock image, and read the [full requirements](docs/INSTALL.md#requirements).
 
-If your Disc runs V2.73, select **V2.73** in the installer and press **Get firmware**, or pass `--base 273` on the command line. The installer downloads FiiO's official V2.73 update files and checks them before use. FiiO's official V2.73 ZIP also works with **Browse...** or `--firmware`. If the installer asks for a recovery reference, provide FiiO's official V2.57 or V2.73 ZIP. You do not need to update your Disc to V2.73 to use diskOS 1.3.1. See [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
+If your Disc runs V2.73, select **V2.73** in the installer and press **Get firmware**, or pass `--base 273` on the command line. The installer downloads FiiO's official V2.73 update files and checks them before use. FiiO's official V2.73 ZIP also works with **Browse...** or `--firmware`. If the installer asks for a recovery reference, provide FiiO's official V2.57 or V2.73 ZIP. You do not need to update your Disc to V2.73 to use diskOS 1.3.2. See [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
 
-For 1.2.3 users, see [Update, restore, recover](#update-restore-recover) for changes that require a **full flash** with the complete 1.3.1 installer.
+For 1.2.3 users, see [Update, restore, recover](#update-restore-recover) for changes that require a **full flash** with the complete 1.3.2 installer.
 The installer checks the selected firmware and the Disc before it writes.
 If it refuses a firmware archive, use a matching unmodified official ZIP.
 Read the on-screen message before retrying a failed flash.
@@ -186,7 +188,7 @@ options for your own build, and error codes. Do not run the installer with `sudo
 
 Use **Windows 10/11 x64**:
 
-1. Extract the complete **diskos-installer-windows-x86_64.zip** from the 1.3.1 release.
+1. Extract the complete **diskos-installer-windows-x86_64.zip** from the 1.3.2 release.
    Open **diskos-installer.exe**; keep `_internal`, **RECOVERY.txt**, and all files together.
    The program is not code-signed. Windows SmartScreen may show "Windows protected your PC"
    on first run; if it does, select **More info**, then **Run anyway**.
@@ -207,17 +209,17 @@ and [RECOVERY.txt](RECOVERY.txt) for errors and recovery.
 
 ## Update, restore, recover
 
-On diskOS 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.1 app update is available over Wi-Fi.
+On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
-V2.73 Discs on 1.3.0 can use it too. Fresh installs and older versions use the installer.
+V2.73 Discs on 1.3.0 or 1.3.1 can use it too. Fresh installs and older versions use the installer.
 App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer; an app update does not carry them.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an app update does not carry them.
 The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
 A full flash starts the included diskOS version and clears downloaded app updates; settings
 and music are kept. The network name hook, per-flash identity and boot-script update-retention
 fix introduced in 1.2.2 also require a full flash with 1.2.2 or later;
 see the [1.2.2 release notes](docs/RELEASE_NOTES_1.2.2.md).
-The 1.3.1 release image includes the diskOS release key by default. Turn updates off
+The 1.3.2 release image includes the diskOS release key by default. Turn updates off
 on the Disc, or untick **Allow diskOS updates over Wi-Fi** when flashing. See [upgrading](docs/INSTALL.md#upgrading-to-130).
 
 To use the stock interface without reflashing, set **Settings > Device > Startup > Default UI > Stock**.
@@ -254,7 +256,7 @@ an indexed selection can play by itself if the listing cannot be verified.
 On V2.09, Browse Files plays ordinary indexed audio through the all-songs queue.
 On V2.09, playlist and book playback may fail; on V2.57 and V2.73, Custom EQ edits the ten-band USER presets, and
 advanced parametric presets stay view-only.
-On V2.73, the power-key charging dialog and Bluetooth auto-next are not available. Stock V2.73's new features, such as third-party apps and NAS, are not available under diskOS in this release. USB audio output is unavailable in this release on every firmware.
+On V2.73, the power-key charging dialog and Bluetooth auto-next are not available. Stock V2.73's own new features, such as its app list and NAS, are not available under diskOS in this release; diskOS has its own App Store. USB audio output is unavailable in this release on every firmware.
 Beam to Cast supports MP3, AAC, Opus, Ogg Vorbis, and 16- or 24-bit FLAC and PCM WAV up to 96
 kHz, in mono or stereo. Google Home Mini receivers accept FLAC up to 48 kHz. AirPlay decodes
 mono or stereo MP3, FLAC and PCM WAV at 8-384 kHz and converts AAC, ALAC, Opus, Ogg Vorbis, WMA,

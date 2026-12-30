@@ -4,6 +4,60 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
+## [1.3.2] - 2026-12-31
+
+diskOS gets an App Store, shows Thai, and Bluetooth finds and connects better.
+
+Choose the stock firmware already on your Disc. The installer builds a matching image for V2.09,
+V2.28, V2.40, V2.57 or V2.73. You do not need to update your Disc to V2.73 to use 1.3.2.
+
+On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app
+update is available over Wi-Fi. Open Settings > Device, scroll to Updates, turn on Allow diskOS
+Updates, then tap Check on the Update diskOS row. V2.73 Discs on 1.3.0 or 1.3.1 can use it too. App
+updates do not replace the boot script or the image's minimum update epoch.
+
+### Added
+
+- App Store: see apps with a picture and description, install, update and remove them. Every list is
+  signed, and a package that does not match its list is not installed. Find it under Home > Apps.
+- The first three apps, made by diskOS: Timer, Stopwatch and Night sky. Hold the power key to leave
+  an app. Timer and Stopwatch go on when you leave them, and the timer comes back when time is up.
+- App stores of others: Settings > Network > App Stores shows a code. Scan it with your phone, paste
+  the store's link and say yes on the Disc. diskOS does not check the apps of other stores.
+- Add App: copy an app's folder into Apps on the SD card, then press the plus at the top right of
+  the App Store. Hold the app on the Apps page to remove it. Apps with sound cannot be opened yet.
+- Thai song titles, artists, albums and lyrics are shown (#63). The menus stay in English.
+- Hindi, Punjabi, Arabic and Hebrew lyrics are drawn with their letters joined, as song titles
+  already were.
+
+### Changed
+
+- Apps page: three apps side by side with their own pictures. Hold one to move it.
+- Updates over Wi-Fi: a Disc is only offered releases made for its stock firmware version.
+- Bluetooth sound is no longer called beta.
+- Files: Play All includes the Opus and OGA songs in the folder.
+- The Apps folder and the Windows recycle bin on the SD card are left out of the library.
+- From the next release on, diskOS supports the two newest stock firmware versions, V2.57 and V2.73
+  today. Older versions get fixes for major problems only.
+
+### Fixed
+
+- A theme from the SD card stays after a restart instead of going back to Halo (#80). If you already
+  use one, Halo may show for a few seconds at the first start of 1.3.2.
+- V2.57 and V2.73: Bluetooth no longer searches for devices all the time after it is switched on.
+  That search could make a connection fail.
+- V2.57 and V2.73: headphones or a speaker that connect by themselves get the sound again after you
+  had disconnected them (#78, #79).
+- V2.57 and V2.73: diskOS now waits until the player is ready before it moves the sound to
+  Bluetooth. Moving it too early could make the Disc restart.
+- Bluetooth: diskOS looks longer for new headphones and speakers, and stops looking while it
+  connects.
+- Audio Source: choosing Local Playback again no longer moves the sound from Bluetooth headphones to
+  the wired output.
+- Files: a folder with more than 4000 entries is no longer played as if it were complete.
+- V2.73: a song without an album or artist no longer shows "(null)".
+- Home: the play key no longer stays on pause when there is nothing to play.
+
 ## [1.3.1] - 2026-12-27
 
 A fix release. It makes installs more reliable on Discs with a second type of flash chip, and brings

@@ -1,4 +1,4 @@
-# A tour of diskOS 1.3.1
+# A tour of diskOS 1.3.2
 
 diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local playback uses the player supplied by the installed stock firmware; Beam plays through the selected receiver. The available player controls differ on V2.09, V2.28, V2.40, V2.57 and V2.73; unavailable firmware-specific controls say "Not on this firmware". AirPlay Receiving is offered on V2.40, V2.57 and V2.73. A few features are not available on V2.73; see [Installing on V2.73](INSTALL.md#installing-on-v273).
 
@@ -10,7 +10,7 @@ diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local pl
 - **Listening:** [Now Playing](#now-playing), [Now Playing menus](#now-playing-menus), [Beam](#beam), [AirPlay Receiving](#airplay-receiving), [Up Next](#up-next), [Song Info and lyrics](#song-info-and-lyrics), [Equalizer](#equalizer).
 - **Your library:** [Library](#library), [Search and keyboard](#search-and-keyboard), [Favourites and History](#favourites-and-history), [Playlists](#playlists), [Books and chapters](#books-and-chapters), [Browse Files](#browse-files).
 - **Make it yours:** [Settings](#settings), [Playback](#settings-playback), [Audio](#settings-audio), [Network](#settings-network), [Display](#settings-display), [Library](#settings-library), [Controls](#settings-controls), [Battery & Power](#settings-battery--power), [Device](#settings-device), [Eight themes](#eight-themes).
-- **Network and apps:** [Wi-Fi and Bluetooth](#wi-fi-and-bluetooth), [Apps, Last.fm, and weather](#apps-lastfm-and-weather).
+- **Network and apps:** [Wi-Fi and Bluetooth](#wi-fi-and-bluetooth), [Apps, Last.fm, and weather](#apps-lastfm-and-weather), [App Store](#app-store).
 - **Updates and safety:** [Updates, startup, and power](#updates-startup-and-power), [Limits](#limits), [Safety and stock UI](#safety-and-stock-ui).
 
 ## Getting around
@@ -315,6 +315,7 @@ Switch a radio on its row, tap the row to open it, rescan, and tap a listed devi
 | Bluetooth Codec | SBC by default; V2.57 and V2.73 offer AAC, LDAC Mobile, LDAC Standard, and LDAC High. The stock player applies the chosen codec; changing this row sends the choice at once. An unsupported headphone can fall back to SBC. |
 | Device name | The Disc's network name (letters, digits and hyphens, up to 32 characters, starting and ending with a letter or digit) and the name Beam shows to receivers. Applies after a restart; needs a full flash of 1.2.2 or later. Reset this name returns to the stock default. |
 | Bluetooth name | The name other Bluetooth devices see (printable ASCII, up to 32 characters and nine words). Reset this name returns to SNOWSKY DISC. A pending change applies when Bluetooth is available. |
+| App Stores | Shows the stores in use. **Edit on phone** shows a code: scan it on the same Wi-Fi, paste the link of a store and say yes on the Disc. Tap an added store to remove it; its apps stay on the card without updates. |
 | Audio Source | Open Local Playback, Bluetooth Receiving, AirPlay Receiving (V2.40, V2.57 and V2.73), USB DAC, or USB Storage. Local Playback is the usual music mode. |
 
 ### Settings: Display
@@ -460,7 +461,7 @@ Display > Theme has eight built-in themes in the .disktheme format, each with it
 
 To add a theme, put its .disktheme file in Themes on the SD card. The picker lists up to 64 card themes separately from the built-ins. When diskOS sees a writable mounted card it can create Themes/Starter.disktheme, keeping existing files. Selecting a missing or invalid entry in the theme picker explains the problem. If the saved card theme is missing or invalid at startup, diskOS uses Halo and retains the saved choice. Theme files can include embedded PNGs within the format's limits for image slots in supported layouts. To make your own, see [Make a diskOS theme](THEME_AUTHORING.md).
 
-Chinese, Japanese, and Korean names and titles use the stock font fallback across themes and text sizes. Gurmukhi, Devanagari, Urdu and Hebrew names use embedded Noto faces: Gurmukhi and Devanagari are shaped correctly, and Urdu and Hebrew read right to left. Zine and something retain their title faces for Latin-1 accented letters; zine also covers Cyrillic U+0400-U+045F in its own face. Theme case styling handles Latin-1, Latin Extended-A, and Cyrillic U+0400-U+045F letter pairs.
+Chinese, Japanese, and Korean names and titles use the stock font fallback across themes and text sizes. Gurmukhi, Devanagari, Urdu, Hebrew and Thai names and lyrics use embedded Noto faces: Gurmukhi and Devanagari are shaped correctly, and Urdu and Hebrew read right to left. Zine and something retain their title faces for Latin-1 accented letters; zine also covers Cyrillic U+0400-U+045F in its own face. Theme case styling handles Latin-1, Latin Extended-A, and Cyrillic U+0400-U+045F letter pairs.
 
 | Theme | What changes |
 |---|---|
@@ -492,7 +493,7 @@ Wi-Fi allows up to 75 seconds for a connection. Network details refresh as it co
 
 ### Apps, Last.fm, and weather
 
-Swipe left from Home to Apps, then tap Last.fm, Settings, or an installed external app. An external app takes over the screen and touch input while it runs; its behavior depends on that app. Last.fm setup shows a QR code for entering your own API key and secret on a phone, then a second authorization step; after connection, toggle Scrobbling or tap Disconnect. Failed account or session setting saves are retried. Cast listening can scrobble; AirPlay sending and receiving do not. It is Off until you set it up; the setup page uses plain HTTP on your local Wi-Fi.
+Swipe left from Home to Apps, then tap Last.fm, App Store, Settings, or an installed app. Hold a tile to move it, or to see its name, maker and version. An app takes over the screen and touch input while it runs; its behavior depends on that app. Hold the power key to leave it. Apps that allow it, such as Timer and Stopwatch, go on in the background, shown by a green dot on their tile. Last.fm setup shows a QR code for entering your own API key and secret on a phone, then a second authorization step; after connection, toggle Scrobbling or tap Disconnect. Failed account or session setting saves are retried. Cast listening can scrobble; AirPlay sending and receiving do not. It is Off until you set it up; the setup page uses plain HTTP on your local Wi-Fi.
 
 With Weather on Home enabled, tap the glance to open Weather. "Weather unavailable" is tappable too, so you can set the location before a reading is available. In Weather, choose a location manually or request automatic location. Weather shows when it last updated, and Refresh asks for a new reading. A failed or invalid reading keeps the last good one. When connected, Weather retries with increasing delays. Waking the screen can trigger one refresh if the last reading is more than ten minutes old. Weather depends on Wi-Fi and the remote service, and starts no new fetch while it is off.
 
@@ -503,15 +504,21 @@ With Weather on Home enabled, tap the glance to open Weather. "Weather unavailab
 </tr>
 </table>
 
+### App Store
+
+Tap App Store on the Apps page to see the apps of the diskOS store and of the stores you added. Tap an app for its picture, maker, version and description, then **Get**, **Update** or **Remove**. Apps are kept in `Apps` on the SD card. Every store signs its list, and a package that does not match the list is not installed. An app from another store says **Not checked by diskOS**: apps get full control of your Disc, so only add stores you trust.
+
+The plus at the top right lists apps you copied into `Apps` on the SD card yourself; tap one to add it to the Apps page. Apps with their own sound cannot be opened yet.
+
 ## Updates and safety
 
 ### Updates, startup, and power
 
-On diskOS 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.1 app update is available over Wi-Fi.
+On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
-V2.73 Discs on 1.3.0 can use it too. Fresh installs and older versions use the installer.
+V2.73 Discs on 1.3.0 or 1.3.1 can use it too. Fresh installs and older versions use the installer.
 App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer; an app update does not carry them.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an app update does not carry them.
 The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
 The network name hook, per-flash identity and boot-script update-retention fix introduced in
 1.2.2 require a full flash with 1.2.2 or later; see the [1.2.2 release notes](RELEASE_NOTES_1.2.2.md).
