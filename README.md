@@ -1,16 +1,5 @@
 <p align="center">
-  <img src="docs/assets/themes-home.png" alt="Eight diskOS themes on the Disc Home screen" width="100%">
-</p>
-
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/diskos-wordmark-light.svg">
-    <img src="docs/assets/diskos-wordmark-dark.svg" alt="diskOS" width="300">
-  </picture>
-</h1>
-
-<p align="center">
-  A round-screen music interface for the FiiO Snowsky Disc, with local playback through its stock audio engine.
+  <a href="https://b0hemia.github.io/diskOS/"><img src="docs/assets/lead.png" alt="diskOS. Give your Disc a new spin. A free interface for the FiiO Snowsky Disc. Now with an App Store." width="100%"></a>
 </p>
 
 <p align="center">
@@ -35,6 +24,25 @@
 > Keep the USB cable connected and the computer awake until the flash finishes, and keep a copy of the saved stock image.
 > If a flash is interrupted, the Disc may need [mask-ROM recovery](docs/INSTALL.md#restore-stock-and-recover).
 
+## See diskOS
+
+<table align="center">
+<tr>
+<td align="center" width="50%"><img src="docs/assets/see-app-store.png" width="280" alt="The App Store with Night sky, Stopwatch and Timer"><br><b>App Store</b><br>Pick an app, tap Get and it is on your Disc.</td>
+<td align="center" width="50%"><img src="docs/assets/see-night-sky.png" width="280" alt="Night sky with Venus, Mars, Jupiter and the Moon named"><br><b>Night sky</b><br>The stars, planets and Moon above you.</td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="docs/assets/see-cover-flow.png" width="280" alt="Cover Flow with an album cover in the middle"><br><b>Cover Flow</b><br>Turn through your albums by their covers.</td>
+<td align="center" width="50%"><img src="docs/assets/see-lyrics.png" width="280" alt="Lyrics with the line being sung lit up"><br><b>Timed lyrics</b><br>The line you are on lights up. Tap a line to jump there.</td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="docs/assets/see-now-playing.png" width="280" alt="City Of Stars on Now Playing"><br><b>Now Playing</b><br>Play, pause, skip and seek, with the cover in the middle.</td>
+<td align="center" width="50%"><img src="docs/assets/see-apps.png" width="280" alt="The Apps page with six apps, three side by side"><br><b>Apps</b><br>Three side by side. Hold one to rearrange.</td>
+</tr>
+</table>
+
+**[See every screen in the diskOS tour](docs/TOUR.md).**
+
 ## At a glance
 
 - **Device:** FiiO Snowsky Disc.
@@ -45,26 +53,19 @@
 - **Flash time:** about 20 minutes, including the firmware check and verification.
 - **Going back:** restore the saved stock image, boot the stock UI once, or set stock as the default UI.
 
+## App Store
+
+Open Apps, tap App Store, pick an app and tap Get. It downloads over Wi-Fi, no computer needed. Timer, Stopwatch and Night sky are the first three apps. You can [look at them in your browser](https://b0hemia.github.io/diskos-apps/) too.
+
+You can also add another app store source, or copy an app to the SD card yourself. diskOS opens apps in FiiO's V2.73 app format, on every supported firmware version. For now it opens apps without sound, and the app has to say so in its `app.json` with `"silent": "y"`. Only add apps and stores you trust: apps get full control of your Disc. See [App Store](docs/TOUR.md#app-store) in the tour.
+
 ## Make your own themes
 
+<p align="center">
+  <img src="docs/assets/themes-home.png" alt="Eight diskOS themes on the Disc Home screen" width="100%">
+</p>
+
 Every look in diskOS is a `.disktheme` file: one plain-text file that sets the colours, fonts and layout of each main screen, and can carry its own images. Put theme files in `Themes` on your SD card, then open Settings > Display > Theme to preview and apply them. diskOS adds `Themes/Starter.disktheme` for you to copy, and the eight built-in themes use the same format. See [Make a diskOS theme](docs/THEME_AUTHORING.md).
-
-## See diskOS
-
-<table>
-<tr>
-<td align="center"><img src="docs/tour/beam-picker.png" width="220" alt="The Beam picker listing Cast and AirPlay TVs"><br><sub>Beam to a speaker or TV</sub></td>
-<td align="center"><img src="docs/tour/beam-now-playing.png" width="220" alt="Now Playing while beaming to Bedroom TV"><br><sub>Now Playing while beaming</sub></td>
-<td align="center"><img src="docs/tour/airplay-receiving.png" width="220" alt="AirPlay Receiving with the sender's song and artwork"><br><sub>AirPlay Receiving</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/tour/lyrics-timed.png" width="220" alt="Timed lyrics"><br><sub>Timed lyrics</sub></td>
-<td align="center"><img src="docs/tour/cover-flow.png" width="220" alt="Cover Flow"><br><sub>Album cover flow</sub></td>
-<td align="center"><img src="docs/tour/keyboard.png" width="220" alt="Search keyboard"><br><sub>Search and keyboard</sub></td>
-</tr>
-</table>
-
-**[See every screen in the diskOS tour](docs/TOUR.md).**
 
 ## Built around the Disc
 
@@ -77,7 +78,7 @@ Every look in diskOS is a `.disktheme` file: one plain-text file that sets the c
 - Gurmukhi and Devanagari names are shaped correctly, Urdu and Hebrew names read right to left,
   and Thai names and lyrics are shown.
 - The [App Store](docs/TOUR.md#app-store) on the Apps page installs, updates and removes apps. Every
-  list is signed. You can add the stores of others with your phone.
+  list is signed. You can add another app store source with your phone.
 - Home's now-playing border shows playback progress in the halo theme.
 - Beam plays the Disc's music on Cast and AirPlay speakers and TVs on your Wi-Fi, from the
   Beam button on Now Playing, the Options page or an optional Quick Settings tile.
@@ -111,26 +112,32 @@ Every look in diskOS is a `.disktheme` file: one plain-text file that sets the c
 - Settings > Device > Automatic Update Checks (off by default) can check and announce a release
   while Local Playback is confirmed paused. Downloading or installing still needs your tap.
 - Swipe up from the bottom edge to go straight Home. A flick that starts on a list scrolls that list.
-- [Updates and startup](docs/TOUR.md#updates-startup-and-power) explain keyed app updates and boot behavior.
+- [Updates and startup](docs/TOUR.md#updates-startup-and-power) explain signed updates and boot behavior.
 - [Stock UI choices](docs/TOUR.md#safety-and-stock-ui) give you an interface fallback; [restore](docs/INSTALL.md#restore-stock-and-recover) removes the diskOS image.
 
 ## Before you install
 
-You need a FiiO Snowsky Disc, a reliable USB cable and about 20 uninterrupted minutes for flashing.
-Choose the firmware version already on your Disc and press **Get firmware**. On V2.09 through V2.57
-it downloads and verifies the matching official FiiO ZIP; on V2.73 it downloads and verifies FiiO's
-update files. A saved verified copy or **Browse...** with the matching official ZIP lets you prepare
-offline. Source checkouts need Python 3.8 or newer.
-The Linux onefile, macOS app and Windows release ZIP include their runtime and tools. The installer builds the
-root filesystem image on your computer; this project does not distribute FiiO's root filesystem.
-Back up your music, keep a separate copy of the saved stock image, and read the [full requirements](docs/INSTALL.md#requirements).
+**You need**
 
-If your Disc runs V2.73, select **V2.73** in the installer and press **Get firmware**, or pass `--base 273` on the command line. The installer downloads FiiO's official V2.73 update files and checks them before use. FiiO's official V2.73 ZIP also works with **Browse...** or `--firmware`. If the installer asks for a recovery reference, provide FiiO's official V2.57 or V2.73 ZIP. You do not need to update your Disc to V2.73 to use diskOS 1.3.2. See [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
+- a FiiO Snowsky Disc and a reliable USB cable
+- about 20 uninterrupted minutes for flashing
+- your music backed up, and a separate copy of the saved stock image
 
-For 1.2.3 users, see [Update, restore, recover](#update-restore-recover) for changes that require a **full flash** with the complete 1.3.2 installer.
-The installer checks the selected firmware and the Disc before it writes.
-If it refuses a firmware archive, use a matching unmodified official ZIP.
-Read the on-screen message before retrying a failed flash.
+**Choose your firmware**
+
+1. In the installer, choose the firmware version already on your Disc. You do not need to update to V2.73 to use diskOS 1.3.2.
+2. Press **Get firmware**. The installer downloads FiiO's official files for that version and checks them.
+3. To prepare offline, use a saved verified copy, or **Browse...** with the matching official ZIP.
+
+**Good to know**
+
+- On V2.73 you can also pass `--base 273` on the command line. If the installer asks for a recovery reference, give it FiiO's official V2.57 or V2.73 ZIP. See [Installing on V2.73](docs/INSTALL.md#installing-on-v273).
+- Coming from 1.2.3? Some changes need a **full flash** with the complete 1.3.2 installer: see [Update, restore, recover](#update-restore-recover).
+- The installer checks the firmware and the Disc before it writes. If it refuses a firmware archive, use a matching unmodified official ZIP. Read the on-screen message before you retry a failed flash.
+- The Linux, macOS and Windows downloads include everything they need. Running from source needs Python 3.8 or newer.
+- The root filesystem image is built on your computer. This project does not distribute FiiO's root filesystem.
+
+See the [full requirements](docs/INSTALL.md#requirements).
 
 ## Install
 
@@ -209,14 +216,14 @@ and [RECOVERY.txt](RECOVERY.txt) for errors and recovery.
 
 ## Update, restore, recover
 
-On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app update is available over Wi-Fi.
+On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
 V2.73 Discs on 1.3.0 or 1.3.1 can use it too. Fresh installs and older versions use the installer.
-App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an app update does not carry them.
+Updates over Wi-Fi do not replace stock firmware, the boot script or the image's minimum update epoch.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an update over Wi-Fi does not carry them.
 The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
-A full flash starts the included diskOS version and clears downloaded app updates; settings
-and music are kept. The network name hook, per-flash identity and boot-script update-retention
+A full flash starts the diskOS version that comes with the installer and clears diskOS updates that were
+downloaded over Wi-Fi. Your apps, settings and music are kept. The network name hook, per-flash identity and boot-script update-retention
 fix introduced in 1.2.2 also require a full flash with 1.2.2 or later;
 see the [1.2.2 release notes](docs/RELEASE_NOTES_1.2.2.md).
 The 1.3.2 release image includes the diskOS release key by default. Turn updates off
@@ -244,25 +251,40 @@ Windows ZIP, for the full recovery steps, saved backup locations, and error code
 
 ## Current limitations
 
-Last.fm remains Beta. Wi-Fi skips the extra startup wait on V2.57 when Bluetooth is
-saved off; other startup cases can still take about a minute. If no IP appears, reconnect in
-Settings > Network > Wi-Fi.
-An indexed file format may still fail to play on the Disc.
-Some mono FLAC, MP3, and Opus files can play slowed down in the stock player. Now Playing
-may still retain the old track after a mono Opus file advances into another mono Opus file.
-The stock player and connected headphones also affect some audio and Bluetooth choices.
-On V2.28, V2.40, V2.57 and V2.73, [Folders](docs/TOUR.md#browse-files) can use the verified stock folder queue;
-an indexed selection can play by itself if the listing cannot be verified.
-On V2.09, Browse Files plays ordinary indexed audio through the all-songs queue.
-On V2.09, playlist and book playback may fail; on V2.57 and V2.73, Custom EQ edits the ten-band USER presets, and
-advanced parametric presets stay view-only.
-On V2.73, the power-key charging dialog and Bluetooth auto-next are not available. Stock V2.73's own new features, such as its app list and NAS, are not available under diskOS in this release; diskOS has its own App Store. USB audio output is unavailable in this release on every firmware.
-Beam to Cast supports MP3, AAC, Opus, Ogg Vorbis, and 16- or 24-bit FLAC and PCM WAV up to 96
-kHz, in mono or stereo. Google Home Mini receivers accept FLAC up to 48 kHz. AirPlay decodes
-mono or stereo MP3, FLAC and PCM WAV at 8-384 kHz and converts AAC, ALAC, Opus, Ogg Vorbis, WMA,
-APE and DSD. Unsupported files, CUE tracks and audiobooks cannot be beamed. See the [Beam
-guide](docs/TOUR.md#beam) for controls and limits.
-Read the [tour's limits](docs/TOUR.md#limits) and [privacy disclosure](docs/PRIVACY.md).
+**On every firmware**
+
+- USB audio output is not available in this release.
+- Apps with sound cannot be opened. diskOS opens apps without sound, on every supported firmware version.
+- Last.fm is still in beta.
+
+**By stock firmware**
+
+| Firmware | What to know |
+| --- | --- |
+| V2.73 | The power-key charging dialog, Bluetooth auto-next and NAS are not available. |
+| V2.57 and V2.73 | Custom EQ edits the ten-band USER presets. Advanced parametric presets are view-only. |
+| V2.28 to V2.73 | [Folders](docs/TOUR.md#browse-files) use the stock folder queue. If the listing cannot be verified, an indexed song can play by itself. |
+| V2.09 | Playlists and books may fail to play. Browse Files plays indexed songs through the all-songs queue. |
+
+**Playing files**
+
+- A file can be in your library and still fail to play on the Disc.
+- Some mono FLAC, MP3 and Opus files can play slowed down in the stock player.
+- After one mono Opus file moves on to another, Now Playing may still show the old song.
+- The stock player and connected headphones also affect some audio and Bluetooth choices.
+
+**Beam**
+
+- Cast plays MP3, AAC, Opus, Ogg Vorbis, and 16- or 24-bit FLAC and PCM WAV up to 96 kHz, in mono or stereo. Google Home Mini takes FLAC up to 48 kHz.
+- AirPlay plays mono or stereo MP3, FLAC and PCM WAV at 8-384 kHz, and converts AAC, ALAC, Opus, Ogg Vorbis, WMA, APE and DSD.
+- Unsupported files, CUE tracks and audiobooks cannot be beamed. See the [Beam guide](docs/TOUR.md#beam).
+
+**Wi-Fi after starting**
+
+- Wi-Fi can take about a minute to connect. On V2.57 it is quicker when Bluetooth is off.
+- If no IP address appears, reconnect in Settings > Network > Wi-Fi.
+
+More in the [tour's limits](docs/TOUR.md#limits) and the [privacy disclosure](docs/PRIVACY.md).
 This project is not affiliated with or endorsed by FiiO, Snowsky, or Ingenic.
 
 ## How it works

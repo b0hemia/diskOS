@@ -5,7 +5,7 @@
 > [!CAUTION]
 > Flashing replaces the Disc's system software. Stored data is not wiped, and the SD card is not changed. Back up the card and keep a copy of the saved stock image on separate storage. Use a reliable USB cable, keep it connected, and keep the computer awake until flashing finishes. An interrupted flash may require [mask-ROM recovery](#restore-stock-and-recover).
 
-The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs and older versions use the installer, and so does any install fix (1.3.1 changes the installer's flash status check). The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer or later. See [Upgrading to 1.3.0](#upgrading-to-132) for the update scope and earlier full-flash requirements.
+The installer builds an image locally from an official FiiO firmware archive. Select the version already on your Disc, then use **Get firmware** to download and verify its ZIP, or **Browse...** for a matching local copy. It accepts V2.09, V2.28, V2.40, V2.57 and V2.73. For V2.73, **Get firmware** downloads FiiO's official V2.73 update files; see [Installing on V2.73](#installing-on-v273). Fresh installs and older versions use the installer, and so does any install fix (1.3.1 changes the installer's flash status check). The boot changes in 1.3.0 require a full flash with the complete 1.3.0 installer or later. See [Upgrading to 1.3.2](#upgrading-to-132) for the update scope and earlier full-flash requirements.
 
 ## Requirements
 
@@ -406,18 +406,18 @@ the recovery area, and the Disc could fail to start.
 
 ## Upgrading to 1.3.2
 
-On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app update is available over Wi-Fi.
+On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
 V2.73 Discs on 1.3.0 or 1.3.1 can use it too. Fresh installs and older versions use the installer.
-App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an app update does not carry them.
+Updates over Wi-Fi do not replace stock firmware, the boot script or the image's minimum update epoch.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an update over Wi-Fi does not carry them.
 The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
-With the default update settings, images built by the 1.3.0 installer reject app updates from before 1.3.0, including on V2.73.
+With the default update settings, images built by the 1.3.0 installer reject diskOS updates from before 1.3.0, including on V2.73.
 
 For a full flash, use the complete 1.3.2 installer and matching flash tools with your official
 firmware. Back up the card and keep your saved stock image first. Follow the installation
 steps above; the installer checks that the kernel and recovery match the selected firmware.
-Settings and music are kept, downloaded app updates are cleared, and the included UI starts.
+Your apps, settings and music are kept. diskOS updates downloaded over Wi-Fi are cleared, and the included version starts.
 
 ## Upgrading to 1.2.3
 
@@ -466,9 +466,9 @@ flash of an image with the updated hook.
 
 The installer can flash an older diskOS release, or your own build of the UI (`--ui PATH`), on top
 of supported stock firmware. The in-app update path is designed to accept only newer releases
-signed by the key in the image. A full flash with the complete 1.3.2 installer clears downloaded app updates and starts
-the UI included in that installer or supplied with `--ui`. Settings and music are kept.
-Older installers may retain a newer accepted app update, which can run at the next boot.
+signed by the key in the image. A full flash with the complete 1.3.2 installer clears diskOS updates downloaded over Wi-Fi and starts
+the UI included in that installer or supplied with `--ui`. Your apps, settings and music are kept.
+Older installers may retain a newer accepted diskOS update, which can run at the next boot.
 
 Choose how the image treats over-the-air updates when you build it:
 

@@ -139,6 +139,14 @@ Remote sessions hold off idle shutdown while in use. The sleep timer ends remote
 
 On V2.40, V2.57 and V2.73, choose AirPlay Receiving as a source (Quick Settings > Source, or Settings > Network > Audio Source), then pick SNOWSKY DISC on your iPhone or Mac. The Disc must be on Wi-Fi. The row is hidden on V2.09 and V2.28.
 
+<table>
+<tr>
+<td align="center" valign="top" width="33%"><img src="tour/beam-picker.png" width="220" alt="The Beam picker listing Cast and AirPlay TVs"><br><sub>Beam to a speaker or TV</sub></td>
+<td align="center" valign="top" width="33%"><img src="tour/beam-now-playing.png" width="220" alt="Now Playing while beaming to Bedroom TV"><br><sub>Now Playing while beaming</sub></td>
+<td align="center" valign="top" width="33%"><img src="tour/airplay-receiving.png" width="220" alt="AirPlay Receiving with the sender's song and artwork"><br><sub>AirPlay Receiving</sub></td>
+</tr>
+</table>
+
 The receiving view follows your theme and shows the track, artist and cover the sender provides. Use previous, play/pause and next to control playback. When the sender provides usable timing, Now Playing shows progress or elapsed and remaining time, depending on the theme. Timing stays hidden when it is unavailable.
 
 If Wi-Fi disconnects, open Wi-Fi settings from the receiving screen. A failed or uncertain start offers retry. Options contains Return to Local and Source. Return to Local takes you back to local playback; if asked "Stop receiving and return to the Disc's music?", choose Return or Cancel. A sleep timer ends receiving. Idle power-off stays blocked while AirPlay Receiving is selected, including failed or uncertain receiving states.
@@ -444,7 +452,7 @@ firmware gets notices without diskOS's empty-battery shutdown.
 |---|---|
 | Allow diskOS Updates | On by default when the installed image includes an update key; Off blocks download and staging, but a release check remains possible. |
 | Automatic Update Checks | Off by default; when on, the Disc looks for a new release now and then over Wi-Fi and shows a one-time notice and a dot on the Update diskOS row. Checks and notices can run while Local Playback is confirmed paused. Download and install still need your tap. |
-| Update diskOS | Check for a later signed diskOS app update over Wi-Fi, then confirm download and restart. |
+| Update diskOS | Check for a later signed diskOS update over Wi-Fi, then confirm download and restart. |
 | Stock Update Guide | Find a stock-style update filename and explain the stock route; diskOS does not run it. |
 
 #### Maintenance
@@ -493,13 +501,13 @@ Wi-Fi allows up to 75 seconds for a connection. Network details refresh as it co
 
 ### Apps, Last.fm, and weather
 
-Swipe left from Home to Apps, then tap Last.fm, App Store, Settings, or an installed app. Hold a tile to move it, or to see its name, maker and version. An app takes over the screen and touch input while it is in front; its behavior depends on that app. Hold the power key to leave it. Apps that allow it, such as Timer and Stopwatch, go on in the background, shown by a green dot on their tile. Last.fm setup shows a QR code for entering your own API key and secret on a phone, then a second authorization step; after connection, toggle Scrobbling or tap Disconnect. Failed account or session setting saves are retried. Cast listening can scrobble; AirPlay sending and receiving do not. It is Off until you set it up; the setup page uses plain HTTP on your local Wi-Fi.
+Swipe left from Home to Apps, then tap Last.fm, App Store, Settings, or an installed app. Hold a tile to rearrange the page, or to see its name, maker and version. An app takes over the screen and touch input while it is in front; its behavior depends on that app. Hold the power key to leave it. Apps that allow it, such as Timer and Stopwatch, go on in the background, shown by a green dot on their tile. Last.fm setup shows a QR code for entering your own API key and secret on a phone, then a second authorization step; after connection, toggle Scrobbling or tap Disconnect. Failed account or session setting saves are retried. Cast listening can scrobble; AirPlay sending and receiving do not. It is Off until you set it up; the setup page uses plain HTTP on your local Wi-Fi.
 
 With Weather on Home enabled, tap the glance to open Weather. "Weather unavailable" is tappable too, so you can set the location before a reading is available. In Weather, choose a location manually or request automatic location. Weather shows when it last updated, and Refresh asks for a new reading. A failed or invalid reading keeps the last good one. When connected, Weather retries with increasing delays. Waking the screen can trigger one refresh if the last reading is more than ten minutes old. Weather depends on Wi-Fi and the remote service, and starts no new fetch while it is off.
 
 <table>
 <tr>
-<td align="center" valign="top" width="33%"><img src="tour/apps.png" width="220" alt="Apps"><br><sub>Built-in and external app tiles</sub></td>
+<td align="center" valign="top" width="33%"><img src="tour/apps.png" width="220" alt="Apps"><br><sub>Built-in and installed apps</sub></td>
 <td align="center" valign="top" width="33%"><img src="tour/lastfm.png" width="220" alt="Last.fm"><br><sub>Scrobbling setup</sub></td>
 </tr>
 </table>
@@ -508,17 +516,25 @@ With Weather on Home enabled, tap the glance to open Weather. "Weather unavailab
 
 Tap App Store on the Apps page to see the apps of the diskOS store and of the stores you added. Tap an app for its picture, maker, version and description, then **Get**, **Update** or **Remove**. Apps are kept in `Apps` on the SD card. Every store signs its list, and a package that does not match the list is not installed. An app from another store says **Not checked by diskOS**: apps get full control of your Disc, so only add stores you trust.
 
-The plus at the top right lists apps you copied into `Apps` on the SD card yourself; tap one to add it to the Apps page. Only add apps you trust: they get full control of your Disc. Apps with their own sound cannot be opened yet.
+The plus at the top right lists apps you copied into `Apps` on the SD card yourself; tap one to add it to the Apps page. Only add apps you trust: they get full control of your Disc. diskOS opens apps in FiiO's V2.73 app format, on every supported firmware version. Apps with their own sound cannot be opened yet: diskOS only opens an app that has `"silent": "y"` in its `app.json`.
+
+<table>
+<tr>
+<td align="center" valign="top" width="33%"><img src="tour/app-store.png" width="220" alt="The App Store with Night sky, Stopwatch and Timer"><br><sub>The list of apps</sub></td>
+<td align="center" valign="top" width="33%"><img src="tour/app-store-app.png" width="220" alt="The page of Night sky with the Get button"><br><sub>The page of an app</sub></td>
+<td align="center" valign="top" width="33%"><img src="tour/app-stores.png" width="220" alt="App Stores with the built-in diskOS store and Edit on phone"><br><sub>Settings > Network > App Stores</sub></td>
+</tr>
+</table>
 
 ## Updates and safety
 
 ### Updates, startup, and power
 
-On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 app update is available over Wi-Fi.
+On diskOS 1.3.1 and 1.3.0, and on 1.2.3 with stock firmware V2.57 or older, the signed 1.3.2 update is available over Wi-Fi.
 Open Settings > Device, scroll to Updates, turn on Allow diskOS Updates, then tap Check on the Update diskOS row.
 V2.73 Discs on 1.3.0 or 1.3.1 can use it too. Fresh installs and older versions use the installer.
-App updates do not replace stock firmware, the boot script or the image's minimum update epoch.
-The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an app update does not carry them.
+Updates over Wi-Fi do not replace stock firmware, the boot script or the image's minimum update epoch.
+The installer fixes in 1.3.1 (the flash chip status rule and F213, the Windows Get firmware fix and the macOS libusb fix) need the 1.3.1 installer or later; an update over Wi-Fi does not carry them.
 The boot supervisor (#57), full data partition repair (#54), rollback rules and newer image minimum come with a full flash using the 1.3.0 installer or later.
 The network name hook, per-flash identity and boot-script update-retention fix introduced in
 1.2.2 require a full flash with 1.2.2 or later; see the [1.2.2 release notes](RELEASE_NOTES_1.2.2.md).

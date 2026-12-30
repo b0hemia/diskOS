@@ -23,7 +23,7 @@ updates do not replace the boot script or the image's minimum update epoch.
 - The first three apps, made by diskOS: Timer, Stopwatch and Night sky. Hold the power key to leave
   an app. Timer and Stopwatch go on when you leave them, and the timer comes to the front when time
   is up. If another app is open then, it waits until you leave that app.
-- App stores of others: tap Edit on phone in Settings > Network > App Stores, scan the code with your
+- Add another app store source: tap Edit on phone in Settings > Network > App Stores, scan the code with your
   phone and paste the store's link. The Disc shows the address and asks before it adds the store. Only
   add stores you trust: diskOS does not check their apps.
 - Add App: copy an app's folder into Apps on the SD card, then press the plus at the top right of
@@ -34,10 +34,10 @@ updates do not replace the boot script or the image's minimum update epoch.
 
 ### Changed
 
-- Apps page: three apps side by side with their own pictures. Hold one to move it.
+- Apps page: three apps side by side with their own pictures. Hold one to rearrange.
 - Updates over Wi-Fi: a release can say which stock firmware versions it is for. Other Discs are not
   offered it.
-- Bluetooth sound is no longer called beta.
+- Bluetooth sound is no longer in beta.
 - Files: Play All includes the Opus and OGA songs in the folder.
 - The Apps folder and the Windows recycle bin on the SD card are left out of the library.
 - From the next release on, diskOS supports the two newest stock firmware versions, V2.57 and V2.73
