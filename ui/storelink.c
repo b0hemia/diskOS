@@ -18,7 +18,7 @@
 #define STORE_ADDRESS "https://b0hemia.github.io/diskos-apps/"
 #endif
 #ifndef STORE_KEY
-#define STORE_KEY "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELW5nyDK1al2lJzBo4xrQUzbZZ5Ow\nb99ujpH0bP+WtiOnM8f9r1eOICFz0/O9BBEyg90HetRgPt8KmZPZZ5zkYA==\n-----END PUBLIC KEY-----\n"
+#define STORE_KEY "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEsm6ucnwwvKOT026viqvH+GHpkOyV\nnhAKurcWybLa+hV87Wk+no78uZawqvmpdDTmBPa7XZSZue5d2j7P4U9kUQ==\n-----END PUBLIC KEY-----\n"
 #endif
 #define CLOCK_KNOWN 1798243200L             /* 2026-12-26: an earlier time is certainly wrong */
 #define RECOVER_AGAIN_MS 5000u
@@ -255,8 +255,9 @@ static void run(int kind, const char *id){
     if(pthread_create(&t, &a, work, NULL)){ J.r = APPST_IO; atomic_store(&J.done, 1); }
     pthread_attr_destroy(&a);
 }
-static int g_add;
+static int g_add, g_home;
 int storelink_add(void){ int add = g_add; g_add = 0; return add; }
+int storelink_home(void){ int home = g_home; g_home = 0; return home; }
 static void line_in(char *line){
     if(!C.hello){
         if(!wire_is(line, "store") || wire_int(line, "v") != STORE_WIRE) return;
@@ -276,6 +277,7 @@ static void line_in(char *line){
     }
     if(wire_is(line, "hidden")){ capp_store_hidden(); return; }
     if(wire_is(line, "add")){ g_add = 1; return; }
+    if(wire_is(line, "home")){ g_home = 1; return; }
     int kind = wire_is(line, "list") ? J_SAVED : wire_is(line, "get") || wire_is(line, "update") ? J_GET :
                wire_is(line, "remove") ? J_REMOVE : J_NONE;
     char id[40];
@@ -288,7 +290,7 @@ static void line_in(char *line){
 int storelink_open(int rotation, uint32_t accent, int dark){
     int s[2]; char hello[80];
     storelink_close();
-    g_add = 0;
+    g_add = g_home = 0;
     if(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s)) return -1;
     C.fd = s[0]; C.dark = dark;
     snprintf(hello, sizeof hello, "diskos\tv=%d\trotation=%d\taccent=%06x\tdark=%d\n", STORE_WIRE, rotation, (unsigned)accent & 0xFFFFFF, dark);

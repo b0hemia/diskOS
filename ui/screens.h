@@ -16,6 +16,7 @@ int  screen_home(void);
 /* A swipe up that STARTS at or below this row (the bottom 40 px of the 360 px glass) is the Home swipe. Now Playing's
  * seek never arms from here (ui_np_seek_press). */
 #define HOME_SWIPE_Y 320
+#define SWIPE_THRESH_DEFAULT 60  /* px a Back or Home swipe travels, unless set in Settings */
 /* The back-swipe must START on the left side of the 360px screen (and travel
  * rightwards), so a horizontal swipe on the right side never goes back. */
 #define BACK_START_MAX_X 64    /* back-swipe must START near the left edge (iOS-style) so it

@@ -12,6 +12,7 @@ int storelink_exists(void);                 /* 0 = this build has no store: noth
 /* Makes the connection. Returns the store's end for capp_start_store, to be closed after it; -1 = no. */
 int storelink_open(int rotation, uint32_t accent, int dark);
 void storelink_hide(int on);                /* it leaves the screen for another app (capp_store_hidden follows), or gets it back */
+int storelink_home(void);                   /* 1 = it was closed with a swipe to Home, told once */
 int storelink_add(void);                    /* 1 = the store that just closed wants Add App shown, told once */
 void storelink_close(void);                 /* the store is gone: what it asked for is cancelled where that is possible */
 int storelink_fd(void);                     /* for the main loop's wait, -1 = none */

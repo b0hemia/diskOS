@@ -128,7 +128,7 @@ static lv_obj_t *box(lv_obj_t *parent, int x, int y, int w, int h){
 }
 /* A centred column that scrolls when it is too long; centred in height too when mid. */
 static lv_obj_t *column(int mid){
-    lv_obj_t *c = box(g_root, 0, 0, 360, 360);
+    lv_obj_t *c = g_scroll = box(g_root, 0, 0, 360, mid ? 360 : 344);   /* the glass below is for the Home swipe */
     lv_obj_set_style_pad_ver(c, 52, 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(c, mid ? LV_FLEX_ALIGN_CENTER : LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -318,8 +318,8 @@ static int width_of(const char *s){
 static lv_obj_t *page_list(void){
     int y = 0, up = updates(); char s[TEXT * 2 + 64];
     lv_obj_t *title = ui_header_cb(g_root, "App Store", back_cb);
-    lv_obj_t *l = g_scroll = box(g_root, 37, 72, 286, 288);
-    lv_obj_set_style_pad_bottom(l, 70, 0);                   /* the last row scrolls clear of the round edge */
+    lv_obj_t *l = g_scroll = box(g_root, 37, 72, 286, 272);           /* the glass below it is for the Home swipe */
+    lv_obj_set_style_pad_bottom(l, 54, 0);                   /* the last row scrolls clear of the round edge */
     lv_obj_set_scroll_dir(l, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(l, LV_SCROLLBAR_MODE_OFF);
     if(up > 1){
@@ -517,6 +517,16 @@ void storeapp_back(void){
     else if(g_page == P_APP) show(P_LIST);
     else if(g_page == P_ERROR && g_job_id[0]) after_job();
     else if(g_page != P_JOB) g_leave();
+}
+void storeapp_home(void){
+    if(g_dialog || g_page == P_JOB) return;
+    g_send("home");
+    g_leave();
+}
+int storeapp_scrolls_at(lv_point_t p){
+    if(!g_scroll || (lv_obj_get_scroll_top(g_scroll) <= 0 && lv_obj_get_scroll_bottom(g_scroll) <= 0)) return 0;
+    lv_area_t a; lv_obj_get_coords(g_scroll, &a);
+    return p.x >= a.x1 && p.x <= a.x2 && p.y >= a.y1 && p.y <= a.y2;
 }
 static void result(const char *word){
     snprintf(g_why, sizeof g_why, "%s", word);

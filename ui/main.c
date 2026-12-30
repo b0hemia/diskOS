@@ -183,7 +183,6 @@ void albumwall_poll_sync(int lit);
 static lv_obj_t   *g_dbgdot = NULL;
 static int         g_dbg = 0;          /* show tap dot (only if /usr/data/touch_dbg) */
 
-#define SWIPE_THRESH_DEFAULT 60
 /* On Now Playing the seek ring fills the screen, so a seek can start anywhere.
  * A navigation swipe (back / hub) is told apart from a seek by being a LONG,
  * STRAIGHT, horizontal slide - a seek drag follows the ring's curve, so it is
@@ -3467,6 +3466,7 @@ static int card_app_tick(void){
     frame_clock_refresh(true);
     if(!g_screen_off) ui_backlight(ui_effective_brightness());   /* the app may have left its own level */
     if(storelink_add()) addapp_open();
+    else if(storelink_home()) screen_home();
     if(r == CAPP_NOT_STARTED) ui_toast("Launch failed");
     else if(r == CAPP_STUCK) ui_toast("App force-closed");
     return 0;

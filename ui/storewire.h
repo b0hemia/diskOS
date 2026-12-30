@@ -18,6 +18,7 @@
  *   remove id=
  *   cancel                     the job that is running, or reading the list
  *   add                        the user wants to add apps from the card: diskOS shows that once this store has ended
+ *   home                       the user wants Home: diskOS shows that once this store has ended
  *   hidden                     the answer to screen hide=1: it no longer draws
  * diskOS to store:
  *   list  name= official=0|1   a list begins, everything known so far is replaced; then its app lines, then
