@@ -62,6 +62,8 @@ updates do not replace the boot script or the image's minimum update epoch.
 - Files: a folder with more than 4000 entries is no longer played as if it were complete.
 - V2.73: a song without an album or artist no longer shows "(null)".
 - Home: the play key no longer stays on pause when there is nothing to play.
+- Touch: moving a finger on the screen no longer makes diskOS check the whole Wi-Fi connection each
+  time, which kept the processor busy.
 
 ## [1.3.1] - 2026-12-27
 
