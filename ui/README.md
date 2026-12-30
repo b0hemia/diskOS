@@ -46,7 +46,7 @@ Requires:
 - A matching mipsel-linux-musl **C++** cross compiler for HarfBuzz (text shaping), given as `HB_CROSS`: the same
   recipe with [`toolchain/mcm-cxx.mak`](toolchain/mcm-cxx.mak) appended. The Docker builder includes it.
 - **LVGL 9.2.2** - **vendored in `./lvgl`** (MIT). It is *lightly customized* (a merged Source Han
-  Sans + Font Awesome CJK font, plus font/TJPG tweaks), so use the vendored copy to retain these
+  Sans + Font Awesome CJK font, font/TJPG tweaks and small scroll and touch changes), so use the vendored copy to retain these
   customizations.
 
 The embedded stock decoder also needs two external inputs, supplied by the builder:

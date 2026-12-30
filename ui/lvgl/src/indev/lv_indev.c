@@ -1558,6 +1558,9 @@ void indev_gesture(lv_indev_t * indev)
 {
     if(indev->pointer.scroll_obj) return;
     if(indev->pointer.gesture_sent) return;
+    /* diskOS: the Disc reader replays the last point when its queue is empty (disc_touch.c stream drain); a zero vector
+     * is no motion, so it must not clear the gesture sum the way a slow sub-threshold move does. */
+    if(indev->pointer.vect.x == 0 && indev->pointer.vect.y == 0) return;
 
     lv_obj_t * gesture_obj = indev->pointer.act_obj;
 

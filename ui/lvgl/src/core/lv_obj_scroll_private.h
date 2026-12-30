@@ -39,6 +39,12 @@ extern "C" {
  */
 lv_result_t lv_obj_scroll_by_raw(lv_obj_t * obj, int32_t x, int32_t y);
 
+/**
+ * diskOS: as lv_obj_scroll_by_raw, with `source` (the indev that caused the move, or NULL) as the LV_EVENT_SCROLL
+ * parameter.
+ */
+lv_result_t lv_obj_scroll_by_raw_from(lv_obj_t * obj, int32_t x, int32_t y, lv_indev_t * source);
+
 /**********************
  *      MACROS
  **********************/

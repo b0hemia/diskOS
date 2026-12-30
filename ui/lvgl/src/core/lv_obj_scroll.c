@@ -410,20 +410,27 @@ void lv_obj_scroll_to_view_recursive(lv_obj_t * obj, lv_anim_enable_t anim_en)
     }
 }
 
-lv_result_t lv_obj_scroll_by_raw(lv_obj_t * obj, int32_t x, int32_t y)
+/* diskOS: the SCROLL event carries the indev that caused the move (NULL for a programmatic scroll), so the frame
+ * trace can tell a finger scroll from code that scrolls the same list. */
+lv_result_t lv_obj_scroll_by_raw_from(lv_obj_t *obj, int32_t x, int32_t y,
+                                      lv_indev_t *source)
 {
-    if(x == 0 && y == 0) return LV_RESULT_OK;
+    if (x == 0 && y == 0) return LV_RESULT_OK;
 
     lv_obj_allocate_spec_attr(obj);
-
     obj->spec_attr->scroll.x += x;
     obj->spec_attr->scroll.y += y;
-
     lv_obj_move_children_by(obj, x, y, true);
-    lv_result_t res = lv_obj_send_event(obj, LV_EVENT_SCROLL, NULL);
-    if(res != LV_RESULT_OK) return res;
+
+    lv_result_t res = lv_obj_send_event(obj, LV_EVENT_SCROLL, source);
+    if (res != LV_RESULT_OK) return res;
     lv_obj_invalidate(obj);
     return LV_RESULT_OK;
+}
+
+lv_result_t lv_obj_scroll_by_raw(lv_obj_t *obj, int32_t x, int32_t y)
+{
+    return lv_obj_scroll_by_raw_from(obj, x, y, NULL);
 }
 
 bool lv_obj_is_scrolling(const lv_obj_t * obj)

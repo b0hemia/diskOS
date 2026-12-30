@@ -106,7 +106,7 @@ void lv_indev_scroll_handler(lv_indev_t * indev)
     /*Respect the scroll limit area*/
     scroll_limit_diff(indev, &diff_x, &diff_y);
 
-    lv_obj_scroll_by_raw(scroll_obj, diff_x, diff_y);
+    lv_obj_scroll_by_raw_from(scroll_obj, diff_x, diff_y, indev);
     if(indev->reset_query) return;
     indev->pointer.scroll_sum.x += diff_x;
     indev->pointer.scroll_sum.y += diff_y;
@@ -117,6 +117,13 @@ void lv_indev_scroll_throw_handler(lv_indev_t * indev)
     lv_obj_t * scroll_obj = indev->pointer.scroll_obj;
     if(scroll_obj == NULL) return;
     if(indev->pointer.scroll_dir == LV_DIR_NONE) return;
+
+    /* diskOS: only the throw step run inside the release dispatch (released, before the throw animation exists) is the
+     * indev's; a press that interrupts a throw also runs this handler, and its boundary correction is not the press's */
+    lv_indev_t *source =
+        indev->state == LV_INDEV_STATE_RELEASED &&
+        lv_indev_active() == indev &&
+        indev->scroll_throw_anim == NULL ? indev : NULL;
 
     int32_t scroll_throw = indev->scroll_throw;
 
@@ -141,7 +148,7 @@ void lv_indev_scroll_throw_handler(lv_indev_t * indev)
             indev->pointer.scroll_throw_vect.y = elastic_diff(scroll_obj, indev->pointer.scroll_throw_vect.y, st, sb,
                                                               LV_DIR_VER);
 
-            lv_obj_scroll_by_raw(scroll_obj, 0,  indev->pointer.scroll_throw_vect.y);
+            lv_obj_scroll_by_raw_from(scroll_obj, 0,  indev->pointer.scroll_throw_vect.y, source);
             if(indev->reset_query) return;
         }
         /*With snapping find the nearest snap point and scroll there*/
@@ -167,7 +174,7 @@ void lv_indev_scroll_throw_handler(lv_indev_t * indev)
             indev->pointer.scroll_throw_vect.x = elastic_diff(scroll_obj, indev->pointer.scroll_throw_vect.x, sl, sr,
                                                               LV_DIR_HOR);
 
-            lv_obj_scroll_by_raw(scroll_obj, indev->pointer.scroll_throw_vect.x, 0);
+            lv_obj_scroll_by_raw_from(scroll_obj, indev->pointer.scroll_throw_vect.x, 0, source);
             if(indev->reset_query) return;
         }
         /*With snapping find the nearest snap point and scroll there*/
