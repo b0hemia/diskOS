@@ -366,14 +366,15 @@ static int parse_wav(void){
 
 /* ------------------------------------------------------------------ Ogg: Opus, Vorbis, FLAC-in-Ogg */
 /* Opus and Vorbis keep pictures in the comment header as METADATA_BLOCK_PICTURE=<base64 of a FLAC PICTURE block>
- * (the field name is case-insensitive); Ogg FLAC keeps native PICTURE metadata packets (that comment form is also
- * read in its VORBIS_COMMENT block). Base64 text split over pages has no file offset, so a survey pass streams the
- * header packets once, keeping only each picture's type and length, and decode() streams them again to copy out
- * just the picture it tries (its candidate offset is the picture's ordinal). Every page must pass its CRC, sequence
- * and continuation checks, and only the first known audio stream is read. A comment header that does not end
- * exactly as declared publishes no candidate at all; a damaged picture in a sound header is skipped. Bounds:
- * OGG_PASS_BYTES of pages per pass, OGG_TOTAL_BYTES over all passes, OGG_MAX_PAGES pages per pass, MAX_WALK
- * FLAC header packets; memory is one page buffer plus the picture being tried. */
+ * or the deprecated COVERART=<base64 of the raw image> (field names are case-insensitive); Ogg FLAC keeps native
+ * PICTURE metadata packets (that comment form is also read in its VORBIS_COMMENT block). Base64 text split over
+ * pages has no file offset, so a survey pass streams the header packets once, keeping only each picture's type and
+ * length, and decode() streams them again to copy out just the picture it tries (its candidate offset is the
+ * picture's ordinal). Every page must pass its CRC, sequence and continuation checks, and only the first known
+ * audio stream is read. A comment header that does not end exactly as declared publishes no candidate at all; a
+ * damaged picture in a sound header is skipped. Bounds: OGG_PASS_BYTES of pages per pass, OGG_TOTAL_BYTES over all
+ * passes, OGG_MAX_PAGES pages per pass, MAX_WALK FLAC header packets; memory is one page buffer plus the picture
+ * being tried. */
 #define OGG_PAGE_MAX    (27 + 255 + 255 * 255)
 #define OGG_MAX_PAGES   16384u
 #define OGG_PASS_BYTES  (24u << 20)          /* an 8 MiB picture is ~11 MiB of base64 */
@@ -397,6 +398,8 @@ enum { VC_VLEN, VC_VENDOR, VC_COUNT, VC_LEN, VC_KEY, VC_VALUE, VC_SKIP, VC_DONE,
 enum { PB_TYPE, PB_MLEN, PB_MIME, PB_DLEN, PB_DESC, PB_DIMS, PB_PLEN, PB_DATA, PB_TAIL };
 #define MBP_KEY "METADATA_BLOCK_PICTURE="
 #define MBP_KEYLEN 23u
+#define COVERART_KEY "COVERART="
+#define COVERART_KEYLEN 9u
 typedef struct {
     int64_t want;                 /* -1: survey; else the ordinal of the picture to copy into dst */
     unsigned char *dst; uint32_t dcap;
@@ -407,16 +410,32 @@ typedef struct {
     unsigned pfx; unsigned char bh[4]; uint32_t bleft; int btype, blast;     /* packet prefix / FLAC block */
     int vc; uint32_t vleft, count, cleft; unsigned have; unsigned char word[MBP_KEYLEN];   /* comment list */
     uint32_t acc; unsigned b64n, b64pad; int b64bad;                         /* base64 */
-    int pb, pcopy, purl; uint32_t pleft, ptype, mlen, plen, pgot, ord;       /* picture block */
+    int pb, pcopy, purl, raw_art; uint32_t pleft, ptype, mlen, plen, pgot, ord; /* picture block or raw image */
     unsigned phave; unsigned char pword[16], mime[3];
 } ogg_t;
 
-static void pic_begin(ogg_t *o){
+typedef enum {
+    PIC_FLAC_BLOCK = 0,
+    PIC_RAW_IMAGE = 1,
+} pic_mode_t;
+
+static void pic_begin(ogg_t *o, pic_mode_t pic_mode){
     o->pb = PB_TYPE; o->phave = 0; o->purl = 0; o->pgot = 0; o->plen = 0; memset(o->mime, 0, sizeof o->mime);
+    o->raw_art = pic_mode == PIC_RAW_IMAGE;
     o->acc = 0; o->b64n = o->b64pad = 0; o->b64bad = 0;
     o->pcopy = o->want == (int64_t)o->ord;
 }
 static void pic_feed(ogg_t *o, const unsigned char *p, uint32_t n){
+    if(o->raw_art){
+        if(n > UINT32_MAX - o->plen){ o->bad = 1; return; }
+        if(o->pcopy){
+            if(o->pgot > o->dcap || n > o->dcap - o->pgot){ o->bad = 1; return; }
+            memcpy(o->dst + o->pgot, p, n);
+            o->pgot += n;
+        }
+        o->plen += n;
+        return;
+    }
     while(n && !o->bad){
         if(o->pb == PB_MIME || o->pb == PB_DESC || o->pb == PB_DATA){
             uint32_t take = o->pleft < n ? o->pleft : n;
@@ -454,17 +473,17 @@ static void pic_feed(ogg_t *o, const unsigned char *p, uint32_t n){
 }
 /* A picture's bytes have all arrived: record it (survey) or finish the copy (extraction). */
 static void pic_end(ogg_t *o){
-    int ok = o->pb == PB_TAIL && !o->b64bad;
+    int ok = o->raw_art ? (o->plen != 0 && !o->b64bad) : (o->pb == PB_TAIL && !o->b64bad);
     if(o->want < 0){
         if(!ok) g_malformed = 1;
-        else if(o->purl) g_saw_picture = 1;                   /* a URL: nothing to decode, never fetched */
+        else if(!o->raw_art && o->purl) g_saw_picture = 1;     /* a URL: nothing to decode, never fetched */
         else {
             int n = g_ncand;
-            add_cand(o->ptype == 3, NULL, o->ord, o->plen);
+            add_cand(o->raw_art || o->ptype == 3, NULL, o->ord, o->plen);
             if(g_ncand > n) g_cand[n].ogg = 1;
         }
     } else if(o->pcopy){
-        o->copied = ok && !o->purl && o->pgot == o->dcap;
+        o->copied = ok && (o->raw_art || !o->purl) && o->pgot == o->dcap;
         o->stop = 1;
     }
     o->ord++;
@@ -513,13 +532,18 @@ static void b64_finish(ogg_t *o){
 }
 
 static void vc_next(ogg_t *o){ o->have = 0; o->vc = --o->count ? VC_LEN : VC_DONE; }
-static int mbp_key(const unsigned char *w){
-    for(unsigned i = 0; i < MBP_KEYLEN; i++){
-        unsigned c = w[i];
-        if(c >= 'a' && c <= 'z') c -= 32;
-        if(c != (unsigned char)MBP_KEY[i]) return 0;
+static unsigned ascii_to_upper(unsigned c){ return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c; }
+static int key_equal_ignore_case(const unsigned char *w, const char *key, unsigned key_len){
+    for(unsigned i = 0; i < key_len; i++){
+        if(ascii_to_upper(w[i]) != (unsigned char)key[i]) return 0;
     }
     return 1;
+}
+static int mbp_key(const unsigned char *w){ 
+    return key_equal_ignore_case(w, MBP_KEY, MBP_KEYLEN); 
+}
+static int coverart_key(const unsigned char *w){
+    return key_equal_ignore_case(w, COVERART_KEY, COVERART_KEYLEN);
 }
 static void value_end(ogg_t *o){ if(o->want < 0 || o->pcopy){ b64_finish(o); pic_end(o); } else o->ord++; }
 /* Vorbis comment list: vendor, count, then count x (length, "NAME=value"). Bytes after the last comment (Opus
@@ -543,12 +567,19 @@ static void vc_feed(ogg_t *o, const unsigned char *p, uint32_t n){
             if(!o->vleft) o->vc = VC_COUNT;
             break;
         case VC_KEY:
-            take = MBP_KEYLEN - o->have; if(take > o->cleft) take = o->cleft; if(take > n) take = n;
+            take = (o->have < COVERART_KEYLEN ? COVERART_KEYLEN : MBP_KEYLEN) - o->have;
+            if(take > o->cleft) take = o->cleft;
+            if(take > n) take = n;
             memcpy(o->word + o->have, p, take); o->have += take; o->cleft -= take; p += take; n -= take;
-            if(o->have == MBP_KEYLEN && mbp_key(o->word)){
+            if(o->have == COVERART_KEYLEN && coverart_key(o->word)){
                 if(!o->cleft){ o->ord++; vc_next(o); break; }
                 o->vc = VC_VALUE;
-                if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o); else o->pcopy = 0;
+                if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o, PIC_RAW_IMAGE);
+                else { o->pcopy = 0; o->raw_art = 1; }
+            } else if(o->have == MBP_KEYLEN && mbp_key(o->word)){
+                if(!o->cleft){ o->ord++; vc_next(o); break; }
+                o->vc = VC_VALUE;
+                if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o, PIC_FLAC_BLOCK); else o->pcopy = 0;
             } else if(o->have == MBP_KEYLEN || !o->cleft){
                 o->vc = VC_SKIP;
                 if(!o->cleft) vc_next(o);
@@ -596,7 +627,7 @@ static void ogg_feed(ogg_t *o, const unsigned char *p, uint32_t n){
         o->btype = o->bh[0] & 0x7F; o->blast = o->bh[0] >> 7; o->bleft = be24(o->bh + 1);
         if(o->btype == 127){ o->bad = 1; return; }            /* invalid type; also an audio frame's sync byte */
         if(o->btype == 4){ o->vc = VC_VLEN; o->have = 0; }
-        else if(o->btype == 6){ if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o); else o->pcopy = 0; }
+        else if(o->btype == 6){ if(o->want < 0 || o->want == (int64_t)o->ord) pic_begin(o, PIC_FLAC_BLOCK); else o->pcopy = 0; }
     }
     if(!n) return;
     if(n > o->bleft){ o->bad = 1; return; }                   /* bytes after the block */

@@ -22,8 +22,11 @@ config.mk
 mq_ui.debug
 mq_ui.manifest
 # host test binaries (built under tests/)
+tests/artdec_coverart_test
 tests/config_test
+tests/motion_test
 tests/playstate_test
+tests/wifiscan_test
 
 # UI and FreeType build products
 mq_ui
