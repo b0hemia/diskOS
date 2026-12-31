@@ -8,6 +8,9 @@ CFLAGS := -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitiz
 TDIR := /tmp/diskos_cfgtest
 DEFS := -DCFG_PATH='"$(TDIR)/diskos.conf"' -DCFG_DIR='"$(TDIR)"' \
         -DLEGACY_CONF='"$(TDIR)/nolegacy1"' -DLEGACY_SWIPE='"$(TDIR)/nolegacy2"'
+DEP_OUT ?= ../../../scratch/native-deps
+ARTDEC_MBEDCRYPTO := $(DEP_OUT)/host/libmbedcrypto.a
+ARTDEC_TEST_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror
 
 config_test: ../config.c config_test.c ../config.h
 	$(CC) $(CFLAGS) $(DEFS) -I.. ../config.c config_test.c -o $@
@@ -22,8 +25,16 @@ wifiscan_test: ../wifiscan.c wifiscan_test.c ../wifiscan.h ../wifi.c
 	{ cat wifiscan_test.c; sed -n '/^static int wifi_scan_snapshot(/,/^}/p' ../wifi.c; } | \
 	    $(CC) $(CFLAGS) -I.. ../wifiscan.c -x c - -o $@
 
+$(ARTDEC_MBEDCRYPTO):
+	$(MAKE) --no-print-directory -C .. TLS_ARCH=host DEP_OUT="$(abspath $(DEP_OUT))" tls-host
+
+artdec_coverart_test: ../tools/diskos_artdec.c ../tools/stb_image.h ../art_identity.h $(ARTDEC_MBEDCRYPTO)
+	$(CC) $(ARTDEC_TEST_CFLAGS) -I.. -I../third_party/mbedtls-3.6.7/include \
+	    -I../third_party/mbedconfig -DMBEDTLS_CONFIG_FILE='"airplay_mbedtls_config.h"' \
+	    -o $@ ../tools/diskos_artdec.c $(ARTDEC_MBEDCRYPTO) -lm
+
 .PHONY: run clean
-run: config_test playstate_test motion_test wifiscan_test
+run: config_test playstate_test motion_test wifiscan_test artdec_coverart_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
@@ -31,6 +42,8 @@ run: config_test playstate_test motion_test wifiscan_test
 	./motion_test
 	@echo "--- wifiscan ---"
 	./wifiscan_test
+	@echo "--- Ogg artwork ---"
+	python3 -I -B artdec_coverart_test.py ./artdec_coverart_test
 
 clean:
-	rm -f config_test playstate_test motion_test wifiscan_test
+	rm -f config_test playstate_test motion_test wifiscan_test artdec_coverart_test
